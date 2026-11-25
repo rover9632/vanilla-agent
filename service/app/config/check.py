@@ -251,6 +251,7 @@ def scan_resources(
                 "source": display,
                 "name": skill.name,
                 "description": skill.description,
+                "when_to_use": skill.when_to_use,
                 "version": skill.version,
                 "model": skill.model,
                 "allowed_tools": skill.allowed_tools,

@@ -220,6 +220,43 @@ def cmd_dump(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_report(args: argparse.Namespace) -> int:
+    """§7/T1.8: full diagnostic view for review and drift-diffing —
+    audit findings + merged snapshot (sources sha256 included). Secret
+    fields stay masked exactly as in ``dump``; the report still names
+    internal file layout, so it is operator-side by policy (§7: users
+    get /capabilities, not this)."""
+    repo_root, config_dir = _paths(args)
+    env = _environ()
+    listen = (env.get("LISTEN_ADDR") or "").strip() or None
+    issues, snapshot = checks.run_config_check(
+        repo_root=repo_root,
+        config_dir=config_dir,
+        environ=env,
+        allow_local=_truthy(env.get("CONFIG_ALLOW_LOCAL", "")),
+        listen_addr=listen,
+    )
+    errors = [i for i in issues if i.level == "error"]
+    payload = {
+        "repo_root": str(repo_root),
+        "config_dir": str(config_dir),
+        "config_check": {
+            "errors": len(errors),
+            "warnings": len(issues) - len(errors),
+            "issues": [i.model_dump() for i in issues],
+        },
+        # the snapshot may exist even with errors (audit placeholders);
+        # startup semantics are in the errors count above.
+        "snapshot": (
+            _report(snapshot, repo_root=repo_root, config_dir=config_dir)
+            if snapshot is not None
+            else None
+        ),
+    }
+    print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
+    return 1 if errors else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m app.config",
@@ -227,7 +264,11 @@ def main(argv: list[str] | None = None) -> int:
         "surface; there is no HTTP equivalent)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, func in (("check", cmd_check), ("dump", cmd_dump)):
+    for name, func in (
+        ("check", cmd_check),
+        ("dump", cmd_dump),
+        ("report", cmd_report),
+    ):
         subparser = sub.add_parser(name)
         subparser.add_argument(
             "--repo-root",
