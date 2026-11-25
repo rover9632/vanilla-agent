@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 
 from app.core.clock import FakeClock
+from app.core.errors import NotFoundError
+from app.core.principal import Principal
 from app.db.event_log import (
     BatchPolicy,
     EventBatcher,
@@ -28,6 +30,7 @@ from app.db.migrate import migrate_database
 from app.db.sqlite import SqliteDatabase
 
 TS = "2026-01-01T00:00:00+00:00"
+P = Principal("u1")  # the seeded fixture owner (see `repo` below)
 
 
 @pytest.fixture
@@ -89,19 +92,19 @@ def ev(
 
 
 async def test_append_returns_cursor_and_seq_gapless(repo: EventLogRepo) -> None:
-    refs = [await repo.append(ev()) for _ in range(3)]
+    refs = [await repo.append(P, ev()) for _ in range(3)]
     assert [r.seq for r in refs] == [1, 2, 3]  # 连续无缺
     assert refs == sorted(refs, key=lambda r: r.cursor)
     assert len({r.cursor for r in refs}) == 3
     # cursor == row id: replay reads them back in cursor order with these seqs.
-    stored = await repo.replay("t1")
+    stored = await repo.replay(P, "t1")
     assert [(s.cursor, s.seq) for s in stored] == [tuple(r) for r in refs]
 
 
 async def test_global_id_monotonic_across_runs(repo: EventLogRepo) -> None:
-    r_a1 = await repo.append(ev(run="r1"))
-    r_b1 = await repo.append(ev(run="r2"))
-    r_a2 = await repo.append(ev(run="r1"))
+    r_a1 = await repo.append(P, ev(run="r1"))
+    r_b1 = await repo.append(P, ev(run="r2"))
+    r_a2 = await repo.append(P, ev(run="r1"))
     # per-run seq spaces restart; global cursor interleaves by insertion.
     assert (r_a1.seq, r_a2.seq) == (1, 2) and r_b1.seq == 1
     assert r_a1.cursor < r_b1.cursor < r_a2.cursor
@@ -110,10 +113,10 @@ async def test_global_id_monotonic_across_runs(repo: EventLogRepo) -> None:
     # space ends gapless, and cursors remain strictly ordered on read-back.
     async def one(i: int) -> EventRef:
         run = "r1" if i % 2 else "r2"
-        return await repo.append(ev(run=run, payload={"i": i}))
+        return await repo.append(P, ev(run=run, payload={"i": i}))
 
     await asyncio.gather(*(one(i) for i in range(20)))
-    stored = await repo.replay("t1")
+    stored = await repo.replay(P, "t1")
     r1 = [s.seq for s in stored if s.run_id == "r1"]
     r2 = [s.seq for s in stored if s.run_id == "r2"]
     assert sorted(r1) == list(range(1, 13))  # 2 + 10
@@ -121,15 +124,23 @@ async def test_global_id_monotonic_across_runs(repo: EventLogRepo) -> None:
     assert [s.cursor for s in stored] == sorted(s.cursor for s in stored)
 
 
-async def test_fk_violation_propagates_and_rolls_back(repo: EventLogRepo) -> None:
+async def test_unowned_run_and_thread_are_rejected(repo: EventLogRepo) -> None:
+    """T2.4 scoping: ghost ids raise NotFoundError (FK remains the
+    defense-in-depth net); a foreign principal replays empty."""
+    with pytest.raises(NotFoundError):
+        await repo.append(P, ev(run="ghost"))
+    with pytest.raises(NotFoundError):
+        await repo.append(P, ev(thread="ghost-thread"))
     with pytest.raises(sqlite3.IntegrityError):
-        await repo.append(ev(run="ghost"))
-    assert await repo.replay("t1") == []
+        await repo.append(P, ev(visibility="bogus"))  # schema CHECK (defense in depth)
+    await repo.append(P, ev())
+    assert await repo.replay(P, "t1") != []
+    assert await repo.replay(Principal("intruder"), "t1") == []
 
 
 async def test_payload_roundtrip_including_unicode(repo: EventLogRepo) -> None:
-    await repo.append(ev(payload={"text": "你好 🚀", "nested": {"k": [1, 2]}}))
-    (stored,) = await repo.replay("t1")
+    await repo.append(P, ev(payload={"text": "你好 🚀", "nested": {"k": [1, 2]}}))
+    (stored,) = await repo.replay(P, "t1")
     assert stored.payload == {"text": "你好 🚀", "nested": {"k": [1, 2]}}
 
 
@@ -138,64 +149,66 @@ async def test_payload_roundtrip_including_unicode(repo: EventLogRepo) -> None:
 
 async def test_replay_pages_without_gaps_or_dupes(repo: EventLogRepo) -> None:
     for _ in range(10):
-        await repo.append(ev())
-    everything = await repo.replay("t1")
+        await repo.append(P, ev())
+    everything = await repo.replay(P, "t1")
     assert [s.cursor for s in everything] == sorted(s.cursor for s in everything)
     assert len({s.cursor for s in everything}) == 10
     paged: list[int] = []
     after = 0
     while True:
-        page = await repo.replay("t1", after_cursor=after, limit=3)
+        page = await repo.replay(P, "t1", after_cursor=after, limit=3)
         if not page:
             break
         paged.extend(s.cursor for s in page)
         after = page[-1].cursor
     assert paged == [s.cursor for s in everything]  # 无缺无重
     # after_cursor mid-stream returns only newer rows.
-    tail = await repo.replay("t1", after_cursor=everything[4].cursor)
+    tail = await repo.replay(P, "t1", after_cursor=everything[4].cursor)
     assert [s.cursor for s in tail] == [s.cursor for s in everything[5:]]
 
 
 async def test_replay_is_thread_scoped(repo: EventLogRepo) -> None:
-    await repo.append(ev())
-    await repo.append(ev(run="r3", thread="t2"))
-    assert [s.run_id for s in await repo.replay("t1")] == ["r1"]
-    assert [s.run_id for s in await repo.replay("t2")] == ["r3"]
+    await repo.append(P, ev())
+    await repo.append(P, ev(run="r3", thread="t2"))
+    assert [s.run_id for s in await repo.replay(P, "t1")] == ["r1"]
+    assert [s.run_id for s in await repo.replay(P, "t2")] == ["r3"]
 
 
 async def test_replay_visibility_filter(repo: EventLogRepo) -> None:
-    await repo.append(ev())
-    await repo.append(ev(visibility="internal"))
-    ui = await repo.replay("t1", visibility="ui")
+    await repo.append(P, ev())
+    await repo.append(P, ev(visibility="internal"))
+    ui = await repo.replay(P, "t1", visibility="ui")
     assert [s.visibility for s in ui] == ["ui"]
-    everything = await repo.replay("t1")  # None -> all
+    everything = await repo.replay(P, "t1")  # None -> all
     assert [s.visibility for s in everything] == ["ui", "internal"]
 
 
 async def test_replay_rejects_bad_limit(repo: EventLogRepo) -> None:
     with pytest.raises(ValueError, match="limit"):
-        await repo.replay("t1", limit=0)
+        await repo.replay(P, "t1", limit=0)
 
 
 # --- batched merged writes -----------------------------------------------------------
 
 
 async def test_batch_flushes_on_count_trigger(repo: EventLogRepo) -> None:
-    batcher = EventBatcher(repo, policy=BatchPolicy(max_events=3, max_age_s=1000))
+    batcher = EventBatcher(repo, P, policy=BatchPolicy(max_events=3, max_age_s=1000))
     assert await batcher.append(ev(payload={"i": 1})) == ()
     assert await batcher.append(ev(payload={"i": 2})) == ()
     assert batcher.pending == 2
     forced = await batcher.append(ev(payload={"i": 3}))  # hits the count trigger
     assert isinstance(forced, tuple) and len(forced) == 3
     assert [r.seq for r in forced] == [1, 2, 3]
-    stored = await repo.replay("t1")
+    stored = await repo.replay(P, "t1")
     assert [s.payload["i"] for s in stored] == [1, 2, 3]  # 批量后仍保序
 
 
 async def test_batch_flushes_on_age_trigger(repo: EventLogRepo) -> None:
     fake = FakeClock()
     with fake.install():
-        batcher = EventBatcher(repo, policy=BatchPolicy(max_events=100, max_age_s=0.2))
+        batcher = EventBatcher(
+            repo, P, policy=BatchPolicy(max_events=100, max_age_s=0.2)
+        )
         assert await batcher.append(ev()) == ()
         assert await batcher.flush_if_due() == ()  # 时钟未动
         fake.advance(0.1)
@@ -209,13 +222,13 @@ async def test_batch_flushes_on_age_trigger(repo: EventLogRepo) -> None:
 
 
 async def test_batch_preserves_order_across_runs(repo: EventLogRepo) -> None:
-    batcher = EventBatcher(repo, policy=BatchPolicy(max_events=100, max_age_s=1000))
+    batcher = EventBatcher(repo, P, policy=BatchPolicy(max_events=100, max_age_s=1000))
     await batcher.append(ev(run="r1"))
     await batcher.append(ev(run="r2"))
     await batcher.append(ev(run="r1"))
     refs = await batcher.flush()
     assert len(refs) == 3
-    stored = await repo.replay("t1")
+    stored = await repo.replay(P, "t1")
     # cursor order == arrival order; per-run seq gapless 1..n.
     assert [(s.run_id, s.seq) for s in stored] == [("r1", 1), ("r2", 1), ("r1", 2)]
     assert [s.cursor for s in stored] == [r.cursor for r in refs]
@@ -228,14 +241,14 @@ async def test_interleaving_requires_explicit_flush_before_urgent_append(
     preceded by a batcher flush or cursor order diverges from logical
     order. Pin the correct usage AND the wrong usage so M4 cannot
     "discover" this by accident."""
-    batcher = EventBatcher(repo, policy=BatchPolicy(max_events=100, max_age_s=1000))
+    batcher = EventBatcher(repo, P, policy=BatchPolicy(max_events=100, max_age_s=1000))
     await batcher.append(ev(payload={"n": 1}))
     await batcher.flush()  # correct: drain first
-    urgent = await repo.append(ev(kind="run.finished", payload={"n": 2}))
+    urgent = await repo.append(P, ev(kind="run.finished", payload={"n": 2}))
     later = await batcher.append(ev(payload={"n": 3}))
     assert later == ()
     rest = await batcher.flush()
-    order = [(s.payload["n"], s.cursor) for s in await repo.replay("t1")]
+    order = [(s.payload["n"], s.cursor) for s in await repo.replay(P, "t1")]
     assert [n for n, _ in order] == [1, 2, 3]
     assert order[0][1] < urgent.cursor < rest[0].cursor
 
@@ -245,17 +258,19 @@ async def test_batch_policy_validation(repo: EventLogRepo) -> None:
         BatchPolicy(max_events=0)
     with pytest.raises(ValueError, match="max_age_s"):
         BatchPolicy(max_age_s=-0.1)
-    fresh = EventBatcher(repo)
+    fresh = EventBatcher(repo, P)
     assert fresh.pending == 0 and not fresh.due()  # 空缓冲永不 due
     assert await fresh.flush() == ()
 
 
 async def test_append_batched_empty_and_single_match(repo: EventLogRepo) -> None:
-    assert await repo.append_batched([]) == ()
-    direct = await repo.append(ev(payload={"i": 1}))
-    one, two = await repo.append_batched([ev(payload={"i": 2}), ev(payload={"i": 3})])
+    assert await repo.append_batched(P, []) == ()
+    direct = await repo.append(P, ev(payload={"i": 1}))
+    one, two = await repo.append_batched(
+        P, [ev(payload={"i": 2}), ev(payload={"i": 3})]
+    )
     assert isinstance(direct, EventRef)
-    stored = await repo.replay("t1")
+    stored = await repo.replay(P, "t1")
     # One merged transaction keeps seq contiguous with the single append.
     assert [s.seq for s in stored] == [1, 2, 3]
     assert (one.seq, two.seq) == (2, 3)

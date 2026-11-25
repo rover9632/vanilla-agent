@@ -8,6 +8,12 @@ one.
 
 Design decisions:
 
+- **Every method is principal-scoped (T2.4 rule, §8.2)**: writes verify the
+  run belongs to the caller, reads JOIN ``event_log -> thread`` on the
+  principal's user id. ``event_log`` has no user_id column of its own, so
+  the predicate is enforced through the thread — a foreign thread id
+  yields an empty replay and a foreign run id raises ``NotFoundError``
+  (indistinguishable from missing, no existence oracle).
 - **seq is DB-assigned, per run**: ``COALESCE(MAX(seq),0)+1`` inside the
   same write transaction as the INSERT. The single-writer connection
   (T2.1) serializes every write, so the read-then-insert cannot race —
@@ -47,6 +53,8 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from app.core import clock as clock_mod
+from app.core.errors import NotFoundError
+from app.core.principal import Principal
 
 from .sqlite import SqliteDatabase
 
@@ -109,26 +117,54 @@ class EventLogRepo:
     def __init__(self, db: SqliteDatabase) -> None:
         self._db = db
 
-    async def append(self, event: EventInput) -> EventRef:
+    async def append(self, principal: Principal, event: EventInput) -> EventRef:
         """Durably write ONE event (its own writer transaction)."""
-        refs = await self.append_batched([event])
+        refs = await self.append_batched(principal, [event])
         assert refs  # non-empty input -> non-empty output
         return refs[0]
 
     async def append_batched(
-        self, events: Sequence[EventInput]
+        self, principal: Principal, events: Sequence[EventInput]
     ) -> tuple[EventRef, ...]:
         """Write many events in one writer transaction, preserving their
         order: per-run seqs stay gapless and global cursors follow
         insertion order (the verification column of T2.3). Returns refs in
-        the same order as *events*."""
+        the same order as *events*.
+
+        Each distinct run/thread referenced must belong to *principal*
+        (checked once per id inside the transaction; NotFoundError —
+        foreign and missing are the same answer).
+        """
         if not events:
             return ()
         now_iso = clock_mod.now().isoformat()
+        user_id = principal.user_id
 
         def op(conn: Any) -> tuple[EventRef, ...]:
             refs: list[EventRef] = []
+            runs: set[str] = set()
+            threads: set[str] = set()
             for e in events:
+                if e.run_id not in runs:
+                    if (
+                        conn.execute(
+                            "SELECT id FROM run WHERE id = ? AND user_id = ?",
+                            (e.run_id, user_id),
+                        ).fetchone()
+                        is None
+                    ):
+                        raise NotFoundError("run not found")
+                    runs.add(e.run_id)
+                if e.thread_id not in threads:
+                    if (
+                        conn.execute(
+                            "SELECT id FROM thread WHERE id = ? AND user_id = ?",
+                            (e.thread_id, user_id),
+                        ).fetchone()
+                        is None
+                    ):
+                        raise NotFoundError("thread not found")
+                    threads.add(e.thread_id)
                 seq = int(conn.execute(_SEQ_SQL, (e.run_id,)).fetchone()[0])
                 cur = conn.execute(
                     _INSERT_SQL,
@@ -153,6 +189,7 @@ class EventLogRepo:
 
     async def replay(
         self,
+        principal: Principal,
         thread_id: str,
         *,
         after_cursor: int = 0,
@@ -160,7 +197,8 @@ class EventLogRepo:
         visibility: str | None = None,
     ) -> list[StoredEvent]:
         """The gap-close read (§7: Last-Event-ID -> replay what was
-        missed, ordered by global cursor). `visibility=None` includes
+        missed, ordered by global cursor). Scoped through the thread's
+        owner: a foreign thread replays empty. `visibility=None` includes
         internal events (diagnostics); streams pass ``'ui'``.
 
         No-gaps/no-dupes across successive pages follows from cursor
@@ -169,15 +207,16 @@ class EventLogRepo:
         if limit < 1:
             raise ValueError(f"limit must be >= 1 (got {limit})")
         sql = (
-            "SELECT id, run_id, thread_id, seq, ts, type, payload_json,"
-            " source_run_id, visibility FROM event_log"
-            " WHERE thread_id = ? AND id > ?"
+            "SELECT e.id, e.run_id, e.thread_id, e.seq, e.ts, e.type,"
+            " e.payload_json, e.source_run_id, e.visibility FROM event_log e"
+            " JOIN thread t ON t.id = e.thread_id"
+            " WHERE e.thread_id = ? AND e.id > ? AND t.user_id = ?"
         )
-        params: list[Any] = [thread_id, after_cursor]
+        params: list[Any] = [thread_id, after_cursor, principal.user_id]
         if visibility is not None:
-            sql += " AND visibility = ?"
+            sql += " AND e.visibility = ?"
             params.append(visibility)
-        sql += " ORDER BY id LIMIT ?"
+        sql += " ORDER BY e.id LIMIT ?"
         params.append(limit)
         return await self._db.read(lambda conn: _materialize(conn, sql, params))
 
@@ -221,7 +260,7 @@ class EventBatcher:
 
     Usage (EventRecorder, T4.x)::
 
-        batcher = EventBatcher(repo)
+        batcher = EventBatcher(repo, principal)     # one per run/task
         ...
         flushed = await batcher.append(delta)      # usually ()
         for ref in flushed: hub.publish(ref)       # cursor-known-now
@@ -240,10 +279,12 @@ class EventBatcher:
     def __init__(
         self,
         repo: EventLogRepo,
+        principal: Principal,
         *,
         policy: BatchPolicy = BatchPolicy(),
     ) -> None:
         self._repo = repo
+        self._principal = principal
         self._policy = policy
         self._buffer: list[EventInput] = []
         self._first_at: float | None = None  # monotonic; None when empty
@@ -279,4 +320,4 @@ class EventBatcher:
         self._first_at = None
         if not events:
             return ()
-        return await self._repo.append_batched(events)
+        return await self._repo.append_batched(self._principal, events)

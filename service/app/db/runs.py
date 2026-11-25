@@ -1,0 +1,327 @@
+"""`run` repo (docs/plan.md T2.4).
+
+Run lifecycle persistence per §6/§7 and invariant #4: an
+``awaiting_input`` run is resumable purely from its DB row (+ `interrupt`
++ `event_log`), so the status machine lives here even though T4.1 owns
+the transitions themselves. The schema's status CHECK pins the v1 set;
+``RUN_ACTIVE``/``RUN_TERMINAL`` mirror it for repo-side decisions
+(cancel semantics, finished_at stamping) — TODO(T4.1) re-validates both
+when the state machine is finalized.
+
+`create` also sets ``thread.last_run_id`` + bumps ``updated_at`` inside
+the same transaction (the thread's activity order stays truthful without
+callers remembering to touch it).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from app.core.errors import ConflictError, NotFoundError
+from app.core.principal import Principal
+
+from ._common import EntityId, as_entity_id, dumps, loads, new_entity_id, now_iso
+from .sqlite import SqliteDatabase
+
+RUN_ACTIVE = frozenset({"pending", "running", "awaiting_input"})
+RUN_TERMINAL = frozenset({"completed", "failed", "cancelled"})
+RUN_STATUSES = RUN_ACTIVE | RUN_TERMINAL
+
+_RUN_COLUMNS = (
+    "id, thread_id, user_id, parent_run_id, agent_name, status, model,"
+    " turn_count, max_turns, started_at, finished_at, error_code, in_tok,"
+    " out_tok, cache_read_tok, cost_usd, cancel_requested, config_version,"
+    " params_json"
+)
+
+
+@dataclass(frozen=True)
+class Run:
+    id: str
+    thread_id: str
+    user_id: str
+    parent_run_id: str | None
+    agent_name: str | None
+    status: str
+    model: str
+    turn_count: int
+    max_turns: int
+    started_at: str
+    finished_at: str | None
+    error_code: str | None
+    in_tok: int
+    out_tok: int
+    cache_read_tok: int
+    cost_usd: float
+    cancel_requested: bool
+    config_version: int
+    params: dict[str, Any]
+
+
+def _run(row) -> Run:
+    return Run(
+        id=str(row["id"]),
+        thread_id=str(row["thread_id"]),
+        user_id=str(row["user_id"]),
+        parent_run_id=(
+            None if row["parent_run_id"] is None else str(row["parent_run_id"])
+        ),
+        agent_name=None if row["agent_name"] is None else str(row["agent_name"]),
+        status=str(row["status"]),
+        model=str(row["model"]),
+        turn_count=int(row["turn_count"]),
+        max_turns=int(row["max_turns"]),
+        started_at=str(row["started_at"]),
+        finished_at=None if row["finished_at"] is None else str(row["finished_at"]),
+        error_code=None if row["error_code"] is None else str(row["error_code"]),
+        in_tok=int(row["in_tok"]),
+        out_tok=int(row["out_tok"]),
+        cache_read_tok=int(row["cache_read_tok"]),
+        cost_usd=float(row["cost_usd"]),
+        cancel_requested=bool(row["cancel_requested"]),
+        config_version=int(row["config_version"]),
+        params=loads(str(row["params_json"])),
+    )
+
+
+class RunRepo:
+    def __init__(self, db: SqliteDatabase) -> None:
+        self._db = db
+
+    async def create(
+        self,
+        principal: Principal,
+        thread_id: EntityId,
+        *,
+        model: str,
+        max_turns: int,
+        config_version: int,
+        agent_name: str | None = None,
+        parent_run_id: EntityId | None = None,
+        params: Mapping[str, Any] | None = None,
+        status: str = "pending",
+    ) -> Run:
+        """Start a run record on an open thread (raises NotFoundError for
+        foreign/missing thread, ConflictError for archived)."""
+        if status not in RUN_STATUSES:
+            raise ValueError(f"unknown run status {status!r}")
+        if max_turns < 1:
+            raise ValueError(f"max_turns must be >= 1 (got {max_turns})")
+        tid = as_entity_id(thread_id)
+        prid = None if parent_run_id is None else as_entity_id(parent_run_id)
+        user_id = principal.user_id
+        rid = new_entity_id()
+        ts = now_iso()
+
+        def op(conn) -> Run:
+            thread = conn.execute(
+                "SELECT status FROM thread WHERE id = ? AND user_id = ?",
+                (tid, user_id),
+            ).fetchone()
+            if thread is None:
+                raise NotFoundError("thread not found")
+            if str(thread["status"]) != "open":
+                raise ConflictError("thread is archived")
+            if prid is not None:
+                parent = conn.execute(
+                    "SELECT id FROM run WHERE id = ? AND user_id = ?",
+                    (prid, user_id),
+                ).fetchone()
+                if parent is None:
+                    raise NotFoundError("parent run not found")
+            conn.execute(
+                f"INSERT INTO run ({_RUN_COLUMNS}) VALUES"
+                " (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, NULL, NULL, 0, 0, 0, 0.0, 0, ?, ?)",
+                (
+                    rid,
+                    tid,
+                    user_id,
+                    prid,
+                    agent_name,
+                    status,
+                    model,
+                    max_turns,
+                    ts,
+                    config_version,
+                    dumps(params),
+                ),
+            )
+            conn.execute(
+                "UPDATE thread SET last_run_id = ?, updated_at = ?"
+                " WHERE id = ? AND user_id = ?",
+                (rid, ts, tid, user_id),
+            )
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ?", (rid,)
+            ).fetchone()
+            assert row is not None
+            return _run(row)
+
+        return await self._db.write(op)
+
+    async def get(self, principal: Principal, run_id: EntityId) -> Run | None:
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> Run | None:
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ? AND user_id = ?",
+                (rid, user_id),
+            ).fetchone()
+            return _run(row) if row is not None else None
+
+        return await self._db.read(op)
+
+    async def list_by_thread(
+        self, principal: Principal, thread_id: EntityId, *, limit: int = 50
+    ) -> list[Run]:
+        tid = as_entity_id(thread_id)
+        user_id = principal.user_id
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1 (got {limit})")
+        return await self._db.read(
+            lambda conn: [
+                _run(r)
+                for r in conn.execute(
+                    f"SELECT {_RUN_COLUMNS} FROM run"
+                    " WHERE thread_id = ? AND user_id = ?"
+                    " ORDER BY started_at DESC LIMIT ?",
+                    (tid, user_id, limit),
+                )
+            ]
+        )
+
+    async def set_status(
+        self,
+        principal: Principal,
+        run_id: EntityId,
+        status: str,
+        *,
+        error_code: str | None = None,
+    ) -> Run:
+        """Move the run to *status*; terminal states stamp
+        ``finished_at``. Re-entering the same terminal state is idempotent
+        (recorder retries shouldn't error). Raises NotFoundError for
+        foreign/missing runs."""
+        if status not in RUN_STATUSES:
+            raise ValueError(f"unknown run status {status!r}")
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+        ts = now_iso()
+
+        def op(conn) -> Run:
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ? AND user_id = ?",
+                (rid, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("run not found")
+            current = _run(row)
+            if current.status == status and status in RUN_TERMINAL:
+                return current
+            conn.execute(
+                "UPDATE run SET status = ?, error_code = ?, finished_at = ?"
+                " WHERE id = ? AND user_id = ?",
+                (
+                    status,
+                    error_code,
+                    ts if status in RUN_TERMINAL else None,
+                    rid,
+                    user_id,
+                ),
+            )
+            after = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ? AND user_id = ?",
+                (rid, user_id),
+            ).fetchone()
+            assert after is not None
+            return _run(after)
+
+        return await self._db.write(op)
+
+    async def request_cancel(self, principal: Principal, run_id: EntityId) -> bool:
+        """§7 cancel, idempotent: sets ``cancel_requested`` while the run
+        is still active. Returns True if the flag newly flipped, False if
+        it was already set or the run is terminal (both are successes for
+        the endpoint). Raises NotFoundError for foreign/missing runs."""
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> bool:
+            row = conn.execute(
+                "SELECT status, cancel_requested FROM run WHERE id = ? AND user_id = ?",
+                (rid, user_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("run not found")
+            if (
+                str(row["status"]) not in RUN_ACTIVE
+                or int(row["cancel_requested"]) == 1
+            ):
+                return False
+            cur = conn.execute(
+                "UPDATE run SET cancel_requested = 1"
+                " WHERE id = ? AND user_id = ? AND cancel_requested = 0",
+                (rid, user_id),
+            )
+            return cur.rowcount == 1
+
+        return await self._db.write(op)
+
+    async def bump_turn(self, principal: Principal, run_id: EntityId) -> Run:
+        """turn_count += 1 (loop bookkeeping, invariant #3's checkpoint
+        side effect)."""
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> Run:
+            cur = conn.execute(
+                "UPDATE run SET turn_count = turn_count + 1"
+                " WHERE id = ? AND user_id = ?",
+                (rid, user_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFoundError("run not found")
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ?", (rid,)
+            ).fetchone()
+            assert row is not None
+            return _run(row)
+
+        return await self._db.write(op)
+
+    async def add_usage(
+        self,
+        principal: Principal,
+        run_id: EntityId,
+        *,
+        in_tok: int = 0,
+        out_tok: int = 0,
+        cache_read_tok: int = 0,
+        cost_usd: float = 0.0,
+    ) -> Run:
+        """Accumulate the run-row counters (the denormalized view §6; the
+        per-event ledger is the `usage` table)."""
+        if min(in_tok, out_tok, cache_read_tok) < 0 or cost_usd < 0:
+            raise ValueError("usage deltas must be non-negative")
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> Run:
+            cur = conn.execute(
+                "UPDATE run SET in_tok = in_tok + ?, out_tok = out_tok + ?,"
+                " cache_read_tok = cache_read_tok + ?, cost_usd = cost_usd + ?"
+                " WHERE id = ? AND user_id = ?",
+                (in_tok, out_tok, cache_read_tok, cost_usd, rid, user_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFoundError("run not found")
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ?", (rid,)
+            ).fetchone()
+            assert row is not None
+            return _run(row)
+
+        return await self._db.write(op)
