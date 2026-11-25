@@ -24,9 +24,13 @@ Semantics provided here:
 
 Wiring note: production installs this from the app lifespan (T5.2),
 passing contributions from the plugin registrar (T12.5) and environ
-from EnvSettings. Audit note: reload outcomes also belong in
-`audit_log` (§6 "reload" action) once M2 exists — a one-line addition in
-:meth:`SighupReloader._reload_once` (TODO(T5.2)).
+from EnvSettings.
+
+Audit note: reload outcomes also belong in `audit_log` (§6 "reload"
+action) — an optional sink (:paramref:`SighupReloader.audit`) keeps that
+side effect out of this module's dependency direction (`config` never
+imports the DB layer) while still writing the row in-process at the one
+place that knows the full report.
 
 POSIX only: ``loop.add_signal_handler`` raises outside Linux/macOS, and
 the deployment form is systemd on Linux (§8.4/D7) — the module imports
@@ -38,7 +42,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 
 from app.config.merge import PluginContribution
@@ -64,6 +68,7 @@ class SighupReloader:
         environ: Mapping[str, str] | None = None,
         allow_local: bool = False,
         contributions: Sequence[PluginContribution] = (),
+        audit: Callable[[ReloadReport], Awaitable[None]] | None = None,
     ) -> None:
         self._store = store
         self._repo_root = repo_root
@@ -73,6 +78,9 @@ class SighupReloader:
         self._environ = environ
         self._allow_local = allow_local
         self._contributions = contributions
+        # T2.6: audit sink (lifespan passes a closure over AuditRepo so
+        # the config layer keeps not importing the db layer).
+        self._audit = audit
         self._task: asyncio.Task[ReloadReport] | None = None
         self._installed_loop: asyncio.AbstractEventLoop | None = None
         self.last_report: ReloadReport | None = None
@@ -113,7 +121,14 @@ class SighupReloader:
             contributions=self._contributions,
         )
         self.last_report = report
-        # TODO(T5.2): audit_log(action="reload", ...) once M2 exists.
+        if self._audit is not None:
+            # Audit failures must not flip the reload outcome: the log
+            # lines below are the operator-facing truth, and a broken
+            # trail is itself reported loudly.
+            try:
+                await self._audit(report)
+            except Exception:
+                log.exception("audit sink failed for reload report")
         if report.ok:
             log.info(
                 "config reloaded: version %d -> %d (%d source files,"

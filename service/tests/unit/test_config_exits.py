@@ -39,7 +39,7 @@ from fastapi.testclient import TestClient
 from app.api.capabilities import TOOL_METADATA, build_router
 from app.config.reload import SighupReloader
 from app.config.schema import BUILTIN_TOOL_NAMES
-from app.config.snapshot import ConfigStore
+from app.config.snapshot import ConfigStore, ReloadReport
 
 SERVICE_DIR = Path(__file__).resolve().parents[2]
 SETTINGS = """provider:
@@ -398,3 +398,54 @@ def test_no_admin_or_http_config_surface_exists(needle: str) -> None:
                 str(path.relative_to(SERVICE_DIR)) + f" contains {needle!r}"
             )
     assert offenders == []
+
+
+# ---------------------------------------------------------------------------
+# T2.6 — the reload audit sink seam (production closure lands with T5.2)
+# ---------------------------------------------------------------------------
+
+
+async def test_reload_audit_sink_receives_report(tmp_path: Path) -> None:
+    tree = make_tree(tmp_path)
+    store = await boot(tree)
+    seen: list[ReloadReport] = []
+
+    async def sink(report: ReloadReport) -> None:
+        seen.append(report)
+
+    reloader = SighupReloader(
+        store, repo_root=tree, config_dir=tree / "config", environ={}, audit=sink
+    )
+    reloader.install()
+    try:
+        await _signal_and_drain(reloader)
+    finally:
+        reloader.uninstall()
+    assert len(seen) == 1 and seen[0].ok
+    assert seen[0] is reloader.last_report
+    assert store.current.version == 2
+
+
+async def test_audit_sink_failure_never_flips_reload_outcome(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    tree = make_tree(tmp_path)
+    store = await boot(tree)
+
+    async def bad_sink(report: ReloadReport) -> None:
+        raise RuntimeError("audit trail is broken")
+
+    reloader = SighupReloader(
+        store, repo_root=tree, config_dir=tree / "config", environ={}, audit=bad_sink
+    )
+    reloader.install()
+    with caplog.at_level(logging.ERROR, logger="app.config.reload"):
+        try:
+            await _signal_and_drain(reloader)
+        finally:
+            reloader.uninstall()
+    # The reload itself succeeded; the broken trail is logged loudly,
+    # never swallowed, never folded into the config outcome.
+    assert store.current.version == 2
+    assert reloader.last_report is not None and reloader.last_report.ok
+    assert any("audit sink failed" in r.getMessage() for r in caplog.records)
