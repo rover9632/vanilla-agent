@@ -168,7 +168,7 @@ class Event(BaseModel):
 
 ## 7. HTTP API
 
-前缀 `/api/v1`。**鉴权豁免是显式白名单**：免 session 的端点只有 `POST /auth/login`、`POST /auth/register`（开放注册，受 per-IP 限速；`registration.open=false` 可关）、`GET /healthz`。其余全部要求 session cookie，**包括 `/auth/me`、`POST /auth/logout`、`POST /auth/password`**。
+前缀 `/api/v1`。**鉴权豁免是显式白名单，而且是 `(方法, 路径)` 二元组**：免 session 的端点只有 `POST /auth/login`、`POST /auth/register`（开放注册，受 per-IP 限速；`registration.open=false` 可关）、`GET /healthz`。白名单由 `app.auth.deps.SessionAuthMiddleware` 在路由之前执行（不是路径前缀规则：前缀会把将来 `/auth/` 下的新端点默认变成免鉴权）；未命中白名单又没有有效 session 的请求一律 401，**装配错只会让登录不可用，不会让数据可访问**。处理顺序：session 解析 → CSRF（T3.4）→ 路由。其余全部要求 session cookie，**包括 `/auth/me`、`POST /auth/logout`、`POST /auth/password`**。
 
 **没有 `/admin/*`**（无 admin 角色，ADR-004）：运维动作全部走 shell（SIGHUP / `python -m app.config` / `scripts/*.py`）；用户侧完整配置面不外泄，只留脱敏视图。
 
@@ -197,7 +197,7 @@ class Event(BaseModel):
 
 逐条完整版见 plan §8；此处为不变的安全姿态。
 
-- **认证**：口令 `hashlib.scrypt(N=2**15, r=16, p=1, dklen=32)`，**参数与 salt 随行入库**（`users.pw_alg` = 参数串、`users.pw_hash` = `hex(salt)$hex(dk)`），因此提代价只需改一处默认值 + 登录成功时重写；比较用 `hmac.compare_digest`，未知账号的登录同样付一次 KDF 代价（防时序枚举）。session 为 opaque token，DB 存 sha256，cookie `HttpOnly; SameSite=Lax; Secure(prod)`、滑动 30 天；登录限速（IP+email）。没有 cookie 签名密钥 —— 查表式校验不需要它。
+- **认证**：口令 `hashlib.scrypt(N=2**15, r=16, p=1, dklen=32)`，**参数与 salt 随行入库**（`users.pw_alg` = 参数串、`users.pw_hash` = `hex(salt)$hex(dk)`），因此提代价只需改一处默认值 + 登录成功时重写；比较用 `hmac.compare_digest`，未知账号的登录同样付一次 KDF 代价（防时序枚举）。session 为 opaque token（`vanilla_session`），DB 只存 sha256，cookie `HttpOnly; SameSite=Lax; Secure(prod)`，滑动 30 天：剩余 ≤ TTL/2 才续期并重新下发 cookie，`last_seen_at` 按 1h 粒度刷新；**吊销 = 删行**（没有 revoked 标志可被遗忘），且 `status='active'` 谓词在解析查询的 JOIN 内 —— 禁用即刻掐断已在世的 session。改口令需当前口令，并吊销其余 session。登录限速（IP+email，T3.4）。没有 cookie 签名密钥 —— 查表式校验不需要它。
 - **授权**：所有 repo 查询强制带 `user_id` 谓词；除 `/capabilities` 外一切端点只按 principal 取数（不得用他人 id 作查询参数）。权限分层只有"HTTP 面（任何注册用户，看自己）vs shell 面（运维）"两层。
 - **CSRF**：double-submit + `X-CSRF-Token`；豁免 `login/register`（无 cookie 的新浏览器否则死锁），`password` 不豁免（必须有已认证 principal）。
 - **沙箱威胁模型**：每 workspace 一个长生命周期容器，`docker exec` 执行；`--cap-drop ALL`、`no-new-privileges`、`--memory/--cpus/--pids-limit`、`--tmpfs /tmp`、非 root、只 bind mount 本用户目录。网络三档（`settings.sandbox.network_mode`）：**`none`（缺省，运行期零网络，连内部 DNS 都没有）** / `internal` / `per_user_bridge`；放宽档必须每用户一张自定义网络；**禁止默认 `bridge`**（同网段互通打破跨用户隔离）。`none` 的连带要求：镜像预烘焙工具链、网络失败翻译成人话、留一条"全程无网冒烟"。已知残余风险全部成文不掩饰：共享内核（runc）不抗针对性内核提权；放宽网络 ⇒ 同网段内网设备可达 + prompt injection 成 pivot/外泄通道；**`http_fetch` 是 host 侧工具，不受容器网络档约束**，其 SSRF/allowlist 需求与网络档无关。

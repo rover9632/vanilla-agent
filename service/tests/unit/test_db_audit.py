@@ -192,6 +192,11 @@ def test_no_http_write_or_read_surface() -> None:
 def test_action_enum_values_are_the_plan_vocabulary() -> None:
     assert {a.value for a in AuditAction} == {
         "login",
+        # T3.2 added these two: a failed login is operator evidence (anonymous
+        # row, §8.2) and a password change is the one credential event whose
+        # consequence — every other session revoked — deserves a trail entry.
+        "login_failed",
+        "password_changed",
         "logout",
         "session_grant",
         "approve",

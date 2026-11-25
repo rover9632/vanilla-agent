@@ -57,7 +57,9 @@ class AuditAction(StrEnum):
     """
 
     LOGIN = "login"  # T3.2
+    LOGIN_FAILED = "login_failed"  # T3.2 (anonymous: operator evidence, §8.2)
     LOGOUT = "logout"  # T3.2
+    PASSWORD_CHANGED = "password_changed"  # T3.2 (/auth/password + sessions revoked)
     SESSION_GRANT = "session_grant"  # §8.9: grant 只进内存，痕迹在这
     APPROVE = "approve"  # T8.2: resolve(allow) 带身份
     DENY = "deny"  # T8.2: resolve(deny)
