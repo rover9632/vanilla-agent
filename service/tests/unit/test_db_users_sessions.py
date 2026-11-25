@@ -32,6 +32,8 @@ from app.db.sqlite import SqliteDatabase, open_connection
 from app.db.users import (
     User,
     UserRepo,
+    get_by_email_sync,
+    get_sync,
     list_sync,
     set_quota_sync,
     set_status_sync,
@@ -680,3 +682,47 @@ def db_path_setup(tmp_path: Path) -> Path:
     finally:
         conn.close()
     return path
+
+
+# --- shell-side identity lookup + status filter (used by the T3.3 CLIs) -------
+
+
+async def test_shell_lookups_find_the_same_row_the_http_side_does(
+    db: SqliteDatabase, users: UserRepo
+) -> None:
+    """`disable_user.py` accepts `--user-id` or `--email`, so both sync getters
+    must agree with the async lookup on COLLATE NOCASE semantics."""
+    user = await make_user(db, users, email="Ada@Example.test")
+    conn = raw_conn(db)
+    try:
+        assert unwrap(get_sync(conn, user.id)).id == user.id
+        assert unwrap(get_by_email_sync(conn, "ada@example.test")).id == user.id
+        assert get_sync(conn, "no-such-user") is None
+        assert get_by_email_sync(conn, "nobody@example.test") is None
+        with pytest.raises(ValueError):
+            get_by_email_sync(conn, "  ")
+    finally:
+        conn.close()
+
+
+async def test_list_sync_status_filter_runs_before_the_limit(
+    db: SqliteDatabase, users: UserRepo
+) -> None:
+    """ "who is disabled" must not degrade into "how many of the newest N happen
+    to be disabled" — the filter belongs in the SQL, ahead of LIMIT."""
+    for i in range(3):
+        await make_user(db, users, email=f"u{i}@example.test")
+    conn = raw_conn(db)
+    try:
+        target = unwrap(get_by_email_sync(conn, "u1@example.test"))
+        set_status_sync(conn, target.id, "disabled")
+        assert [u.email for u in list_sync(conn, status="disabled")] == [
+            "u1@example.test"
+        ]
+        assert len(list_sync(conn, status="active", limit=2)) == 2
+        assert list_sync(conn, email="u0@example.test", status="active")
+        assert list_sync(conn, email="u1@example.test", status="active") == []
+        with pytest.raises(ValueError, match="status"):
+            list_sync(conn, status="banned")
+    finally:
+        conn.close()

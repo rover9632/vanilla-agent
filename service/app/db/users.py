@@ -281,24 +281,53 @@ def apply_password_sync(
 
 
 def list_sync(
-    conn: sqlite3.Connection, *, limit: int = 100, email: str | None = None
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 100,
+    email: str | None = None,
+    status: str | None = None,
 ) -> list[User]:
     """`scripts/list_users.py` (§7: 运维面). Cross-user enumeration is exactly
-    what the HTTP surface must not be able to do."""
+    what the HTTP surface must not be able to do.
+
+    Filters apply before the LIMIT, so `--status disabled` answers "who is
+    disabled" rather than "how many of the newest N are disabled".
+    """
     if limit < 1:
         raise ValueError(f"limit must be >= 1 (got {limit})")
-    if email is None:
-        rows = conn.execute(
-            f"SELECT {_COLUMNS} FROM users ORDER BY created_at DESC, id LIMIT ?",
-            (limit,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            f"SELECT {_COLUMNS} FROM users WHERE email = ?"
-            " ORDER BY created_at DESC, id LIMIT ?",
-            (_clean_email(email), limit),
-        ).fetchall()
-    return [_to_user(r) for r in rows]
+    if status is not None and status not in _STATUSES:
+        raise ValueError(f"status must be one of {sorted(_STATUSES)}")
+    where: list[str] = []
+    params: list[object] = []
+    if email is not None:
+        where.append("email = ?")
+        params.append(_clean_email(email))
+    if status is not None:
+        where.append("status = ?")
+        params.append(status)
+    sql = f"SELECT {_COLUMNS} FROM users"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC, id LIMIT ?"
+    params.append(limit)
+    return [_to_user(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def get_sync(conn: sqlite3.Connection, user_id: EntityId) -> User | None:
+    """Fetch one account by id, for the CLIs (`disable_user`, `set_user_quota`
+    resolve their `--user-id`/`--email` target through this)."""
+    row = conn.execute(
+        f"SELECT {_COLUMNS} FROM users WHERE id = ?", (as_entity_id(user_id),)
+    ).fetchone()
+    return None if row is None else _to_user(row)
+
+
+def get_by_email_sync(conn: sqlite3.Connection, email: str) -> User | None:
+    """The CLIs' email lookup (same COLLATE NOCASE semantics as the async one)."""
+    row = conn.execute(
+        f"SELECT {_COLUMNS} FROM users WHERE email = ?", (_clean_email(email),)
+    ).fetchone()
+    return None if row is None else _to_user(row)
 
 
 def set_status_sync(conn: sqlite3.Connection, user_id: str, status: str) -> None:

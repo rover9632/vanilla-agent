@@ -25,7 +25,7 @@ response by being added to the model.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Literal
 
@@ -34,7 +34,9 @@ from pydantic import BaseModel
 
 from app.auth.deps import AuthedSession
 from app.auth.passwords import PasswordDataError, PasswordInputError
+from app.auth.registration import RegistrationPolicy, RegistrationService
 from app.auth.sessions import SessionService, session_cookie_header
+from app.config.schema import Settings
 from app.core.errors import (
     AuthenticationError,
     InvalidRequestError,
@@ -66,6 +68,18 @@ def auth_domain_errors() -> Generator[None]:
 
 
 # --- bodies / views -----------------------------------------------------------
+
+
+class RegisterBody(BaseModel):
+    """`POST /auth/register` (§7, open registration).
+
+    Deliberately *with* a strength floor and *without* a session: registering
+    creates an account, it does not authenticate one — §8.11's guardrails are
+    about who may create an account, and the front end's next call is login.
+    """
+
+    email: str
+    password: str
 
 
 class LoginBody(BaseModel):
@@ -105,6 +119,14 @@ class AuthUser(BaseModel):
     last_login_at: str | None
     max_concurrent_runs: int
     daily_token_budget: int
+
+
+class RegisterResponse(BaseModel):
+    """Identity only. No `ip_accounts_today` and no quota-cap echo: the 429 body
+    already tells a caller when they are over the limit, and telling them how
+    much room is left turns the guardrail into a probe."""
+
+    user: AuthUser
 
 
 class LoginResponse(BaseModel):
@@ -168,11 +190,52 @@ def _view(user: User, expires_at: str) -> MeResponse:
     return MeResponse(user=_user_view(user), session_expires_at=expires_at)
 
 
-def build_router(auth: SessionService, *, secure_cookie: bool = True) -> APIRouter:
-    """`/auth/*` except `register` (T3.3). Mount under the API prefix, and put
-    :class:`app.auth.deps.SessionAuthMiddleware` in front of it — the exemption
-    list there is what keeps login reachable without a session."""
+def registration_policy(settings: Settings) -> RegistrationPolicy:
+    """The one mapping from config vocabulary to the auth layer's.
+
+    Lives here (not in :mod:`app.auth.registration`) so the dependency direction
+    stays app.api -> app.auth -> app.db: the HTTP layer is the only place that
+    knows a config snapshot exists, and it hands policy across as plain data.
+    """
+    registration = settings.registration
+    limits = settings.limits
+    return RegistrationPolicy(
+        open=registration.open,
+        per_ip_hourly=registration.per_ip_rate,
+        per_ip_daily=registration.per_ip_daily,
+        default_max_concurrent_runs=limits.max_concurrent_runs,
+        default_daily_token_budget=limits.per_user_daily_tokens,
+    )
+
+
+def build_router(
+    auth: SessionService,
+    *,
+    registration: RegistrationService,
+    get_policy: Callable[[], RegistrationPolicy],
+    secure_cookie: bool = True,
+) -> APIRouter:
+    """`/auth/*`: register, login, me, logout, password. Mount under the API
+    prefix, and put :class:`app.auth.deps.SessionAuthMiddleware` in front of it —
+    the exemption list there is what keeps login and register reachable without a
+    session (§7). Both services are required arguments so a deployment cannot
+    ship registration quietly disabled by forgetting a dependency.
+
+    `get_policy` is a *callable*, not a snapshot: registration limits are read
+    per request, so a SIGHUP reload changes the next signup without a restart
+    (same reasoning as `app.api.capabilities`). T5.2 passes
+    `lambda: registration_policy(store.current.settings)`; tests pass a literal.
+    """
     router = APIRouter()
+
+    @router.post("/auth/register", response_model=RegisterResponse, status_code=201)
+    async def register(body: RegisterBody, request: Request) -> RegisterResponse:
+        policy = get_policy()
+        with auth_domain_errors():
+            outcome = await registration.register(
+                body.email, body.password, policy=policy, ip=_client_ip(request)
+            )
+        return RegisterResponse(user=_user_view(outcome.user))
 
     @router.post("/auth/login", response_model=LoginResponse)
     async def login(

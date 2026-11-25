@@ -207,7 +207,7 @@ class Event(BaseModel):
 - **插件信任**：`enabled` 控制装配、`trusted` 才允许进程内 Python entry point（in-process == service 权限）；两者都是需评审的文件变更，不存在"运行时管理员点的勾"。
 - **权限不可自批**：run 内永不写规则文件；`always` 档已删除；`session` 授权只进内存 TTL 表并写 `audit_log`；审批必须来自带用户身份的 resolve 请求。
 - **配额闸门（开放注册 + 全局单 key ⇒ 硬需求）**：per-run（max_turns/墙钟/单工具输出字节）、per-user（`max_concurrent_runs`=1 默认/`daily_token_budget`）、**global 两道硬闸**：`global_hourly_tokens` 账户级熔断（N 个用户各自不超限、合计也能烧穿同一把 key）与 `sandbox.max_live_containers`（核定原则 `containers × per-container memory ≲ 宿主可用内存的 1/3`，默认 8 须在部署时按实际资源复核）。超限返回 429 排队提示，不静默丢弃。
-- **开放注册护栏**：注册 per-IP 限速 + 每日上限、`registration.open` 一键关、新账号取最保守预算档且异常用量写审计可 CLI 一键 disable、`/capabilities` 不外泄配置结构。**残余风险由部署者显式确认**：公网监听 + `open=true` 时 `config-check` 报 error。
+- **开放注册护栏**（T3.3 落地）：两个独立的进程内滑窗桶 —— 每 IP 每小时**尝试**数（畸形请求也计数，且在 scrypt 之前消耗）与每 IP **每日建号**数（只在真的落库时扣减，所以被拒的请求不吃配额）；`registration.open` 一键关；口令强度下限 12 字符写在 `app/auth/registration.py`（放宽它=改代码走评审，不是配置项）；邮箱只做形状校验，无 MX/投递声明；新账号取最保守预算档且异常用量写审计、可 CLI 一键 disable；`/capabilities` 不外泄配置结构。**它是刹车不是墙**：进程内计数、重启即清，「只有真人能注册」仍是 §13.2-Q9 的开放问题。**残余风险由部署者显式确认**：公网监听 + `open=true` 时 `config-check` 报 error。
 
 ## 9. HITL 与权限语义（运行面）
 

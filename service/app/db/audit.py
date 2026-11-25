@@ -65,7 +65,9 @@ class AuditAction(StrEnum):
     DENY = "deny"  # T8.2: resolve(deny)
     RELOAD = "reload"  # T5.2: SIGHUP outcome (incl. refusals)
     CONFIG_CHECK_FAILED = "config_check_failed"  # T5.2: bootstrap 审计失败
+    USER_REGISTERED = "user_registered"  # T3.3: open registration (§8.11)
     USER_DISABLED = "user_disabled"  # T3.3: ops CLI disable_user
+    USER_ENABLED = "user_enabled"  # T3.3: disable_user --enable (undo of the above)
     USER_QUOTA_CHANGED = "user_quota_changed"  # T3.3: ops CLI set_user_quota
     USAGE_ANOMALY = "usage_anomaly"  # §8.11(c): 24h 顶到 daily 预算
     GLOBAL_BREAKER = "global_breaker"  # T13.4: global_hourly_tokens 熔断

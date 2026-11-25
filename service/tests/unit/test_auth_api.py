@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -35,9 +36,11 @@ from app.auth.deps import (
     SessionAuthMiddleware,
     exempt_paths,
 )
+from app.auth.registration import RegistrationPolicy, RegistrationService
 from app.auth.sessions import COOKIE_NAME, SessionService
 from app.core.clock import FakeClock, use_clock
 from app.core.errors import install_error_handlers
+from app.core.ratelimit import RateLimiter
 from app.db.migrate import migrate_database
 from app.db.sqlite import SqliteDatabase, open_connection
 from app.db.users import UserRepo, set_status_sync
@@ -45,6 +48,16 @@ from app.db.users import UserRepo, set_status_sync
 TTL_S = 30 * 86400
 START = datetime(2026, 1, 1, tzinfo=UTC)
 PW = "hunter2-correct-horse"
+NEW_SIGNUP_PW = "a-long-enough-signup-passphrase"
+#: A permissive-but-tight policy: small windows make the 429 gates testable in
+#: a handful of requests instead of a hundred.
+POLICY = RegistrationPolicy(
+    open=True,
+    per_ip_hourly=5,
+    per_ip_daily=3,
+    default_max_concurrent_runs=1,
+    default_daily_token_budget=1000,
+)
 NEW_PW = "a-brand-new-passphrase-π"
 LEGACY = passwords.ScryptParams(n=1024, r=16, p=1, dklen=32)
 
@@ -84,11 +97,38 @@ async def ada(db: SqliteDatabase) -> str:
 
 
 def make_app(
-    auth: SessionService, *, secure_cookie: bool = False, with_middleware: bool = True
+    db: SqliteDatabase,
+    auth: SessionService | None = None,
+    *,
+    registration: RegistrationService | None = None,
+    policy: RegistrationPolicy | None = None,
+    limiter: RateLimiter | None = None,
+    secure_cookie: bool = False,
+    with_middleware: bool = True,
 ) -> FastAPI:
+    """The T5.2 assembly, rebuilt per test: handlers + gate + services.
+
+    Defaults exist for the test's sake only — production `build_router` makes
+    the registration service and policy getter required, so an assembly that
+    forgets them does not build.
+    """
+    auth = auth if auth is not None else SessionService(db, ttl_s=TTL_S)
+    registration = (
+        registration
+        if registration is not None
+        else RegistrationService(
+            db, limiter=limiter if limiter is not None else RateLimiter()
+        )
+    )
+    effective = policy if policy is not None else POLICY
     app = FastAPI()
     install_error_handlers(app)
-    router = build_router(auth, secure_cookie=secure_cookie)
+    router = build_router(
+        auth,
+        registration=registration,
+        get_policy=lambda: effective,
+        secure_cookie=secure_cookie,
+    )
 
     probe = APIRouter()
 
@@ -113,7 +153,7 @@ def make_app(
 @pytest.fixture
 async def client(db: SqliteDatabase, ada: str) -> AsyncIterator[httpx.AsyncClient]:
     auth = SessionService(db, ttl_s=TTL_S)
-    app = make_app(auth)
+    app = make_app(db, auth)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://testserver"
@@ -210,7 +250,7 @@ async def test_login_cookie_carries_the_section_8_attributes(
 
 async def test_secure_cookie_flag_is_honored(db: SqliteDatabase, ada: str) -> None:
     auth = SessionService(db, ttl_s=TTL_S)
-    app = make_app(auth, secure_cookie=True)
+    app = make_app(db, auth, secure_cookie=True)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
@@ -363,7 +403,7 @@ async def test_a_route_without_the_middleware_fails_closed(
     """The belt: `AuthedPrincipal` refuses when no session was resolved, so a
     T5.2 assembly that forgets the middleware cannot open a route by accident."""
     auth = SessionService(db, ttl_s=TTL_S)
-    app = make_app(auth, with_middleware=False)
+    app = make_app(db, auth, with_middleware=False)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
@@ -464,7 +504,7 @@ async def test_password_change_flow_end_to_end(
     proved itself)."""
     await login(client)  # session A
     other = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(SessionService(db, ttl_s=TTL_S))),
+        transport=httpx.ASGITransport(app=make_app(db)),
         base_url="http://testserver",
     )
     async with other:
@@ -556,7 +596,7 @@ async def test_corrupt_stored_credential_becomes_a_500_not_a_401(
         conn.close()
     auth = SessionService(db, ttl_s=TTL_S)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth)),
+        transport=httpx.ASGITransport(app=make_app(db, auth)),
         base_url="http://testserver",
     ) as client:
         r = await client.post(
@@ -578,7 +618,8 @@ async def test_middleware_leaves_no_scope_key_behind(
     request in the same task inherit an identity."""
     auth = SessionService(db, ttl_s=TTL_S)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth)), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=make_app(db, auth)),
+        base_url="http://testserver",
     ) as client:
         header = (await login(client)).headers["set-cookie"]
     token = header.split(";")[0].split("=", 1)[1]
@@ -619,10 +660,11 @@ async def test_the_envelope_is_identical_from_gate_and_from_handler(
     the same keys and code, so no client branches on where it came from."""
     auth = SessionService(db, ttl_s=TTL_S)
     gated = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth)), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=make_app(db, auth)),
+        base_url="http://testserver",
     )
     bare = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth, with_middleware=False)),
+        transport=httpx.ASGITransport(app=make_app(db, auth, with_middleware=False)),
         base_url="http://testserver",
     )
     async with gated, bare:
@@ -679,7 +721,7 @@ async def test_a_login_without_a_user_agent_stores_null(
     header must not become the string "None" in the row."""
     auth = SessionService(db, ttl_s=TTL_S)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth)),
+        transport=httpx.ASGITransport(app=make_app(db, auth)),
         base_url="http://testserver",
     ) as client:
         del client.headers["user-agent"]  # httpx sends one by default
@@ -696,7 +738,7 @@ async def test_a_login_without_a_user_agent_stores_null(
         # ... and a long one is truncated, not stored whole (free-form client
         # text sitting in a row next to the audit trail).
         long_client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=make_app(auth)),
+            transport=httpx.ASGITransport(app=make_app(db, auth)),
             base_url="http://testserver",
             headers={"user-agent": "u" * 600},
         )
@@ -727,7 +769,8 @@ async def test_me_without_an_account_behind_the_session_is_401(
     monkeypatch.setattr(SessionService, "current_user", nobody)
     auth = SessionService(db, ttl_s=TTL_S)
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=make_app(auth)), base_url="http://testserver"
+        transport=httpx.ASGITransport(app=make_app(db, auth)),
+        base_url="http://testserver",
     ) as client:
         assert (
             await client.post(
@@ -738,3 +781,241 @@ async def test_me_without_an_account_behind_the_session_is_401(
         r = await client.get("/api/v1/auth/me")
     assert r.status_code == 401
     assert envelope(r)["code"] == "unauthenticated"
+
+
+# --- T3.3: open registration over HTTP --------------------------------------
+
+
+CLOSED_POLICY = replace(POLICY, open=False)
+TIGHT_POLICY = replace(POLICY, per_ip_hourly=2, per_ip_daily=1)
+
+
+def client_for(db: SqliteDatabase, policy: RegistrationPolicy) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=make_app(db, policy=policy)),
+        base_url="http://testserver",
+    )
+
+
+async def test_register_then_login_then_me(db: SqliteDatabase) -> None:
+    """The plan's first T3.3 gate end to end: signup creates an account that
+    login authenticates immediately — no activation, no email round trip (§7
+    lists none, and §13.2-Q9 keeps verification out of v1)."""
+    async with client_for(db, POLICY) as client:
+        r = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "newcomer@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert body["user"]["email"] == "newcomer@example.test"
+        assert body["user"]["status"] == "active"
+        # 201 is the whole answer: no session is issued by registering.
+        assert "session_expires_at" not in body
+        assert r.headers.get_list("set-cookie") == []
+
+        login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "newcomer@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert login.status_code == 200, login.text
+        assert (await client.get("/api/v1/auth/me")).status_code == 200
+
+
+async def test_registration_is_reachable_with_no_cookie_at_all(
+    db: SqliteDatabase,
+) -> None:
+    """§7's exemption, and the precondition for T3.4's CSRF carve-out: a brand
+    new client with an empty jar must be able to sign up."""
+    async with client_for(db, POLICY) as client:
+        assert client.cookies == {}
+        r = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "fresh@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert r.status_code == 201
+        # ... while every other endpoint still refuses the same client.
+        assert (await client.get("/api/v1/auth/me")).status_code == 401
+
+
+async def test_closed_registration_is_403_and_stores_nothing(
+    db: SqliteDatabase,
+) -> None:
+    """`settings.registration.open=false` is the one switch an operator reaches
+    for first, so it must answer before anything else does."""
+    async with client_for(db, CLOSED_POLICY) as client:
+        r = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "blocked@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert r.status_code == 403
+        assert envelope(r)["code"] == "permission_denied"
+        assert "open=false" in envelope(r)["message"]
+    conn = open_connection(db.path)
+    try:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM users WHERE email LIKE 'blocked%'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
+async def test_per_ip_daily_allowance_returns_429_without_storing(
+    db: SqliteDatabase,
+) -> None:
+    """§8.11(a)+(b) over the wire: the second signup from one address trips the
+    daily cap, answers 429 with a Retry-After hint, and leaves no row."""
+    async with client_for(db, TIGHT_POLICY) as client:
+        first = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "one@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert first.status_code == 201
+        second = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "two@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert second.status_code == 429
+        assert envelope(second)["code"] == "rate_limited"
+        assert int(second.headers["retry-after"]) > 0
+    conn = open_connection(db.path)
+    try:
+        emails = [r[0] for r in conn.execute("SELECT email FROM users")]
+    finally:
+        conn.close()
+    assert emails == ["one@example.test"]
+
+
+async def test_per_ip_hourly_window_counts_malformed_attempts_too(
+    db: SqliteDatabase,
+) -> None:
+    """A limit that only counted well-formed signups could be probed for free;
+    capacity 2 here, and the second request is garbage."""
+    policy = replace(POLICY, per_ip_hourly=2, per_ip_daily=10)
+    async with client_for(db, policy) as client:
+        assert (
+            await client.post(
+                "/api/v1/auth/register",
+                json={"email": "a@example.test", "password": NEW_SIGNUP_PW},
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                "/api/v1/auth/register",
+                json={"email": "not-an-email", "password": NEW_SIGNUP_PW},
+            )
+        ).status_code == 400
+        third = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "b@example.test", "password": NEW_SIGNUP_PW},
+        )
+        assert third.status_code == 429
+
+
+async def test_duplicate_email_is_a_conflict_over_http(db: SqliteDatabase) -> None:
+    async with client_for(db, replace(POLICY, per_ip_daily=10)) as client:
+        body = {"email": "same@example.test", "password": NEW_SIGNUP_PW}
+        assert (
+            await client.post("/api/v1/auth/register", json=body)
+        ).status_code == 201
+        r = await client.post("/api/v1/auth/register", json=body)
+        assert r.status_code == 409
+        assert envelope(r)["code"] == "conflict"
+
+
+@pytest.mark.parametrize(
+    ("email", "password", "status"),
+    [
+        ("nope", NEW_SIGNUP_PW, 400),
+        ("a@b", NEW_SIGNUP_PW, 400),
+        ("x@example.test", "tooshort", 400),
+        ("x@example.test", "", 400),
+        ("x@example.test", "q" * 4000, 400),
+    ],
+    ids=["no-at", "bad-tld", "weak-password", "empty-password", "over-long"],
+)
+async def test_bad_bodies_answer_400_not_500(
+    db: SqliteDatabase, email: str, password: str, status: int
+) -> None:
+    async with client_for(db, POLICY) as client:
+        r = await client.post(
+            "/api/v1/auth/register", json={"email": email, "password": password}
+        )
+        assert r.status_code == status
+        assert envelope(r)["code"] == "invalid_request"
+        if password:
+            assert password[:10] not in r.text
+
+
+async def test_registration_writes_the_audit_row_with_the_peer_address(
+    db: SqliteDatabase,
+) -> None:
+    async with client_for(db, POLICY) as client:
+        assert (
+            await client.post(
+                "/api/v1/auth/register",
+                json={"email": "watched@example.test", "password": NEW_SIGNUP_PW},
+            )
+        ).status_code == 201
+    conn = open_connection(db.path)
+    try:
+        trail = conn.execute(
+            "SELECT action, user_id, target, ip, detail_json FROM audit_log"
+        ).fetchall()
+        stored_ip = conn.execute(
+            "SELECT register_ip FROM users WHERE email = 'watched@example.test'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert [r["action"] for r in trail] == ["user_registered"]
+    assert trail[0]["user_id"] == trail[0]["target"]  # the new account's own row
+    assert stored_ip and trail[0]["ip"] == stored_ip
+    assert '"ip_accounts_today":1' in trail[0]["detail_json"]
+
+
+async def test_register_response_carries_no_credential_or_session_material(
+    db: SqliteDatabase,
+) -> None:
+    async with client_for(db, POLICY) as client:
+        r = await client.post(
+            "/api/v1/auth/register",
+            json={"email": "quiet@example.test", "password": NEW_SIGNUP_PW},
+        )
+    # `daily_token_budget` legitimately contains "token", so the needles name
+    # the actual secret shapes: the columns, the algorithm tag, the cookie.
+    for needle in ("pw_hash", "pw_alg", "scrypt$", "vanilla_session", "role", "admin"):
+        assert needle not in r.text
+    assert NEW_SIGNUP_PW not in r.text
+
+
+def test_registration_policy_reads_the_shipped_settings_defaults() -> None:
+    """The one seam between config vocabulary and the auth layer, pinned against
+    a real `Settings()`: if a field is renamed (§5's `per_ip_rate`,
+    `per_user_daily_tokens`), the signup path must fail here, not silently send
+    an empty policy or a zero limit to production."""
+    from pydantic import SecretStr
+
+    from app.api.auth import registration_policy
+    from app.config.schema import ProviderConfig, Settings
+
+    # Only `provider` is mandatory (§5); every other section carries its own
+    # conservative default, which is exactly what a signup seeds from.
+    shipped = Settings(
+        provider=ProviderConfig(
+            base_url="https://api.example.test/v1",
+            api_key=SecretStr("test-key"),
+            model_name="test-model",
+        )
+    )
+    policy = registration_policy(shipped)
+    assert policy.open is shipped.registration.open
+    assert policy.per_ip_hourly == shipped.registration.per_ip_rate
+    assert policy.per_ip_daily == shipped.registration.per_ip_daily
+    assert policy.default_max_concurrent_runs == shipped.limits.max_concurrent_runs
+    assert policy.default_daily_token_budget == shipped.limits.per_user_daily_tokens
+    # §8.11's posture: open by default, but the budget is the conservative one.
+    assert policy.default_max_concurrent_runs == 1

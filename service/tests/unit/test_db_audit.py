@@ -203,7 +203,9 @@ def test_action_enum_values_are_the_plan_vocabulary() -> None:
         "deny",
         "reload",
         "config_check_failed",
+        "user_registered",  # T3.3 open registration
         "user_disabled",
+        "user_enabled",  # T3.3: disable_user --enable
         "user_quota_changed",
         "usage_anomaly",
         "global_breaker",

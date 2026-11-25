@@ -31,6 +31,10 @@ help:
 lint:
 	cd service && $(UV) run ruff check .
 	cd service && $(UV) run ruff format --check .
+	@# scripts/ (T3.3 operator CLIs) has no pyproject of its own; the same ruff
+	@# gate covers it from here so an ops tool cannot drift in style or hygiene.
+	cd service && $(UV) run ruff check ../scripts
+	cd service && $(UV) run ruff format --check ../scripts
 	cd service && $(UV) run pyright
 	$(MAKE) --no-print-directory config-check
 

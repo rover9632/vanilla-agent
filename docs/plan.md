@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**22 / 81 TODO 完成**（r3.23）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 进行中**：T3.1（`app/auth/passwords.py`）、T3.2（`app/auth/{sessions,deps}.py` + `app/api/auth.py`）✅。下一项：T3.3（开放注册 + 运维 CLI）。（README 索引链接经确认不加）
+> 当前进度：**23 / 81 TODO 完成**（r3.24）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 进行中**：T3.1–T3.3 ✅（口令、cookie session、开放注册 + 三个运维 CLI）。下一项：T3.4（CSRF double-submit + 登录/注册两套限速桶）。（README 索引链接经确认不加）
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -352,7 +352,7 @@ config/                              # 随项目提交，服务只读
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/auth/register` `/auth/login` `/auth/logout` `/auth/password` | register 开放（无邀请码、无首账号特权），per-IP 限速 + 每日配额；`status` 仅运维 CLI 可改；`logout` 只吊销本次会话，`password` 需当前口令并吊销其余会话（T3.2） |
+| POST | `/auth/register` `/auth/login` `/auth/logout` `/auth/password` | register 开放（无邀请码、无首账号特权），per-IP 限速 + 每日配额，成功 201 且**不签发 session**（注册即可登录是 T3.3 的验收，下一步就是 login）；`status` 仅运维 CLI 可改；`logout` 只吊销本次会话，`password` 需当前口令并吊销其余会话（T3.2） |
 | GET | `/auth/me` | 当前用户 + 能力位（T3.2 落地口径：身份 + 本人配额 + 会话到期时间；能力面本身仍只在 `/capabilities`，无 role 字段） |
 | POST | `/threads` | 建 thread（`model`/`permission_mode` 需在 snapshot 允许集合内） |
 | GET | `/threads` `/threads/{id}` `/threads/{id}/messages` | 列表（游标分页）/详情/历史 |
@@ -401,7 +401,7 @@ SSE 细节：
     - `per-run`：`max_turns`、wall-clock 上限、单 tool 输出字节上限。
     - `per-user`：`max_concurrent_runs`（默认 **1**）、`daily_token_budget`、注册时从 `settings.yaml` 落默认值，之后 CLI 可调。
     - **`global`：两道别人绕不过去的闸门** —— (a) `global_hourly_tokens`：账户级熔断。因为凭据只有一把（§13-D2），N 个注册用户各自不超限、加起来照样能烧穿账户；(b) `sandbox.max_live_containers`：容器数上限 + LRU 空闲回收 + 超限时 429 排队提示（不是静默丢弃）。核定原则：`max_live_containers × sandbox 单容器内存上限 ≲ 宿主可用内存的 1/3`（要给 service、web、宿主其他进程留余量）；默认取 **8**（每容器 2g ⇒ 16g），T1.5 落地时按部署环境实际资源复核并在 `config-check` 里报告越界。
-11. **开放注册护栏（§13-D3 的代价，必须与注册功能同期落地）**：`POST /auth/register` 无邀请码、无首账号特权 ⇒ 攻击面从"已知用户"变成"全网"。护栏四条，缺一都不该开：(a) 注册 per-IP 限速 + per-IP 每日注册数上限（`core/ratelimit.py`，与登录桶分开）；(b) `settings.registration.open` 可一键关闭（默认 true，运维部署到公网前必须显式确认）；(c) 新账号默认 `status=active` 但预算取最保守档，异常用量（如 24h 内顶到 `daily_token_budget`）写 `audit_log` 并可在 CLI 一键 disable；(d) `/capabilities` 只回"我能用什么"，不外泄配置结构（§7）。**明确写下的残余风险**：这个服务一旦公网开放注册，实质是"任何人都能租用一台有 docker 沙箱、能出网、能花你钱的机器跑 agent"，风险接受度应由部署者决定，不是由我们的默认值替他决定 —— 所以 `registration.open` 在 `config-check` 里若为 true 且服务监听非 loopback，会打印一条 error 级提示。
+11. **开放注册护栏（§13-D3 的代价，必须与注册功能同期落地）**：`POST /auth/register` 无邀请码、无首账号特权 ⇒ 攻击面从"已知用户"变成"全网"。护栏四条，缺一都不该开：(a) 注册 per-IP 限速 + per-IP 每日注册数上限（`core/ratelimit.py`，与登录桶分开）——**T3.3 已落地**：两个独立桶 `register_attempt`（每 IP 每小时，畸形请求也计数，且先于 scrypt 消耗，所以洪水不会让进程按次付 64 MiB）与 `register_day`（每 IP 每日**只在真的建号时**扣减，故「超限 429 且不落库」成立）；计数器是**进程内单调时钟滑窗**，重启即清、多进程会按 worker 数放大⇒ 它是「减缓批量开号」的闸，不是「只有真人能注册」的墙（后者见 §13.2-Q9）；取不到对端地址时所有请求共用一个桶（方向是更严而非放开），且该占位键不写进 `users.register_ip`。口令强度下限 `MIN_PASSWORD_CHARS=12` 落在 `app/auth/registration.py`（放宽它=改代码走评审，不是配置项），邮箱只做形状+长度校验、不引 `email-validator`、不做 MX 探测；(b) `settings.registration.open` 可一键关闭（默认 true，运维部署到公网前必须显式确认）；(c) 新账号默认 `status=active` 但预算取最保守档，异常用量（如 24h 内顶到 `daily_token_budget`）写 `audit_log` 并可在 CLI 一键 disable；(d) `/capabilities` 只回"我能用什么"，不外泄配置结构（§7）。**明确写下的残余风险**：这个服务一旦公网开放注册，实质是"任何人都能租用一台有 docker 沙箱、能出网、能花你钱的机器跑 agent"，风险接受度应由部署者决定，不是由我们的默认值替他决定 —— 所以 `registration.open` 在 `config-check` 里若为 true 且服务监听非 loopback，会打印一条 error 级提示。
 
 ---
 
@@ -451,7 +451,7 @@ SSE 细节：
 |---|---|---|---|
 | T3.1 | `auth/passwords.py`：scrypt 哈希/校验（参数记录、constant-time 比较） | 单测：正/误口令、参数升级路径、哈希不含明文 | ✅ |
 | T3.2 | `auth/sessions.py` + `auth/deps.py`：登录签发 cookie、滑动过期、logout 吊销、`status=disabled` 账号在 session 解析阶段即拒（不只是登录时）、`/auth/*` 路由。**不实现 `require_admin`**（无 admin 角色，ADR-004） | e2e：登录→me→logout→me 401；过期 cookie 被拒；注册后被 disable → 已存在的 session 立即失效 | ✅ |
-| T3.3 | **开放注册**（`POST /auth/register`，无邀请码、无首账号特权、`status` 与配额取自 `settings.yaml` 默认）+ 运维 CLI：`scripts/set_user_quota.py`、`scripts/disable_user.py`、`scripts/list_users.py`（配额与禁用只能走 CLI，替代原 admin 端点） | 单测：注册→立即登录可用；`registration.open=false` 时 403；per-IP 超限 429；CLI 脚本改配额/禁用生效且写 `audit_log` | ⬜ |
+| T3.3 | **开放注册**（`POST /auth/register`，无邀请码、无首账号特权、`status` 与配额取自 `settings.yaml` 默认）+ 运维 CLI：`scripts/set_user_quota.py`、`scripts/disable_user.py`、`scripts/list_users.py`（配额与禁用只能走 CLI，替代原 admin 端点） | 单测：注册→立即登录可用；`registration.open=false` 时 403；per-IP 超限 429；CLI 脚本改配额/禁用生效且写 `audit_log` | ✅ |
 | T3.4 | CSRF double-submit（**豁免 login/register**，见 §8.3）+ token 签发点（`GET /auth/me` 与登录/注册成功响应）+ 安全 cookie 属性 + **两套独立限速桶**：登录（IP+email，防口令猜测）与注册（IP，per-hour + per-day，防批量开号，§8.11） | 测试：全新无 cookie 客户端 `POST /auth/login` 与 `POST /auth/register` 均成功（不被 CSRF 挡住）；登录后 `POST /threads/{id}/messages` 带 token 成功、缺 token 403；`POST /auth/password` 无 session 401（豁免白名单不覆盖它）；登录连续 5 次失败锁定；注册超 per-IP 每日上限返回 429 且不落库 | ⬜ |
 | T3.5 | `workspace/paths.py`：每用户 `data/workspaces/<user_id>/`、realpath 约束、`O_NOFOLLOW` 写入、symlink 越界拒绝 | 单测：`../../etc/passwd` 被拒、workspace 内正常、symlink 逃逸被拒 | ⬜ |
 
@@ -592,7 +592,13 @@ make config-check   # 配置校验 + 密钥扫描 + 引用完整性（改配置�
 make sandbox-build  # 构建沙箱镜像 vanilla-agent/sandbox:<tag>
 make gen-ts         # 事件 DTO → web/src/types/generated
 docker compose up   # 生产形态：service + web（config 目录只读挂载）
+
+# 运维 CLI（T3.3；§13-D3：没有 admin 端点，账号面只能从这里改）
+uv run python scripts/list_users.py     [--status active|disabled] [--email E] [--limit N] [--json]
+uv run python scripts/disable_user.py   (--email E | --user-id ID) [--enable] [--reason TEXT]
+uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concurrent-runs N] [--daily-token-budget N] [--reason TEXT]
 ```
+三个脚本共用 `scripts/_ops.py`（path bootstrap、连接、事务、输出）。它们**读部署环境但不需要 provider key**：给了 `--database` 就完全不碰 `load_env()`（应急禁用不该被一把缺失的密钥挡住），没给则按 `DATABASE_PATH` 解析。`list_users.py` 用只读连接打开库；两个写脚本把「改列 + 写 `audit_log`」放进同一个 `BEGIN IMMEDIATE` 事务，所以不存在改动成功而证据缺失的中间态；重复执行同一个 disable 是 no-op 且不再写审计行。
 
 `./data/` 布局：`vanilla.db`（含 WAL）、`artifacts/<sha[0:2]>/<sha>`、`workspaces/<user_id>/`、`backups/`。
 关键 env（部署面）：`OPENAI_API_KEY`、`SECRET_*`（供配置里 `${env:}` 引用）、`SESSION_COOKIE_SECURE`、`SESSION_TTL_DAYS`、`ALLOW_LOCAL_SANDBOX`、`CONFIG_ALLOW_LOCAL`、`SANDBOX_IMAGE`、`PUBLIC_BASE_URL`、`CONFIG_DIR`/`REPO_ROOT`、`LISTEN_ADDR`（T1.6 新增消费者：config-check 的 §8.11 监听闸门；T13.6 的 systemd unit 须与 uvicorn `--host` 同步导出它）。
