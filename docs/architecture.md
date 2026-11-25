@@ -197,7 +197,7 @@ class Event(BaseModel):
 
 逐条完整版见 plan §8；此处为不变的安全姿态。
 
-- **认证**：口令 `hashlib.scrypt`（参数入库以便升级）；session 为 opaque token，DB 存 sha256，cookie `HttpOnly; SameSite=Lax; Secure(prod)`、滑动 30 天；登录限速（IP+email）。没有 cookie 签名密钥 —— 查表式校验不需要它。
+- **认证**：口令 `hashlib.scrypt(N=2**15, r=16, p=1, dklen=32)`，**参数与 salt 随行入库**（`users.pw_alg` = 参数串、`users.pw_hash` = `hex(salt)$hex(dk)`），因此提代价只需改一处默认值 + 登录成功时重写；比较用 `hmac.compare_digest`，未知账号的登录同样付一次 KDF 代价（防时序枚举）。session 为 opaque token，DB 存 sha256，cookie `HttpOnly; SameSite=Lax; Secure(prod)`、滑动 30 天；登录限速（IP+email）。没有 cookie 签名密钥 —— 查表式校验不需要它。
 - **授权**：所有 repo 查询强制带 `user_id` 谓词；除 `/capabilities` 外一切端点只按 principal 取数（不得用他人 id 作查询参数）。权限分层只有"HTTP 面（任何注册用户，看自己）vs shell 面（运维）"两层。
 - **CSRF**：double-submit + `X-CSRF-Token`；豁免 `login/register`（无 cookie 的新浏览器否则死锁），`password` 不豁免（必须有已认证 principal）。
 - **沙箱威胁模型**：每 workspace 一个长生命周期容器，`docker exec` 执行；`--cap-drop ALL`、`no-new-privileges`、`--memory/--cpus/--pids-limit`、`--tmpfs /tmp`、非 root、只 bind mount 本用户目录。网络三档（`settings.sandbox.network_mode`）：**`none`（缺省，运行期零网络，连内部 DNS 都没有）** / `internal` / `per_user_bridge`；放宽档必须每用户一张自定义网络；**禁止默认 `bridge`**（同网段互通打破跨用户隔离）。`none` 的连带要求：镜像预烘焙工具链、网络失败翻译成人话、留一条"全程无网冒烟"。已知残余风险全部成文不掩饰：共享内核（runc）不抗针对性内核提权；放宽网络 ⇒ 同网段内网设备可达 + prompt injection 成 pivot/外泄通道；**`http_fetch` 是 host 侧工具，不受容器网络档约束**，其 SSRF/allowlist 需求与网络档无关。
