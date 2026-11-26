@@ -1,8 +1,10 @@
 """End-to-end tests for the M3 auth surface (docs/plan.md T3.2).
 
-`app.main` does not exist until T5.2, so each test assembles the piece under
-review the way the lifespan will: error handlers, the session middleware, and
-the `/auth/*` router under the API prefix.
+Each test assembles just the piece under review the way the lifespan does —
+error handlers, the session/CSRF middleware, and the `/auth/*` router under the
+API prefix — rather than booting the whole app. T5.2's `app.main` is the full
+assembly and has its own boot test; this file stays scoped to the auth slice so
+a failure names the auth concern, not a global startup regression.
 
 httpx's ASGITransport rather than starlette's TestClient, on purpose:
 `SqliteDatabase` awaits futures created on the caller's event loop, and

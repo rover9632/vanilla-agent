@@ -1,0 +1,336 @@
+"""The service entrypoint — assembly + the ASGI object uvicorn imports (T5.2).
+
+Scope of *this* slice (the user's "make it start and serve what exists"): boot
+the process and mount every route built today — `app/api/auth.py`
+(register/login/me/logout/password) and `app/api/capabilities.py`
+(capabilities/mcp-status) — behind the T3 middleware chain, plus `/healthz`.
+The M4 agent loop, thread/run/message routes, SSE and the frontend are still
+pending and are deliberately **not** wired here; this module is the seam they
+extend, not a re-do of them. `app/__main__.py`'s "wired in T5.2" pointer lands
+here.
+
+Lifespan order is the whole point of the file (§3 invariant #6, §7):
+
+    configure_logging → load_env → ensure data dir → migrate DB →
+    bootstrap ConfigStore → build services → build FastAPI (routers +
+    middleware + healthz) → install SIGHUP → serve … → uninstall → drain →
+    close DB
+
+Why `app` is a lazy proxy and not a module-level `FastAPI()` (the subtlety that
+decides the file's shape):
+
+- Starlette freezes its middleware stack on the first `__call__` — the
+  `lifespan.startup` scope — *before* the lifespan body runs, so
+  `add_middleware` raises from inside a FastAPI lifespan. Every middleware and
+  service must therefore exist at build time, not at lifespan time.
+- `ConfigStore.bootstrap` is `async` (config file I/O runs in worker threads),
+  but a module-level `app = create_app()` has no running loop to await it
+  against at import.
+- A bare `app = FastAPI()` at import would also break the Makefile `dev` guard
+  (`python -c "import app.main"`), which must succeed *without* loading env or
+  opening the DB — importing is not booting.
+
+`LazyApp` reconciles all three: `app` is import-cheap; the first scope —
+uvicorn's `lifespan.startup` — builds the real app inside the live loop, and the
+proxy then forwards **every** scope to it, so the standard lifespan handshake
+(`startup`→`startup.complete`, `shutdown`→`shutdown.complete`) and its cleanup
+run exactly once, on the real app.
+
+Failure posture mirrors M2/M3: boot is fail-fast (bad env, migration error,
+`ConfigLoadError`, §8.7 trust refusal all propagate out of `create_app` and
+abort startup with a clear cause) — never a half-assembled server serving
+anonymous data. Secrets never appear in a log line or error text here (§8.6):
+the provider key stays inside the snapshot.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+from fastapi import APIRouter, FastAPI
+from starlette.types import Receive, Scope, Send
+
+from app.api.auth import build_router as build_auth_router
+from app.api.auth import login_policy, registration_policy
+from app.api.capabilities import build_router as build_capabilities_router
+from app.auth.csrf import CsrfMiddleware
+from app.auth.deps import SessionAuthMiddleware
+from app.auth.registration import RegistrationService
+from app.auth.sessions import SessionService
+from app.config.reload import SighupReloader
+from app.config.snapshot import ConfigStore
+from app.core.env import EnvSettings, default_dotenv_path, load_env, read_dotenv
+from app.core.errors import install_error_handlers
+from app.core.logging import RequestContextMiddleware, configure_logging
+from app.core.ratelimit import RateLimiter
+from app.db.audit import AuditAction, AuditRepo
+from app.db.migrate import migrate_database
+from app.db.sqlite import SqliteDatabase
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
+    from collections.abc import AsyncIterator, Awaitable, Callable
+    from contextlib import AbstractAsyncContextManager
+
+log = logging.getLogger("app.main")
+
+#: Liveness probe body — the one endpoint with no auth, no config, no DB read.
+#: A load balancer must not need a session or a valid snapshot to decide the
+#: process is alive (§7's exemption list includes `GET /healthz`).
+HEALTHZ_BODY: dict[str, object] = {"status": "ok"}
+
+
+def _config_environ() -> dict[str, str]:
+    """The `${env:VAR}` expansion source for config bootstrap/reload.
+
+    `load_env` reads the `.env` via pydantic-settings, but that does **not**
+    put the values into `os.environ`, so the config layer (which expands
+    `${env:OPENAI_API_KEY}` from a plain mapping) would not see a key that only
+    lives in `.env`. Merge the dotenv over the process env so the two loaders
+    agree on one source of truth. Values are secrets in memory only — never
+    logged (§8.6).
+    """
+    return {**os.environ, **read_dotenv(default_dotenv_path())}
+
+
+@dataclass(frozen=True)
+class Runtime:
+    """The process's long-lived collaborators, built once during boot.
+
+    A value object, not a service locator: created whole in
+    :func:`build_runtime`, never mutated, so the middleware/routers that close
+    over it always see a complete graph (a request can never observe a
+    half-constructed service). ``reloader`` is the only field with lifecycle
+    beyond construction — installing it needs the running loop, so the lifespan
+    does that.
+    """
+
+    env: EnvSettings
+    db: SqliteDatabase
+    store: ConfigStore
+    limiter: RateLimiter
+    sessions: SessionService
+    registration: RegistrationService
+    reloader: SighupReloader
+
+
+async def build_runtime(
+    *, env: EnvSettings | None = None, environ: dict[str, str] | None = None
+) -> Runtime:
+    """Order-sensitive boot (see the module docstring's pipeline).
+
+    ``env`` injects a fully-resolved :class:`EnvSettings` (tests build one
+    against a temp DB/config, bypassing `load_env`'s process-env + lru cache);
+    ``environ`` overrides the config `${env:}` expansion source. Production
+    passes neither: env comes from :func:`load_env`, expansion from the merged
+    process env + dotenv. Split from :func:`create_app` so a test can assemble
+    services without the ASGI layer, and so shutdown can reach the reloader and
+    DB handle.
+    """
+    configure_logging()
+    env = env if env is not None else load_env()
+    source = _config_environ() if environ is None else environ
+
+    # 1. Storage first: every later step is pointless if the schema cannot be
+    #    applied. `data/` may not exist on a fresh checkout; migration opens the
+    #    DB file, so its parent must exist. Both are synchronous (no loop needed).
+    env.data_dir.mkdir(parents=True, exist_ok=True)
+    migrate_database(env.database_path)
+    db = SqliteDatabase.open(env.database_path)
+
+    # 2. Config snapshot (§8.7 trust boundary enforced inside bootstrap). On any
+    #    error the DB is already open, so close it before propagating — the
+    #    process is aborting and must not leak the writer thread/executor.
+    try:
+        store = await ConfigStore.bootstrap(
+            repo_root=env.repo_root,
+            config_dir=env.config_dir,
+            environ=source,
+            allow_local=env.config_allow_local,
+        )
+    except BaseException:
+        await db.close()
+        raise
+
+    # 3. Auth services over the shared DB + one limiter instance (§8.11: a
+    #    single limiter, namespaced buckets — `register_*` and `login_*` coexist).
+    limiter = RateLimiter()
+    sessions = SessionService(db, ttl_s=env.session_ttl_days * 86_400, limiter=limiter)
+    registration = RegistrationService(db, limiter=limiter)
+
+    # 4. The reload audit sink writes `audit_log` from the config layer's report
+    #    without `app.config` importing `app.db` (T2.6's seam): a closure here
+    #    bridges the two. Anonymous event (shell-triggered SIGHUP), §8.2.
+    audit = AuditRepo(db)
+
+    async def _audit_reload(report: Any) -> None:
+        await audit.record(
+            AuditAction.RELOAD,
+            principal=None,
+            detail={
+                "ok": report.ok,
+                "previous_version": report.previous_version,
+                "version": report.version,
+                "error_count": sum(1 for i in report.issues if i.level == "error"),
+            },
+        )
+
+    reloader = SighupReloader(
+        store,
+        repo_root=env.repo_root,
+        config_dir=env.config_dir,
+        environ=source,
+        allow_local=env.config_allow_local,
+        audit=_audit_reload,
+    )
+    return Runtime(
+        env=env,
+        db=db,
+        store=store,
+        limiter=limiter,
+        sessions=sessions,
+        registration=registration,
+        reloader=reloader,
+    )
+
+
+async def create_app(
+    *, env: EnvSettings | None = None, environ: dict[str, str] | None = None
+) -> FastAPI:
+    """Build the fully-assembled FastAPI app. Awaiting this boots everything."""
+    return _build_asgi(await build_runtime(env=env, environ=environ))
+
+
+def _build_asgi(runtime: Runtime) -> FastAPI:
+    """The FastAPI object: lifespan, routers, error handlers, middleware chain.
+
+    Middleware is added here (not in a lifespan) because Starlette builds its
+    stack at `lifespan.startup`, before the lifespan body runs. `add_middleware`
+    inserts at the front, so the *last* added is outermost. Order (§8.3): CSRF
+    first (innermost), the session gate next (so an unauthenticated non-safe
+    request is a 401 from the session gate before CSRF can answer 403), and
+    `RequestContextMiddleware` last (outermost — request-id binding and the
+    access record wrap even a middleware-rejected request, §7's `X-Request-ID`).
+    """
+    app = FastAPI(title="vanilla-agent", version="0.0.0", lifespan=_lifespan(runtime))
+    # Reachable for shutdown-driven callers and tests (the lifespan owns teardown
+    # in production; a harness that skips the lifespan can close via this).
+    app.state.runtime = runtime
+    install_error_handlers(app)
+
+    # Health probe lives outside /api/v1 (a load balancer probes it without
+    # knowing the API version) and carries no dependency on the store.
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict[str, object]:
+        return HEALTHZ_BODY
+
+    api = APIRouter()
+    api.include_router(
+        build_auth_router(
+            runtime.sessions,
+            registration=runtime.registration,
+            get_policy=lambda: registration_policy(runtime.store.current.settings),
+            get_login_policy=lambda: login_policy(runtime.store.current.settings),
+            secure_cookie=runtime.env.session_cookie_secure,
+        )
+    )
+    api.include_router(
+        build_capabilities_router(
+            runtime.store,
+            config_dir=runtime.env.config_dir,
+            repo_root=runtime.env.repo_root,
+        )
+    )
+    app.include_router(api, prefix="/api/v1")
+
+    app.add_middleware(CsrfMiddleware, api_prefix="/api/v1")
+    app.add_middleware(
+        SessionAuthMiddleware,
+        auth=runtime.sessions,
+        secure_cookie=runtime.env.session_cookie_secure,
+        api_prefix="/api/v1",
+    )
+    app.add_middleware(RequestContextMiddleware)
+    return app
+
+
+def _lifespan(
+    runtime: Runtime,
+) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
+    """FastAPI lifespan: install SIGHUP on the running loop, teardown on exit.
+
+    `install()` uses `loop.add_signal_handler`, which only works on the main
+    thread of a POSIX loop (uvicorn's normal case). An embedded/secondary-thread
+    loop (some test harnesses) cannot take the signal — degrade to "no live
+    reload" with a warning rather than refusing to serve, since reload is an
+    operator convenience, not a correctness dependency.
+    """
+
+    @asynccontextmanager
+    async def _impl(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            runtime.reloader.install()
+        except (RuntimeError, ValueError, NotImplementedError) as exc:
+            log.warning("SIGHUP reload unavailable on this loop: %s", exc)
+        try:
+            yield
+        finally:
+            runtime.reloader.uninstall()
+            await runtime.reloader.drain()
+            await runtime.db.close()
+
+    return _impl
+
+
+class LazyApp:
+    """Import-cheap ASGI entry that builds the real app inside the live loop.
+
+    Delegates every scope to the constructed app once built, forwarding the
+    lifespan handshake unchanged so FastAPI's own startup/shutdown protocol runs
+    normally.
+
+    Single-flight via a double-checked lock: the first scope to arrive builds
+    (and is the *only* caller of `factory()`); any other scope that arrives
+    while that build is in flight waits on the lock, then reads the finished
+    app — it never awaits the build coroutine a second time. The naive "store a
+    coroutine, `await` it" version of this is a latent bug: under `--reload`
+    (listener open before the worker finishes building) or a browser's parallel
+    first requests, two scopes hit `await self._pending` on the *same* not-yet-
+    finished coroutine and asyncio raises "cannot reuse already awaited
+    coroutine". An `asyncio.Lock` (unbound until first await on 3.10+) avoids
+    it: only one caller ever runs `factory()`.
+    """
+
+    def __init__(self, factory: Callable[[], Awaitable[FastAPI]]) -> None:
+        self._factory = factory
+        self._app: FastAPI | None = None
+        self._lock = asyncio.Lock()
+
+    async def _inner(self) -> FastAPI:
+        if self._app is not None:  # fast path: already built, no lock
+            return self._app
+        async with self._lock:
+            if self._app is None:  # double-check: only the winner builds
+                self._app = await self._factory()
+            return self._app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        inner = await self._inner()
+        await inner(scope, receive, send)
+
+    @property
+    def built(self) -> bool:
+        """Whether the real app exists (tests / graceful-shutdown callers)."""
+        return self._app is not None
+
+
+#: The module-level ASGI object uvicorn imports (`app.main:app`). Cheap at
+#: import (no env, no DB): construction happens on the first scope, in the loop.
+app = LazyApp(create_app)
+
+
+__all__ = ["HEALTHZ_BODY", "LazyApp", "Runtime", "app", "build_runtime", "create_app"]

@@ -631,7 +631,21 @@ def test_cli_dump_refuses_unbootable_config(tmp_path: Path) -> None:
     assert "refused" in result.stderr
 
 
-def test_app_main_marker_imports_clean_and_refuses_to_run() -> None:
+def test_app_main_marker_imports_clean_and_boots_uvicorn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T1.6's sentinel contract, updated for T5.2.
+
+    The first half is unchanged and load-bearing: `import app.__main__` must be
+    side-effect-free (returncode 0, empty stdout) — that clean import is what
+    flips the Makefile `config-check` target from SKIP to the real check.
+
+    The second half changed: `python -m app` used to be a stub that refused to
+    run until the entrypoint existed. Now the entrypoint exists, so the runner
+    boots uvicorn against `app.main:app`. We assert that by intercepting
+    `uvicorn.run` in-process (spawning a real server in a subprocess would bind
+    a port and hang) rather than by running it.
+    """
     marker = subprocess.run(
         [sys.executable, "-c", "import app.__main__"],
         check=False,
@@ -641,13 +655,12 @@ def test_app_main_marker_imports_clean_and_refuses_to_run() -> None:
         timeout=60,
     )
     assert marker.returncode == 0 and marker.stdout == ""
-    run = subprocess.run(
-        [sys.executable, "-m", "app"],
-        check=False,
-        cwd=SERVICE_DIR,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert run.returncode != 0
-    assert "T5.2" in run.stderr
+
+    import uvicorn
+
+    from app.__main__ import main
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: calls.append((a, k)))
+    assert main() == 0
+    assert calls and calls[0][0][0] == "app.main:app"
