@@ -38,9 +38,12 @@ the reason the rule exists.
 Deliberate non-features: no token rotation on use (sliding *expiry* is what
 §8.1 asks for, and rotation would break concurrent tabs for no stated gain —
 rotation on privilege change does happen: a password change revokes every other
-session); no CSRF token (T3.4); no rate limiting (T3.4's login/register buckets
-are what bound the failed-login audit writes below); no device naming (the row
-already carries user_agent/ip, the UI is T5.4).
+session); no CSRF token (that is the double-submit cookie in
+:mod:`app.auth.csrf`, never a session concern); no device naming (the row
+already carries user_agent/ip, the UI is T5.4). Login *is* rate limited
+(T3.4): :meth:`SessionService.login` consults two failed-login buckets (§8.1)
+before it does any KDF, so the failed-login audit writes below are bounded by
+construction.
 """
 
 from __future__ import annotations
@@ -50,17 +53,19 @@ import secrets
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Final
+from typing import Final, NoReturn
 
 from app.core import clock as clock_mod
-from app.core.errors import AuthenticationError, NotFoundError
+from app.core.errors import AuthenticationError, NotFoundError, RateLimitedError
 from app.core.principal import Principal
+from app.core.ratelimit import RateLimiter
 from app.db.audit import AuditAction, AuditRepo
 from app.db.sessions import SessionRepo, issue_sync, revoke_all_sync
 from app.db.sqlite import SqliteDatabase
 from app.db.users import User, UserRepo, apply_password_sync, stamp_login_sync
 
 from . import passwords
+from .registration import UNKNOWN_PEER
 
 #: §8.1/§7: the cookie name is part of the contract with the front end (T5.4).
 COOKIE_NAME: Final = "vanilla_session"
@@ -71,6 +76,56 @@ COOKIE_SAME_SITE: Final = "Lax"
 #: password and disabled account are deliberately indistinguishable on an
 #: open-registration surface (§8.11).
 GENERIC_LOGIN_FAILURE: Final = "invalid email or password"
+
+#: §8.1's two login buckets. Named apart from `registration`'s buckets (§8.11)
+#: so a password-guess storm and a signup flood cannot starve each other. The
+#: buckets count *failures*: a success clears the account bucket and never
+#: touches the address one (see :meth:`SessionService.login`).
+LOGIN_EMAIL_BUCKET: Final = "login_email"
+LOGIN_IP_BUCKET: Final = "login_ip"
+
+
+@dataclass(frozen=True)
+class LoginPolicy:
+    """The `settings.login` slice this flow needs (T3.4, §8.1).
+
+    Carried across the app.api → app.auth boundary as plain data, exactly like
+    :class:`app.auth.registration.RegistrationPolicy`, so this module never
+    imports the config layer. `None` capacity windows are not a thing: the
+    limits are required numbers, and a deployment with no login throttle is a
+    deployment that passes `policy=None` to :meth:`SessionService.login` (a
+    service-level escape hatch for tests that drive the crypto/session flow and
+    do not want lockout interference) — never a config that reads as zero.
+    """
+
+    email_max_failed: int
+    email_window_s: float
+    ip_max_failed: int
+    ip_window_s: float
+
+    def to_dict(self) -> dict[str, object]:
+        """Operator-visible form for `config dump` and the audit trail."""
+        return {
+            "email_max_failed": self.email_max_failed,
+            "email_window_s": self.email_window_s,
+            "ip_max_failed": self.ip_max_failed,
+            "ip_window_s": self.ip_window_s,
+        }
+
+
+def _login_email_key(email: str) -> str:
+    """The account bucket key: trim + case-fold, so casing/whitespace variants
+    of the same claimed address cannot dodge the lockout. `users.email` is
+    `UNIQUE COLLATE NOCASE`, so this matches how the lookup folds it too."""
+    folded = email.strip().lower()
+    return folded or UNKNOWN_PEER
+
+
+def _login_peer_key(ip: str | None) -> str:
+    """The address bucket key. No peer address (a misconfigured proxy) shares
+    one bucket rather than getting an unlimited one — the failure direction is
+    'stricter', never 'open' (§8.11's rule, reused for login)."""
+    return UNKNOWN_PEER if ip is None or not ip.strip() else ip.strip()
 
 
 def new_session_token() -> str:
@@ -178,6 +233,7 @@ class SessionService:
         audit: AuditRepo | None = None,
         slide_at_remaining_s: int | None = None,
         last_seen_granularity_s: int | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         if ttl_s < 1:
             raise ValueError(f"ttl_s must be >= 1 (got {ttl_s})")
@@ -185,6 +241,10 @@ class SessionService:
         self._users = users if users is not None else UserRepo(db)
         self._sessions = sessions if sessions is not None else SessionRepo(db)
         self._audit = audit if audit is not None else AuditRepo(db)
+        # Shared instance with the caller's RegistrationService at assembly
+        # (T5.2): the buckets are namespaced, so one limiter holds register_*
+        # and login_* without collision, and reload can `reset(bucket)` both.
+        self._limiter = limiter if limiter is not None else RateLimiter()
         self._ttl_s = ttl_s
         self._slide_at = (
             ttl_s // 2 if slide_at_remaining_s is None else slide_at_remaining_s
@@ -211,8 +271,10 @@ class SessionService:
         *,
         user_agent: str | None = None,
         ip: str | None = None,
+        policy: LoginPolicy | None = None,
     ) -> IssuedSession:
-        """Authenticate and mint a session, or raise the generic 401.
+        """Authenticate and mint a session, or raise the generic 401 (429 when
+        the §8.1 failure buckets say "stop").
 
         Three properties worth their cost:
 
@@ -227,10 +289,34 @@ class SessionService:
           ``last_login_at`` and the session insert — a login either fully lands
           or fully does not.
 
-        The audit row is written *after* that transaction: an audit failure
+        The failure buckets (§8.1) gate *before* any of that, and are spent only
+        on a credential failure:
+          - consulted up front with :meth:`RateLimiter.check`, so a locked account
+            or a spraying address costs neither a scrypt nor a DB read — the
+            guard's whole purpose is to bound the 64 MiB the KDF would otherwise
+            pay per guess, and the failed-login ``audit_log`` row's rate;
+          - spent on each of the three credential-failure paths, so "5 consecutive
+            failures lock" counts *rejected passwords*, not requests that errored
+            for other reasons;
+          - **not** spent on a 500 (``PasswordDataError``): our incident must not
+            burn the account's lockout budget and then tell the user to keep
+            retrying a login that can never succeed;
+          - cleared on success for the account bucket (:meth:`RateLimiter.forget`)
+            so the count is consecutive; the address bucket is left to decay,
+            because one login from a busy NAT must not launder a spray.
+
+        `policy=None` disables all bucket logic — the service-level tests that
+        drive the crypto/session flow use it, so they never trip a lockout.
+
+        The audit row is written *after* the success transaction: an audit failure
         must not un-authenticate someone who just proved their password, and
         ``AuditRepo`` logs such a failure loudly on its own path.
         """
+        email_key = _login_email_key(email)
+        peer = _login_peer_key(ip)
+        if policy is not None:
+            self._guard_login(email_key, peer, policy)
+
         try:
             user = await self._users.get_by_email(email)
         except ValueError:
@@ -241,18 +327,26 @@ class SessionService:
             user = None
         if user is None:
             passwords.verify_missing_user(password)
-            await self._record_failure(ip=ip, reason="unknown_account")
-            raise AuthenticationError(GENERIC_LOGIN_FAILURE)
+            await self._login_failure(
+                email_key, peer, ip=ip, policy=policy, reason="unknown_account"
+            )
         if not user.is_active:
             passwords.verify_missing_user(password)
-            await self._record_failure(ip=ip, reason="account_not_active")
-            raise AuthenticationError(GENERIC_LOGIN_FAILURE)
+            await self._login_failure(
+                email_key, peer, ip=ip, policy=policy, reason="account_not_active"
+            )
 
         record = passwords.PasswordRecord(pw_hash=user.pw_hash, pw_alg=user.pw_alg)
         check = passwords.check_password(password, record)  # PasswordDataError possible
         if not check.ok:
-            await self._record_failure(ip=ip, reason="credentials")
-            raise AuthenticationError(GENERIC_LOGIN_FAILURE)
+            await self._login_failure(
+                email_key, peer, ip=ip, policy=policy, reason="credentials"
+            )
+
+        # Success: the account's consecutive-failure count resets. The address
+        # bucket is deliberately untouched (see the docstring).
+        if policy is not None:
+            self._limiter.forget(LOGIN_EMAIL_BUCKET, email_key)
 
         principal = user.principal
         token = new_session_token()
@@ -435,6 +529,73 @@ class SessionService:
             detail={"reason": reason},
             ip=ip,
         )
+
+    def _guard_login(self, email_key: str, peer: str, policy: LoginPolicy) -> None:
+        """Refuse before any KDF/DB read when a failure bucket is exhausted.
+
+        `check` (no side effect) is right here: a locked-out caller should not
+        extend their own lockout by knocking, and the message distinguishes
+        *which* guard fired (an operator reading the 429 can tell "this account
+        is being guessed at" from "this address is spraying") without naming
+        whether the account exists — both buckets key on claimed data, and the
+        account bucket is spent only on a credential failure, so the very first
+        guess against a real account behaves like any other.
+        """
+        email = self._limiter.check(
+            LOGIN_EMAIL_BUCKET,
+            email_key,
+            capacity=policy.email_max_failed,
+            window_s=policy.email_window_s,
+        )
+        if not email.allowed:
+            raise RateLimitedError(
+                "too many failed logins for this account",
+                retry_after_s=email.retry_after_s,
+            )
+        ip = self._limiter.check(
+            LOGIN_IP_BUCKET,
+            peer,
+            capacity=policy.ip_max_failed,
+            window_s=policy.ip_window_s,
+        )
+        if not ip.allowed:
+            raise RateLimitedError(
+                "too many failed logins from this address",
+                retry_after_s=ip.retry_after_s,
+            )
+
+    async def _login_failure(
+        self,
+        email_key: str,
+        peer: str,
+        *,
+        ip: str | None,
+        policy: LoginPolicy | None,
+        reason: str,
+    ) -> NoReturn:
+        """Spend both failure buckets (when a policy is active), record the
+        anonymous audit row, then raise the generic 401. One path so a new
+        credential-failure branch cannot forget to count — the buckets and the
+        audit trail stay in lockstep by construction.
+
+        `take` consumes and respects capacity: the guard already refused anyone
+        past it, so here `used < capacity` always holds and the hit is recorded.
+        """
+        if policy is not None:
+            self._limiter.take(
+                LOGIN_EMAIL_BUCKET,
+                email_key,
+                capacity=policy.email_max_failed,
+                window_s=policy.email_window_s,
+            )
+            self._limiter.take(
+                LOGIN_IP_BUCKET,
+                peer,
+                capacity=policy.ip_max_failed,
+                window_s=policy.ip_window_s,
+            )
+        await self._record_failure(ip=ip, reason=reason)
+        raise AuthenticationError(GENERIC_LOGIN_FAILURE)
 
 
 def _apply_login_write(

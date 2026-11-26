@@ -179,6 +179,49 @@ def test_reset_clears_one_bucket_or_all(clock: FakeClock, limiter: RateLimiter) 
     assert limiter.take("b", "k", capacity=1, window_s=10).allowed
 
 
+# --- forget (one key, one bucket — the login "consecutive" reset) ------------
+
+
+def test_forget_clears_one_key_not_the_whole_bucket(
+    clock: FakeClock, limiter: RateLimiter
+) -> None:
+    """The login guardrail needs *consecutive*, not *recent*: success forgets
+    the emailing address's count while leaving every other key's hits intact
+    (a shared bucket for many accounts)."""
+    limiter.take("login_email", "a@e.test", capacity=3, window_s=100)
+    limiter.take("login_email", "a@e.test", capacity=3, window_s=100)
+    limiter.take("login_email", "b@e.test", capacity=3, window_s=100)
+    assert (
+        limiter.check("login_email", "a@e.test", capacity=3, window_s=100).remaining
+        == 1
+    )
+
+    assert limiter.forget("login_email", "a@e.test") is True
+    # a@e.test starts over, b@e.test is untouched.
+    assert (
+        limiter.check("login_email", "a@e.test", capacity=3, window_s=100).remaining
+        == 3
+    )
+    assert (
+        limiter.check("login_email", "b@e.test", capacity=3, window_s=100).remaining
+        == 2
+    )
+
+
+def test_forget_reports_whether_anything_was_there(limiter: RateLimiter) -> None:
+    assert limiter.forget("login_email", "ghost@e.test") is False
+    limiter.take("login_email", "x@e.test", capacity=3, window_s=100)
+    assert limiter.forget("login_email", "x@e.test") is True
+    assert limiter.forget("login_email", "x@e.test") is False  # already gone
+
+
+def test_forget_requires_a_named_bucket_and_key(limiter: RateLimiter) -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        limiter.forget("", "k")
+    with pytest.raises(ValueError, match="non-empty"):
+        limiter.forget("b", "")
+
+
 # --- validation ---------------------------------------------------------------
 
 

@@ -124,6 +124,24 @@ class RateLimiter:
         """Units left in the window (never negative)."""
         return self.check(bucket, key, capacity=capacity, window_s=window_s).remaining
 
+    def forget(self, bucket: str, key: str) -> bool:
+        """Drop one key's hits inside a bucket. Returns whether anything was there.
+
+        This is what makes the login guardrail read as *consecutive* failures
+        rather than *recent* ones (§8.1): a successful login calls
+        ``forget("login_email", email)`` so the next wrong password starts the
+        count from zero, instead of inheriting last week's misses inside a long
+        window. The IP bucket deliberately has no such call — a single successful
+        login from a busy NAT must not launder an in-progress spray back to zero
+        (see :mod:`app.auth.sessions`).
+        """
+        if not bucket or not key:
+            raise ValueError("bucket and key must be non-empty")
+        ident = (bucket, key)
+        existed = self._hits.pop(ident, None) is not None
+        self._order.pop(ident, None)
+        return existed
+
     def reset(self, bucket: str | None = None) -> int:
         """Drop state (all buckets, or one). Returns how many keys were freed.
 

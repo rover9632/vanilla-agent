@@ -300,6 +300,35 @@ class RegistrationConfig(BaseModel):
     per_ip_daily: PositiveInt = 10
 
 
+class LoginConfig(BaseModel):
+    """§8.1 login guardrails (consumed by T3.4).
+
+    Two buckets, deliberately separate from `registration` (§8.11) so a
+    password-guessing storm cannot starve signup traffic or vice versa. The
+    account bucket reads as *consecutive* failures because a successful login
+    clears it (see `app.core.ratelimit.forget`); the per-address bucket is a
+    plain sliding window of failures — one login from a busy NAT must not launder
+    an in-progress spray back to zero.
+
+    The numbers are a cost bound, not an "only humans" claim: a failed login
+    burns one scrypt (64 MiB, §8.1), so `*_max_failed` is what caps how many the
+    process pays for per key per window. Window defaults are short (15 min) —
+    long enough to make guessing pointless, short enough that a misconfigured
+    proxy sharing one source address is not a self-inflicted lockout farm.
+    """
+
+    model_config = MODEL_CONFIG
+
+    #: Wrong passwords for one account before it is locked for the window.
+    email_max_failed: PositiveInt = 5
+    #: The account failure window (seconds).
+    email_window_s: PositiveFloat = 900.0
+    #: Wrong passwords from one source address before it is limited.
+    ip_max_failed: PositiveInt = 10
+    #: The per-address failure window (seconds).
+    ip_window_s: PositiveFloat = 900.0
+
+
 class PermissionsDefaults(BaseModel):
     """The ``permissions`` block inside settings.yaml: which modes exist for
     threads (the per-file ``permissions.yaml`` default/rules come later);
@@ -341,6 +370,7 @@ class Settings(BaseModel):
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     registration: RegistrationConfig = Field(default_factory=RegistrationConfig)
+    login: LoginConfig = Field(default_factory=LoginConfig)
     permissions: PermissionsDefaults = Field(default_factory=PermissionsDefaults)
 
 

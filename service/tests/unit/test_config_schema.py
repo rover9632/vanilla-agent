@@ -36,6 +36,7 @@ from app.config.schema import (
     HookTimeoutAction,
     HttpFetchToolEntry,
     LimitsConfig,
+    LoginConfig,
     MCPConfig,
     MCPServerConfig,
     MCPTransport,
@@ -97,6 +98,7 @@ MINIMAL_PAYLOADS: dict[type[BaseModel], dict[str, Any]] = {
     LimitsConfig: {},
     SandboxConfig: {},
     RegistrationConfig: {},
+    LoginConfig: {},
     PermissionsDefaults: {},
     ToolConfig: {},
     ToolDefaults: {},
@@ -180,7 +182,14 @@ def test_catalog_typos_are_extra_forbidden_not_ignored() -> None:
 # ---------------------------------------------------------------------------
 
 EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
-    Settings: {"provider", "limits", "sandbox", "registration", "permissions"},
+    Settings: {
+        "provider",
+        "limits",
+        "sandbox",
+        "registration",
+        "login",
+        "permissions",
+    },
     ProviderConfig: {
         "base_url",
         "api_key",
@@ -212,6 +221,12 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "apt_mirror",
     },
     RegistrationConfig: {"open", "per_ip_rate", "per_ip_daily"},
+    LoginConfig: {
+        "email_max_failed",
+        "email_window_s",
+        "ip_max_failed",
+        "ip_window_s",
+    },
     PermissionsDefaults: {"default_mode", "allowed_modes"},
     ToolConfig: {"defaults", "tools"},
     ToolDefaults: {"timeout_s", "max_result_bytes", "max_args_bytes"},
@@ -559,6 +574,12 @@ def test_default_posture_is_the_safest_one() -> None:
     assert limits.max_concurrent_runs == 1  # §8.10 per-user default
     assert reg.open is True  # §8.11 default true; config-check flags + non-loopback
     assert reg.per_ip_rate == 5 and reg.per_ip_daily == 10
+    # §8.1 login guardrails: 5 consecutive per account before the lock; the
+    # per-address cap is looser (a NAT must not lock a household out on one
+    # member's typos). These bound KDF cost per key per window, not "humans only".
+    login = LoginConfig()
+    assert login.email_max_failed == 5 and login.ip_max_failed == 10
+    assert login.email_window_s == login.ip_window_s == 900.0
 
 
 def test_default_knobs_of_the_remaining_files() -> None:

@@ -32,10 +32,11 @@ from typing import Literal
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
 
+from app.auth.csrf import csrf_cookie_header, new_csrf_token
 from app.auth.deps import AuthedSession
 from app.auth.passwords import PasswordDataError, PasswordInputError
 from app.auth.registration import RegistrationPolicy, RegistrationService
-from app.auth.sessions import SessionService, session_cookie_header
+from app.auth.sessions import LoginPolicy, SessionService, session_cookie_header
 from app.config.schema import Settings
 from app.core.errors import (
     AuthenticationError,
@@ -208,11 +209,29 @@ def registration_policy(settings: Settings) -> RegistrationPolicy:
     )
 
 
+def login_policy(settings: Settings) -> LoginPolicy:
+    """The one mapping from `settings.login` to the auth layer's bucket policy.
+
+    Same dependency-direction reasoning as :func:`registration_policy`: the
+    config value crosses into :mod:`app.auth.sessions` as plain data, so that
+    module never imports the config layer. Built per request so a SIGHUP reload
+    changes the next login's window without a restart.
+    """
+    login = settings.login
+    return LoginPolicy(
+        email_max_failed=login.email_max_failed,
+        email_window_s=login.email_window_s,
+        ip_max_failed=login.ip_max_failed,
+        ip_window_s=login.ip_window_s,
+    )
+
+
 def build_router(
     auth: SessionService,
     *,
     registration: RegistrationService,
     get_policy: Callable[[], RegistrationPolicy],
+    get_login_policy: Callable[[], LoginPolicy],
     secure_cookie: bool = True,
 ) -> APIRouter:
     """`/auth/*`: register, login, me, logout, password. Mount under the API
@@ -221,20 +240,37 @@ def build_router(
     session (§7). Both services are required arguments so a deployment cannot
     ship registration quietly disabled by forgetting a dependency.
 
-    `get_policy` is a *callable*, not a snapshot: registration limits are read
-    per request, so a SIGHUP reload changes the next signup without a restart
-    (same reasoning as `app.api.capabilities`). T5.2 passes
-    `lambda: registration_policy(store.current.settings)`; tests pass a literal.
+    `get_policy` / `get_login_policy` are *callables*, not snapshots: the limits
+    are read per request, so a SIGHUP reload changes the next signup or login
+    without a restart (same reasoning as `app.api.capabilities`). T5.2 passes
+    `lambda: registration_policy(store.current.settings)` and
+    `lambda: login_policy(store.current.settings)`; tests pass literals.
+
+    **CSRF (§8.3, T3.4)**: the three points that mint a session or boot a client
+    — `login`, `register`, `me` — also issue the double-submit `vanilla_csrf`
+    cookie, and `logout` clears it. The `CsrfMiddleware` (not here) is what
+    *demands* the matching header on every later non-safe request; these
+    handlers only hand the value across. Issuing it at `me` as well means a
+    session predating T3.4 still gets a token on its next first-paint call.
     """
     router = APIRouter()
 
     @router.post("/auth/register", response_model=RegisterResponse, status_code=201)
-    async def register(body: RegisterBody, request: Request) -> RegisterResponse:
+    async def register(
+        body: RegisterBody, request: Request, response: Response
+    ) -> RegisterResponse:
         policy = get_policy()
         with auth_domain_errors():
             outcome = await registration.register(
                 body.email, body.password, policy=policy, ip=_client_ip(request)
             )
+        # Register does not log the client in (201 only — no session cookie),
+        # but it does hand out the CSRF token: §8.3 names login/register/me as
+        # the issuance points so the next call, whatever it is, has a token.
+        response.headers.append(
+            "Set-Cookie",
+            csrf_cookie_header(new_csrf_token(), secure=secure_cookie),
+        )
         return RegisterResponse(user=_user_view(outcome.user))
 
     @router.post("/auth/login", response_model=LoginResponse)
@@ -247,14 +283,20 @@ def build_router(
                 body.password,
                 user_agent=_user_agent(request),
                 ip=_client_ip(request),
+                policy=get_login_policy(),
             )
-        # The cookie is the only bearer of the token: it appears in no body, no
-        # other header, and no redirect target.
+        # The session cookie is the only bearer of the token: it appears in no
+        # body, no other header, and no redirect target. The CSRF cookie is a
+        # separate, JS-readable double-submit value (§8.3).
         response.headers.append(
             "Set-Cookie",
             session_cookie_header(
                 issued.token, secure=secure_cookie, max_age_s=auth.ttl_s
             ),
+        )
+        response.headers.append(
+            "Set-Cookie",
+            csrf_cookie_header(new_csrf_token(), secure=secure_cookie),
         )
         return LoginResponse(
             user=_user_view(issued.user), session_expires_at=issued.expires_at
@@ -262,6 +304,7 @@ def build_router(
 
     @router.get("/auth/me", response_model=MeResponse)
     async def me(
+        response: Response,
         session: AuthedSession,
     ) -> MeResponse:
         user = await auth.current_user(session.principal)
@@ -270,6 +313,13 @@ def build_router(
             # out from under it, or a status change that raced the read). Treat
             # it as unauthenticated rather than inventing an identity.
             raise AuthenticationError("authentication required")
+        # A safe method, yet an issuance point (§8.3): the front end calls /me on
+        # first paint, so this is where an already-logged-in client picks up its
+        # CSRF token before any later non-safe call.
+        response.headers.append(
+            "Set-Cookie",
+            csrf_cookie_header(new_csrf_token(), secure=secure_cookie),
+        )
         return _view(user, session.expires_at)
 
     @router.post("/auth/logout", response_model=LogoutResponse)
@@ -284,6 +334,10 @@ def build_router(
         response.headers.append(
             "Set-Cookie",
             session_cookie_header("", secure=secure_cookie, expires_now=True),
+        )
+        response.headers.append(
+            "Set-Cookie",
+            csrf_cookie_header("", secure=secure_cookie, expires_now=True),
         )
         return LogoutResponse(was_live=was_live)
 

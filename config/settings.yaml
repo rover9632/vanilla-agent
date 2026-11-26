@@ -50,6 +50,16 @@ registration:
   per_ip_rate: 5 # 每 IP 每小时注册请求数（与登录限速桶分开，§8.3/T3.4）
   per_ip_daily: 10 # 每 IP 每日成功注册数
 
+login:
+  # §8.1 登录限速：两套独立桶，与 registration 分开（口令猜测洪水不该饿死注册
+  # 流量，反之亦然）。账号桶=连续失败（成功登录清零，见 ratelimit.forget），
+  # 源地址桶=窗口内失败计数（一次成功不洗白正在进行的撒源）。这些数字是"进程
+  # 每键每窗口最多付几次 64 MiB scrypt"的代价上界，不是"只有真人能登"的保证。
+  email_max_failed: 5 # 同一账号连续失败次数 ⇒ 窗口内锁定（T3.4 验收"5 次锁定"）
+  email_window_s: 900 # 账号失败窗口（15 分钟）
+  ip_max_failed: 10 # 同一源地址窗口内失败次数上限
+  ip_window_s: 900 # 源地址失败窗口（15 分钟）
+
 permissions:
   # 运行模式的可用集合在这里；默认规则集在 permissions.yaml。
   default_mode: default
