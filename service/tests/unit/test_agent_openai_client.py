@@ -1143,7 +1143,7 @@ async def test_live_single_turn() -> None:
             ModelRequest(
                 model=provider.model_name,
                 messages=(ModelMessage.user("Reply with exactly the word: READY"),),
-                max_tokens=16,
+                max_tokens=32,
             )
         )
     )

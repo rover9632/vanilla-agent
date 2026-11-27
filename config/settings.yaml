@@ -5,17 +5,17 @@
 provider:
   # §13-D1：只要 base_url / api_key / model_name + 通用参数；不接 Azure，
   # 非 OpenAI 兼容的端点请自备转换网关（ADR-001）。
-  base_url: https://api.openai.com/v1
+  base_url: https://api.deepseek.com
   api_key: "${env:OPENAI_API_KEY}" # 全局唯一一把 key（§13-D2），花费隔离靠 limits 兜底
   # 模型名是部署选择：这里给可运行的缺省占位，账户实际可用的模型用
   # settings.local.yaml（CONFIG_ALLOW_LOCAL=1）或改动本文件后评审来覆盖。
-  model_name: gpt-4o-mini
-  temperature: 0.7
-  max_tokens: 4096
-  timeout_s: 120
+  model_name: deepseek-flash
+  # temperature: 0.7
+  max_tokens: 10240
+  timeout_s: 600
   retries: 2
   # thread.model 必须落在这个集合里（§6）；缺省=只允许上面的默认模型。
-  allowed_models: [gpt-4o-mini]
+  allowed_models: [deepseek-flash]
 
 limits:
   # —— per-run（§8.10）——
