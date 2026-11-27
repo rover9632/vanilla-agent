@@ -37,7 +37,7 @@ from app.config.snapshot import (
     ConfigSnapshot,
     assemble_snapshot,
 )
-from app.core.env import REPO_ROOT, default_dotenv_path, read_dotenv
+from app.core.env import REPO_ROOT, config_environ
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -48,9 +48,12 @@ def _truthy(raw: str) -> bool:
 
 
 def _environ() -> dict[str, str]:
-    env = read_dotenv(default_dotenv_path())
-    env.update(os.environ)  # process env wins over the dotenv file
-    return env
+    """The single source of truth for `${env:}` expansion (see
+    :func:`app.core.env.config_environ`): the service boot path (T5.2) and the
+    tests must disagree with the CLI on neither precedence nor file location,
+    because a config that checks green here and then fails to boot is the worst
+    possible failure mode for a pre-deploy validator."""
+    return config_environ()
 
 
 def _paths(args: argparse.Namespace) -> tuple[Path, Path]:

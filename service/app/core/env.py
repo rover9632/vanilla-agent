@@ -315,3 +315,46 @@ def load_env(*, dotenv_path: Path | None | _Auto = AUTO_DOTENV) -> EnvSettings:
         raise EnvError(
             "invalid deployment environment:\n  " + "\n  ".join(lines)
         ) from None
+
+
+def config_environ(*, dotenv_path: Path | None | _Auto = AUTO_DOTENV) -> dict[str, str]:
+    """The one mapping the config layer expands ``${env:VAR}`` against.
+
+    Why this exists: :func:`load_env` reads ``.env`` *through* pydantic-settings
+    into an :class:`EnvSettings`, which never writes anything back into
+    ``os.environ``. The config layer (T1.2) expands ``${env:OPENAI_API_KEY}``
+    from a plain mapping, so without this merge a key that lives only in the
+    deployment's ``.env`` is invisible to config — and the failure surfaces as a
+    "variable not set" error for a file the operator can plainly see.
+
+    Precedence is **process environment over dotenv**, matching
+    :func:`load_env` (pydantic-settings consults the environment first). It is
+    not a stylistic choice: a systemd unit or container env that exports a
+    rotated key must win over a stale ``.env`` left in the checkout, or the
+    service authenticates with a credential nobody set on purpose. Every
+    consumer — service boot (T5.2), the config CLI (T1.6), and the model tests —
+    goes through this function so the three cannot disagree.
+
+    Why a separate function and not a property of :class:`EnvSettings`: the
+    config layer's ``${env:}`` names are *not* this whitelist (``mcp.yaml`` and
+    ``hooks.yaml`` reference ``${env:SECRET_*}`` chosen by the deployer), and
+    ``python -m app.config check`` has to audit a config tree on a machine with
+    no credentials at all (T1.6 substitutes ``CHECK_PLACEHOLDER`` and still
+    exits 0), which a validating loader cannot do. So ``load_env`` stays the
+    validated view of the deployment's own variables and this function stays the
+    expansion source — with one shared precedence rule, verified rather than
+    assumed: pydantic-settings consults the environment before the dotenv file.
+
+    Caveat inherited from :func:`read_dotenv`, which is a file-shape reader
+    rather than a full dotenv parser: ``KEY=VALUE`` lines, optional ``export``,
+    surrounding quotes stripped; no multi-line values and no escape expansion.
+    A deployment that needs those sets the variable in the real environment
+    instead — that path always worked, and it is the one systemd/T13.6 uses.
+
+    Values here are secrets in memory (§8.6): never log this mapping, and never
+    put one of its values into an error message.
+    """
+    resolved = default_dotenv_path() if isinstance(dotenv_path, _Auto) else dotenv_path
+    env = read_dotenv(resolved) if resolved is not None else {}
+    env.update(os.environ)  # process env wins over the dotenv file
+    return env

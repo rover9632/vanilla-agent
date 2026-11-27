@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -64,7 +63,7 @@ from app.auth.registration import RegistrationService
 from app.auth.sessions import SessionService
 from app.config.reload import SighupReloader
 from app.config.snapshot import ConfigStore
-from app.core.env import EnvSettings, default_dotenv_path, load_env, read_dotenv
+from app.core.env import EnvSettings, config_environ, load_env
 from app.core.errors import install_error_handlers
 from app.core.logging import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import RateLimiter
@@ -82,19 +81,6 @@ log = logging.getLogger("app.main")
 #: A load balancer must not need a session or a valid snapshot to decide the
 #: process is alive (§7's exemption list includes `GET /healthz`).
 HEALTHZ_BODY: dict[str, object] = {"status": "ok"}
-
-
-def _config_environ() -> dict[str, str]:
-    """The `${env:VAR}` expansion source for config bootstrap/reload.
-
-    `load_env` reads the `.env` via pydantic-settings, but that does **not**
-    put the values into `os.environ`, so the config layer (which expands
-    `${env:OPENAI_API_KEY}` from a plain mapping) would not see a key that only
-    lives in `.env`. Merge the dotenv over the process env so the two loaders
-    agree on one source of truth. Values are secrets in memory only — never
-    logged (§8.6).
-    """
-    return {**os.environ, **read_dotenv(default_dotenv_path())}
 
 
 @dataclass(frozen=True)
@@ -133,7 +119,10 @@ async def build_runtime(
     """
     configure_logging()
     env = env if env is not None else load_env()
-    source = _config_environ() if environ is None else environ
+    # Shared with the config CLI and the model tests (app.core.env): the
+    # process environment overrides dotenv, so an operator's exported key
+    # never loses to a stale .env in the checkout.
+    source = config_environ() if environ is None else environ
 
     # 1. Storage first: every later step is pointless if the schema cannot be
     #    applied. `data/` may not exist on a fresh checkout; migration opens the

@@ -60,6 +60,7 @@ from app.agent.openai_client import (
 )
 from app.config.loader import load_config_files
 from app.config.schema import ProviderConfig
+from app.core.env import config_environ
 from app.core.errors import AppError, ProviderError
 
 ECHO_MARKER = "UPSTREAM-ECHO-MARKER"
@@ -1131,7 +1132,12 @@ async def test_live_single_turn() -> None:
     """
     if os.environ.get("VANILLA_RUN_LIVE") != "1":
         pytest.skip("set VANILLA_RUN_LIVE=1 to make a real provider call")
-    loaded = load_config_files(repo_root=REPO_ROOT, config_dir=CONFIG_DIR)
+    # `config_environ()` is the same expansion source the service boots with:
+    # a key that lives only in the deployment's `.env` must work here too
+    # (load_env never writes it back into os.environ).
+    loaded = load_config_files(
+        repo_root=REPO_ROOT, config_dir=CONFIG_DIR, environ=config_environ()
+    )
     assert loaded.settings is not None
     provider = loaded.settings.provider
     if not provider.api_key.get_secret_value().strip():

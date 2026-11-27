@@ -23,6 +23,7 @@ from app.core.env import (
     REPO_ROOT,
     EnvError,
     EnvSettings,
+    config_environ,
     default_dotenv_path,
     load_env,
     read_dotenv,
@@ -339,6 +340,81 @@ def test_read_dotenv_absent_file_is_empty(tmp_path: Path) -> None:
 def test_default_dotenv_path_honors_runtime_repo_root(setenv, tmp_path: Path) -> None:
     setenv(REPO_ROOT=str(tmp_path))
     assert default_dotenv_path() == tmp_path / ".env"
+
+
+# --- config_environ (the one ${env:} expansion source) ---------------------------
+
+
+def write_dotenv(tmp_path: Path, **pairs: str) -> Path:
+    path = tmp_path / ".env"
+    path.write_text(
+        "".join(f"{key}={value}\n" for key, value in pairs.items()), encoding="utf-8"
+    )
+    return path
+
+
+def test_config_environ_sees_a_dotenv_only_variable(setenv, tmp_path: Path) -> None:
+    """The bug this helper exists for: `load_env` reads `.env` through
+    pydantic-settings into an object and never writes it back into `os.environ`,
+    so a key that lives only in the deployment's `.env` was invisible to config
+    expansion — and the failure read as "variable not set" for a file the
+    operator could plainly see."""
+    write_dotenv(tmp_path, OPENAI_API_KEY="sk-dotenv-only", SECRET_ONLY_IN_DOTENV="x")
+    setenv(REPO_ROOT=str(tmp_path))
+
+    env = config_environ()
+
+    assert env["OPENAI_API_KEY"] == "sk-dotenv-only"
+    assert env["SECRET_ONLY_IN_DOTENV"] == "x"
+
+
+def test_config_environ_lets_the_process_environment_win(
+    setenv, tmp_path: Path
+) -> None:
+    """Precedence matches `load_env` (pydantic-settings consults the environment
+    first), and that is load-bearing: a systemd unit or container env exporting
+    a rotated key must not lose to a stale `.env` left in the checkout."""
+    write_dotenv(tmp_path, OPENAI_API_KEY="sk-stale", SHARED="from_dotenv")
+    setenv(REPO_ROOT=str(tmp_path), OPENAI_API_KEY="sk-rotated", SHARED="from_process")
+
+    env = config_environ()
+
+    assert env["OPENAI_API_KEY"] == "sk-rotated"
+    assert env["SHARED"] == "from_process"
+
+
+def test_config_environ_without_a_dotenv_file_is_the_process_env(
+    setenv, tmp_path: Path
+) -> None:
+    """Absence is the normal repo state (§8.6), and must not be an error."""
+    setenv(REPO_ROOT=str(tmp_path), SOME_VAR="v")
+
+    assert config_environ()["SOME_VAR"] == "v"
+
+
+def test_config_environ_can_disable_the_dotenv_source(setenv, tmp_path: Path) -> None:
+    """``dotenv_path=None`` is what hermetic tests pass, so a stray `.env` in
+    the checkout cannot leak into a unit test's expansion."""
+    write_dotenv(tmp_path, LEAKED="yes")
+    setenv(REPO_ROOT=str(tmp_path))
+
+    assert "LEAKED" not in config_environ(dotenv_path=None)
+
+
+def test_every_config_consumer_shares_one_expansion_source() -> None:
+    """Service boot (T5.2), the ops CLI (T1.6) and the model tests must agree on
+    both the file and the precedence: a config that validates green here and then
+    fails to boot is the worst failure mode for a pre-deploy validator."""
+    import inspect
+
+    import app.config.__main__ as cli
+    from app import main
+
+    assert "config_environ()" in inspect.getsource(main.build_runtime)
+    assert cli._environ() == config_environ()
+    # The service used to merge the dotenv *over* the environment; nothing may
+    # reintroduce that asymmetry outside the shared helper.
+    assert not hasattr(main, "_config_environ")
 
 
 # --- surface guards (pin the T0.2 boundary) ----------------------------------------

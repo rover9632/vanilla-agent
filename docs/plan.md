@@ -627,6 +627,8 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
 三个脚本共用 `scripts/_ops.py`（path bootstrap、连接、事务、输出）。它们**读部署环境但不需要 provider key**：给了 `--database` 就完全不碰 `load_env()`（应急禁用不该被一把缺失的密钥挡住），没给则按 `DATABASE_PATH` 解析。`list_users.py` 用只读连接打开库；两个写脚本把「改列 + 写 `audit_log`」放进同一个 `BEGIN IMMEDIATE` 事务，所以不存在改动成功而证据缺失的中间态；重复执行同一个 disable 是 no-op 且不再写审计行。
 
 `./data/` 布局：`vanilla.db`（含 WAL）、`artifacts/<sha[0:2]>/<sha>`、`workspaces/<user_id>/`、`backups/`。
+**`${env:VAR}` 的展开源只有一个**：`app.core.env.config_environ()` —— 仓库 `.env` 打底、**进程环境覆盖其上**，`app/main.py`（启动与 SIGHUP reload）、`app/config` CLI（`check`/`dump`）与模型测试三处同源。两个刻意的理由：`load_env` 经 pydantic-settings 读 `.env` 只填进 `EnvSettings`，从不写回 `os.environ`，所以 config 层必须显式合并才看得见"只在 `.env` 里"的 key；而优先级必须与 `load_env` 一致，否则 systemd/容器导出的轮换后 key 会被 checkout 里一份陈旧 `.env` 悄悄顶掉。`read_dotenv` 是文件形状读取（`KEY=VALUE`、可选 `export`、剥外层引号），**不支持多行值与转义展开** —— 需要这些语义的部署请把变量放真实环境（systemd unit 正是这么做的，见 T13.6）。
+
 关键 env（部署面）：`OPENAI_API_KEY`、`SECRET_*`（供配置里 `${env:}` 引用）、`SESSION_COOKIE_SECURE`、`SESSION_TTL_DAYS`、`ALLOW_LOCAL_SANDBOX`、`CONFIG_ALLOW_LOCAL`、`SANDBOX_IMAGE`、`PUBLIC_BASE_URL`、`CONFIG_DIR`/`REPO_ROOT`、`LISTEN_ADDR`（T1.6 新增消费者：config-check 的 §8.11 监听闸门；T13.6 的 systemd unit 须与 uvicorn `--host` 同步导出它）。
 **没有 `SECRET_MASTER_KEY`**（r1 里为 per-user secret 表加密而设，配置不入库后不再需要）。
 **也没有 `SESSION_SECRET` / cookie signing key** —— ADR-004 的会话是 opaque `token_urlsafe(32)` + DB 存 sha256 的**查表式**校验，不存在需要 HMAC 签名的载荷；T0.2 的 fail-fast 列表里不得出现它（曾经的 r2 初稿写了这条，属于设计自相矛盾，已删）。
