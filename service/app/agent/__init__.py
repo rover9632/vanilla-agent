@@ -7,9 +7,12 @@ client that makes the loop testable offline) ->
 OpenAI chunk looks like) -> :mod:`app.agent.context` (T4.3, ContextBuilder
 feeding on ``ConfigSnapshot``) -> :mod:`app.agent.loop` (T4.4, the turn loop +
 run status machine) -> :mod:`app.agent.runner` (T4.5, in-process run
-supervision). ``app.agent.events`` (the ``Event`` envelope, §4) arrives with
-the streaming milestone (T5.1) because its consumers are SSE and the DB
-event_log, not the loop's turn arithmetic.
+supervision — task ownership, cancel, crash containment, boot reconciliation).
+The M4 chain is now complete as a *library*: nothing calls into it until T5.2's
+run routes and T5.1's stream. ``app.agent.events`` landed early (T4.4, the
+``EventType`` vocabulary the loop emits through an injected sink); its other
+half, the ``Event`` envelope with ``seq``/``cursor``, arrives with the streaming
+milestone (T5.1) because its consumers are SSE and the DB event_log.
 
 Dependency direction: this package reads ``app.config`` snapshots and writes
 through ``app.db`` repos, but *nothing here is imported by them*. The single

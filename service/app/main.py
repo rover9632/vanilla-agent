@@ -12,9 +12,10 @@ here.
 Lifespan order is the whole point of the file (§3 invariant #6, §7):
 
     configure_logging → load_env → ensure data dir → migrate DB →
-    bootstrap ConfigStore → build services → build FastAPI (routers +
-    middleware + healthz) → install SIGHUP → serve … → uninstall → drain →
-    close DB
+    bootstrap ConfigStore → build services (auth + run supervisor) →
+    build FastAPI (routers + middleware + healthz) →
+    reclaim dangling runs (T4.5) → install SIGHUP → serve … → uninstall →
+    drain reloader → (T13.5: drain runs) → close DB
 
 Why `app` is a lazy proxy and not a module-level `FastAPI()` (the subtlety that
 decides the file's shape):
@@ -54,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
 
+from app.agent.runner import EventLogBus, RunManager
 from app.api.auth import build_router as build_auth_router
 from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
@@ -68,7 +70,9 @@ from app.core.errors import install_error_handlers
 from app.core.logging import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import RateLimiter
 from app.db.audit import AuditAction, AuditRepo
+from app.db.event_log import EventLogRepo
 from app.db.migrate import migrate_database
+from app.db.runs import RunRepo
 from app.db.sqlite import SqliteDatabase
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
@@ -102,6 +106,11 @@ class Runtime:
     sessions: SessionService
     registration: RegistrationService
     reloader: SighupReloader
+    #: The run supervisor (T4.5). Built here so boot can reconcile the rows a
+    #: previous process left active, and so T5.2's run routes hand the *same*
+    #: instance the tasks — one process, one registry (ADR-014). Nothing calls
+    #: `start()` yet: that is the threads/messages wiring, not this milestone.
+    runner: RunManager
 
 
 async def build_runtime(
@@ -176,6 +185,14 @@ async def build_runtime(
         allow_local=env.config_allow_local,
         audit=_audit_reload,
     )
+
+    # 5. Run supervision (T4.5). Cheap to build — the registry starts empty — but
+    #    it has to exist *before* the lifespan, because boot is the only moment
+    #    that can tell "a run is in flight" from "a run is a corpse" (§3 invariant
+    #    #4). Its event bus is the durable one; T5.1's fan-out replaces it behind
+    #    the same `RunEventBus` seam. `start()` has no caller until T5.2's run
+    #    routes, which is why this instance is built here and not used yet.
+    runner = RunManager(RunRepo(db), events=EventLogBus(EventLogRepo(db)))
     return Runtime(
         env=env,
         db=db,
@@ -184,6 +201,7 @@ async def build_runtime(
         sessions=sessions,
         registration=registration,
         reloader=reloader,
+        runner=runner,
     )
 
 
@@ -261,6 +279,12 @@ def _lifespan(
 
     @asynccontextmanager
     async def _impl(_app: FastAPI) -> AsyncIterator[None]:
+        # Reconcile *before* serving, and let a failure abort boot: a row that
+        # reads `running` while no task exists is a lie every later reader trusts
+        # (the frontend, GET /runs, T13.4's concurrency gate), and the sweep is
+        # the only thing that can retire it. The runner logs what it reclaimed;
+        # repeating the count here would be two lines about one fact.
+        await runtime.runner.reclaim_dangling()
         try:
             runtime.reloader.install()
         except (RuntimeError, ValueError, NotImplementedError) as exc:
@@ -270,6 +294,10 @@ def _lifespan(
         finally:
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
+            # TODO(T13.5): `runtime.runner.drain()` before closing the DB once
+            # runs are actually started here (T5.2) — the mechanism is landed,
+            # the shutdown *policy* (how long to wait, what a drained run means)
+            # is that milestone's decision.
             await runtime.db.close()
 
     return _impl

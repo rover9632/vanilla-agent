@@ -24,6 +24,11 @@ guard test in ``tests/unit/test_db_migrate.py`` parses the schema's status
 CHECK and asserts the two sets are equal, so the DDL and these frozensets
 cannot drift apart in either direction.
 
+``reclaim_active`` is the one method with no principal argument: the boot
+sweep that turns the rows a killed process left ``running`` into recorded
+failures cannot know whose they are. It is maintenance, not an API surface
+(§8.2's 防呆 still holds for every user-reachable read).
+
 `create` also sets ``thread.last_run_id`` + bumps ``updated_at`` inside
 the same transaction (the thread's activity order stays truthful without
 callers remembering to touch it).
@@ -31,7 +36,7 @@ callers remembering to touch it).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -334,6 +339,66 @@ class RunRepo:
                 (rid, user_id),
             )
             return cur.rowcount == 1
+
+        return await self._db.write(op)
+
+    async def reclaim_active(
+        self, *, error_code: str, exclude: Sequence[str] = ()
+    ) -> list[Run]:
+        """Stamp **every** active run of **every** user ``failed``, atomically.
+
+        Process-level maintenance, not an HTTP surface (the precedent is
+        :meth:`app.db.audit.AuditRepo.record`'s ``principal=None``): the boot
+        reconciliation T4.5 performs cannot know whose runs the previous process
+        left dangling, and there is no cross-user read predicate to pass. It is
+        deliberately reachable from nothing in ``app/api`` — a caller that can
+        name a user keeps using ``get``/``set_status``, which carry §8.2's
+        防呆. Invariant #4's other half is why this exists at all: a row left
+        ``running`` by a killed process is a *false* state that every later
+        reader (``GET /runs``, the frontend, T13.4's concurrency gate) would
+        otherwise trust forever.
+
+        One writer transaction, and the ``UPDATE`` carries the same
+        ``status IN RUN_ACTIVE`` predicate as the ``SELECT``: the sweep is
+        compare-and-set, so a row that reached a terminal state concurrently is
+        neither rewritten nor returned. Terminal rows are never touched —
+        rewriting one is exactly what the absorbing rule forbids.
+
+        *error_code* is required and non-empty (a ``failed`` row with no reason
+        is ungreppable); it names the *cause of death*, since nothing here can
+        tell whether the process was killed, crashed or is still coming back.
+        *exclude* names runs this process is supervising — a live task owns its
+        row (invariant #1) and is not a dangling fact.
+        """
+        if not error_code.strip():
+            raise ValueError("reclaim_active requires a non-empty error_code")
+        excluded = tuple(dict.fromkeys(as_entity_id(rid) for rid in exclude))
+        active = sorted(RUN_ACTIVE)
+        placeholders = ", ".join("?" for _ in active)
+        where = f"status IN ({placeholders})"
+        params: list[Any] = [*active]
+        if excluded:
+            where += f" AND id NOT IN ({', '.join('?' for _ in excluded)})"
+            params.extend(excluded)
+        ts = now_iso()
+
+        def op(conn) -> list[Run]:
+            rows = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE {where} ORDER BY started_at, id",
+                params,
+            ).fetchall()
+            reclaimed: list[Run] = []
+            for row in rows:
+                stamped = conn.execute(
+                    "UPDATE run SET status = ?, error_code = ?, finished_at = ?"
+                    " WHERE id = ? AND status IN ("
+                    + ", ".join("?" for _ in active)
+                    + ")",
+                    ["failed", error_code, ts, str(row["id"]), *active],
+                )
+                if stamped.rowcount == 1:
+                    reclaimed.append(_run(row))
+            return reclaimed
 
         return await self._db.write(op)
 

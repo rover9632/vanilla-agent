@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**29 / 81 TODO 完成**（r3.32）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 进行中**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）。下一项：**M4** T4.5（`agent/runner.py`：RunManager 进程内监督 + 崩溃落 `RUN_FAILED` + 重启回收悬挂 run）。
+> 当前进度：**30 / 81 TODO 完成**（r3.33）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 收官**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）；**T4.5 ✅ ⇒ M4 收官**（`agent/runner.py`：RunManager 进程内 task 监督 + cancel 两张脸 + 崩溃兜底"行是记录" + 开机回收三个 active 态；新增 `RunRepo.reclaim_active`（全仓唯一无 principal 的库写）；回收已挂 `app/main.py` lifespan 的调用点，`start()` 的调用方待 T5.2）。下一项：**M5** T5.1（`agent/sse.py`：EventHub/SSE/`Last-Event-ID` 重放；接手 T4.5 两条 —— 实现 `RunEventBus`、reducer 的"终态无配对 message.completed ⇒ aborted"规则），随后 T5.2 剩余路由把 `RunManager.start()` 接上真实调用方。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -308,6 +308,41 @@ async def run_turns(deps: LoopDeps, *, identity: RunTarget,
 # assistant/tool 行的 payload 键与 T4.3 的渲染契约同源；`<untrusted>` 包裹两侧共用一个函数
 #   ⇒ 在世轮次与重放历史逐字节相同（守卫用例）。
 
+# app/agent/runner.py —— T4.5 落地的监督面（loop 是"一次运行"，这里是持有者）
+class RunManager:
+    def __init__(self, runs: RunRepo, *, events: RunEventBus | None = None): ...
+    async def start(spec: RunSpec) -> RunHandle      # 同 run_id 二次 start ⇒ ConflictError
+    async def cancel(principal, run_id, *, interrupt=True) -> CancelOutcome
+    async def drain(*, grace_s=5.0, interrupt=True) -> DrainReport     # 机制，非策略
+    async def reclaim_dangling(*, error_code="process_restarted") -> ReclaimReport
+    def live_count(user_id=None) -> int              # T13.4 的门禁从这里取数
+# RunSpec = identity + LoopDeps + history —— 由建 run 行的调用方装配（T5.2），
+#   snapshot 在它构造时就被 ContextBuilder 抓住 ⇒ 本层永不读配置。
+# 四条口径（实现已钉死）：
+#   · **单写者**：一条 run 行在本进程只有一个 live task；registry 槽位在第一个
+#     await **之前**同步占住，所以并发 start 不可能都通过。
+#   · **cancel = 耐久位 + 进程内 token + 立即 task.cancel()**（用户选定）：位先写，
+#     因为"没有被监督的悬挂 pending 行"也要留下事实；token 与调用方的 CancelCheck
+#     **组合而非替换**（绕过 manager 直接写位的调用方仍要在下个边界被看到）。
+#     `interrupt=False` 是协作模式，且 `interrupted` 只报告"真的打断了"。
+#   · **崩溃是兜底不是改写**：先读行 —— 已终态就一个字都不动（吸收态），
+#     `report.status/error_code` 一律取**行的值**而非报告者的判断；写不进（DB 死了）
+#     ⇒ 记日志 + `status=None` + 留给下次开机的回收，绝不让异常变成 asyncio 噪音
+#     （endpoint 返回 202 且不 await run task，重抛等于没人认领的证据）。
+#     CancelledError 例外：它必须继续传播，drain 靠它区分被打断的 run。
+#   · **重启回收覆盖全部三个 active 态**（含 `awaiting_input`，用户选定）：M4 无法区分
+#     "可恢复的等待"与"被抛弃的等待"，而永远 awaiting_input 的行比 failed 更坏。
+#     T8.1 的收窄：*有 pending interrupt 的 awaiting_input 保留，其余落 failed*。
+#     回收是**一条事务的 compare-and-set**（`RunRepo.reclaim_active`：UPDATE 自带
+#     status IN RUN_ACTIVE，被抢先终态的行既不改也不返回），本进程在跑的 run 按 id 排除。
+#     这是全仓唯一没有 principal 的库写（先例 `AuditRepo.record(principal=None)`），
+#     因此**不可从 `app/api/**` 到达**（守卫用例）；事件按各行**自己的 user** 追加。
+# 终态事件由注入的 `RunEventBus`（协议，run-addressable；`EventLogBus` 是耐久实现，
+#   T5.1 的 EventHub 换在同一接缝）发出，只在**本层真的写了行**时发 —— 重复的
+#   run.failed 是矛盾不是确认。supervisor 不知道有没有开着的 message 气泡，也不去
+#   猜（读事件尾巴是把 T5.1 的顺序事实放错层）：规则归 reducer ——
+#   **终态 run 事件若没有配对的 message.completed，那个气泡就是 aborted**。
+
 # app/tools/base.py
 @dataclass(frozen=True)
 class ToolSpec:
@@ -561,13 +596,13 @@ SSE 细节：
 | T4.2 | `agent/openai_client.py`：`AsyncOpenAI(base_url=)` → `chat.completions.create(stream=True)`，chunk 归一化为 `ModelEvent`（含 usage、`finish_reason`、**delta 原样透出**、超时与重试、取消传播）。**参数增量拼接归 T4.1 的 fold**，本项不得自带累积状态 | 单测用录制 chunk fixture 断言归一化；真实调用仅在 `VANILLA_RUN_LIVE=1` —— **已验**：48 用例（`openai_client.py` 100%，与 `model.py` 合计 540 stmts 全覆盖），录制 SSE fixture 经**真 SDK 解析路径**（`httpx2.MockTransport`）断言；默认门 `-m 'not live'` 结构上跑不到真实调用，`make test-live` 才跑；细节见 progress.md | ✅ |
 | T4.3 | `agent/context.py`：ContextBuilder **从 `ConfigSnapshot` 取料**（agent persona + 环境信息 + tool catalog 摘要 + skills 索引 + 历史渲染 + chars/4 token 估算），`settings.yaml` 提供 model/温度/max_turns | 单测：system prompt 随 snapshot 变化；token 估算单调；未启用工具不出现在 catalog —— **已验**：82 用例（`context.py` **100%**，/code-review high 后修正六处），三条验收各有专组；另钉住 §4 三条归属决定（tools/skills/persona 注入式接缝、拒 vs 滤、三态 scalar 归并）与"零 I/O"的 AST 守卫。细节见 progress.md | ✅ |
 | T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例。**清偿两处 `TODO(T4.4)` **：状态机定稿为 **6 态、无 `cancelling`**（取消 = `cancel_requested` 位），`0001_init.sql` 的 CHECK **就地收紧**（首次部署前、库内无数据；重建表配方在 `migrate.py` 的事务契约下会触发子表 CASCADE，故不走新迁移）+ 结构守卫用例钉两侧相等；`ModelTurn.is_empty` ⇒ `failed/empty_response`（不重发：SDK 已重试过传输，重发只是烧钱）。细节见 progress.md | ✅ |
-| T4.5 | `agent/runner.py`：RunManager（进程内 task 监督、`cancel_requested`、崩溃→`RUN_FAILED`、重启回收悬挂 run） | 集成：启动→cancel→终态正确；模拟重启后悬挂 run 被标记 | ⬜ |
+| T4.5 | `agent/runner.py`：RunManager（进程内 task 监督、`cancel_requested`、崩溃→`RUN_FAILED`、重启回收悬挂 run） | 集成：启动→cancel→终态正确；模拟重启后悬挂 run 被标记 | ✅ |
 
 ### M5 SSE 运行时 + 前端骨架（端到端聊天）
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T5.1 | `agent/sse.py`：EventHub（thread 级 fan-out）、SSE 编码、心跳、`Last-Event-ID` 重放、慢客户端丢弃策略（不阻塞 run） | 集成：断线→重连→无缺失（对比 `event_log`） | ⬜ |
+| T5.1 | `agent/sse.py`：EventHub（thread 级 fan-out）、SSE 编码、心跳、`Last-Event-ID` 重放、慢客户端丢弃策略（不阻塞 run）。**接手 T4.5 的两条**：① EventHub 实现 `RunEventBus`（run-addressable，协议已在 `runner.py`）替换 `EventLogBus`，supervisor 的终态事件从此同时落库并推给在线订阅者；② reducer 规则 —— **终态 run 事件若没有配对的 `message.completed`，那个气泡按 `aborted` 收尾**（supervisor 兜底/回收路径无法知道有没有开着的 message，也不去猜） | 集成：断线→重连→无缺失（对比 `event_log`）；**supervisor-only 终态**（模型前的接线错、崩溃、开机回收）在重放与 live 两路上都能闭合气泡 | ⬜ |
 | T5.2 | API：`/threads`、`/threads/{id}/messages`(202+run_id)、`/threads/{id}/stream`、`/runs/{id}(/events)`、`/runs/{id}/cancel`、`client_msg_id` 幂等。**入口装配部分（`app/main.py` lifespan + 服务构建 + session/CSRF 中间件 + 把已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上）已于 2026-11-26 提前落地**（让服务能起、能调既有 API）；剩余 threads/runs/messages/stream 路由 + `client_msg_id` 幂等待 M4 循环就绪后接线 | e2e：POST→读流→终态；重复 `client_msg_id` 同一 run。**入口切片已验**：`create_app` 装配 + `test_main_app.py`（healthz 200 / register 201 / login 200 带 session+csrf cookie / me 200 / capabilities 200 脱敏 / 无 token logout 403 / 无 session me 401 / lifespan 启停关 DB）+ 真 uvicorn 冒烟 | 🔵 入口已落地 |
 | T5.3 | TS 类型生成：`scripts/gen_typescript.py`（pydantic JSON Schema → json-schema-to-typescript）+ `make gen-ts` + 漂移即失败 | `make gen-ts && git diff --exit-code` | ⬜ |
 | T5.4 | `web/` 脚手架：Next.js(App Router)+TS+Tailwind、`lib/api.ts`(CSRF/session)、登录页、`lib/sse.ts` 自解帧、`lib/reduce.ts`(事件→UI state，按 `(run_id,seq)` 去重)、聊天面板流式渲染 | `npm run build`；reducer 有 vitest；浏览器登录+流式对话可用 | ⬜ |
@@ -600,7 +635,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired | ⬜ |
+| T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧 | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ⬜ |
 | T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；拒绝回灌为模型可读的错误 + 建议规则；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
 | T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
@@ -655,7 +690,7 @@ SSE 细节：
 | T13.2 | `agent/compaction.py`：阈值触发（默认 80%）+ 手动 `/compact`、保留 pinned 首条 + 最近 N 轮、摘要写 `compaction` 表 + `CONTEXT_COMPACTED`、PreCompact hook | 集成：长对话压缩后仍能正确续答；`event_log` 不被破坏 | ⬜ |
 | T13.3 | tool 输出治理：per-tool 字节上限（snapshot）、spill artifact + 前端"查看完整输出"、敏感字段 redact | 单测 + 手动 | ⬜ |
 | T13.4 | 用量与配额（开放注册的兜底闸门，§8.10）：`/usage/summary`（当前用户 + 预算余量）、per-user `daily_token_budget`（CLI 改）超限 → run failed + 事件、per-user `max_concurrent_runs`（默认 1）、**`global_hourly_tokens` 账户级熔断**（跨用户聚合，超限后所有新 run 直接 429 且发 `ERROR` 事件 + `audit_log`）、**`sandbox.max_live_containers` + LRU 空闲回收 + 超限 429** | e2e：三层上限各自的触发路径；关键用例 —— "10 个用户各自不超 per-user 预算但合计击穿 `global_hourly_tokens`" 时第 11 个 run 被拒（这条是单 key 架构的存在性测试，不许省略） | ⬜ |
-| T13.5 | 稳定性：错误码表收口、`event_log` retention 裁剪、`scripts/db_backup.py`（stdlib sqlite3 backup API）、优雅关闭（等 run 落终态；pending interrupt 保留可恢复）、reload 与关闭时的快照语义文档化 | 集成 + 重启演练：无悬挂 run 假状态、备份可读 | ⬜ |
+| T13.5 | 稳定性：错误码表收口（种子集现有 `runner.PROCESS_RESTARTED` 与 supervisor 的 `internal_error`；两处 payload 只带**异常类名**，不带异常文本）、`event_log` retention 裁剪、`scripts/db_backup.py`（stdlib sqlite3 backup API）、优雅关闭（**把已落地的 `RunManager.drain(grace_s=…, interrupt=…)` 机制接进 `app/main.py` teardown** 并定策略：等多久、被打断的 run 算 `cancelled` 还是 `failed/interrupted`、`DrainReport.unrecorded` 非空时怎么报告；机制在本项之前不接线，因为还没有任何代码调用 `start()`）、reload 与关闭时的快照语义文档化 | 集成 + 重启演练：无悬挂 run 假状态、备份可读；关闭时 live run 全部落终态且 `unrecorded` 为空（非空则日志指名 run id，且下次开机回收接住） | ⬜ |
 | T13.6 | 部署：按 §8.4 的形态 —— **service 作为宿主机进程**（`deploy/vanilla-agent.service` systemd 单元 + `uv run uvicorn --workers 1`，靠它经 `docker` CLI 驱动沙箱），`docker-compose.yml` 只含 web（+ 可选示例 MCP server 与反代）；**不出现 `/var/run/docker.sock` 挂载**。`.env.example`、`README` 快速开始、`Makefile` 全目标；web 侧只访问 service 的 HTTP 面。**部署文档必须把"要不要公网开放注册"写成显式的、需要部署者确认的一步**（`config-check` 在 `registration.open=true` 且监听非 loopback 时报 error，§8.11），并说明 `sandbox.network_mode` 三档各自的暴露面（缺省 `none`；`per_user_bridge` 是**需要显式开启的放宽**，代价 = 沙箱可达同网段内网设备，开启前要在 `docs/deploy.md` 里勾选确认） | 干净机器：`systemd` 起 service + `docker compose up` 起 web → 端到端对话；`grep -r docker.sock deploy/` 无命中；`--workers 1` 与 §12 单进程约束一致；`kill -HUP` 后配置生效且 run 不中断；公网模拟监听 + open=true 时 `config-check` 报错 | ⬜ |
 | T13.7 | 安全审查：逐条核 §8（越权、symlink、SSRF、secret 泄漏、CSRF、bypass policy、**配置目录写权限演练**：以 service 身份尝试改 `config/permissions.yaml` 应失败）。r3 新增三项演练：① **无 admin 的越权面** —— 枚举所有返回数据的端点，断言不存在可用他人 id 作参数的查询（`/capabilities` 外一律按 principal 取数）；② **注册滥用演练** —— 脚本批量注册 50 账号并各起 1 个 run，验证 per-IP 限速、`max_live_containers`、`global_hourly_tokens` 三道闸门各自在预期位置拦住且错误可读；③ **网络模式演练（D8 之后的新形态）** —— 三档各跑一次，断言缺省即 `none`（不设任何 local 覆盖时容器 `getent hosts`/出网全失败）、`internal` 下出网失败、`per_user_bridge` 下跨用户仍不可达；**并跑一次"全程无网冒烟"**：在 `none` 下走完 建号→对话→read/write/grep/bash→工具审批 的完整链路，任何一步偷偷依赖网络（镜像缺工具、pip 拉包、DNS 查询）都算缺陷；同时确认 `http_fetch`（host 侧，不受容器网络模式约束）的不对称已写进文档（T6.7） | 三项演练各有可重复脚本；findings 清零或转为新 TODO | ⬜ |
 

@@ -9,9 +9,11 @@ register/login/me, then a guard refusal, then `/capabilities`.
 The env is injected as a fully-built :class:`EnvSettings` pointed at a temp
 data dir and the **shipped** `config/` (so the test boots the same snapshot the
 deployment serves), with `config_allow_local=True` demoting §8.7 trust
-violations the way a developer's checkout needs. The lifespan (SIGHUP) is not
-exercised here: httpx's `ASGITransport` does not run lifespan, and the DB is
-closed explicitly in the fixture teardown instead.
+violations the way a developer's checkout needs. The lifespan *is* driven
+explicitly where it matters — the SIGHUP install is not asserted (thread
+dependence), but the T4.5 boot reconciliation is, because that call site is the
+only thing that makes "no run is left active by a crash" an implemented
+statement rather than a unit-testable function nobody calls.
 """
 
 from __future__ import annotations
@@ -24,7 +26,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from app.agent.runner import PROCESS_RESTARTED
 from app.core.env import REPO_ROOT, EnvSettings
+from app.core.principal import Principal
+from app.db.event_log import EventLogRepo
+from app.db.runs import RunRepo
+from app.db.threads import ThreadRepo
+from app.db.users import UserRepo
 from app.main import LazyApp, build_runtime, create_app
 from app.main import app as module_app
 
@@ -160,6 +168,62 @@ async def test_real_app_lifespan_boots_and_shuts_down(env: EnvSettings) -> None:
     ):
         assert (await c.get("/healthz")).status_code == 200
     assert runtime.db.closed is True  # shutdown ran the close
+
+
+async def test_boot_reclaims_runs_a_previous_process_left_active(
+    env: EnvSettings,
+) -> None:
+    """T4.5's acceptance at its real call site. A unit test of
+    :meth:`app.agent.runner.RunManager.reclaim_dangling` proves the sweep works;
+    this proves it *runs*, because a correct reconciler nobody calls at boot
+    leaves every crashed run reading as live forever.
+
+    The row is planted after `create_app` (DB open, nothing served yet) and the
+    lifespan is entered around the read: the request that could have observed
+    the lie had to wait for the sweep.
+    """
+    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    runtime = app.state.runtime
+    user = await UserRepo(runtime.db).create(
+        email="dangling@example.test",
+        pw_hash="00" * 16 + "$" + "11" * 32,
+        pw_alg="scrypt$N=1024,r=16,p=1,dklen=32",
+        max_concurrent_runs=1,
+        daily_token_budget=1000,
+    )
+    principal = Principal(user.id)
+    thread = await ThreadRepo(runtime.db).create(
+        principal, model="m", permission_mode="default"
+    )
+    run = await RunRepo(runtime.db).create(
+        principal,
+        thread.id,
+        model="m",
+        max_turns=5,
+        config_version=1,
+        status="running",
+    )
+    assert runtime.runner.live_ids == ()  # nothing is supervised yet
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as c,
+    ):
+        assert (await c.get("/healthz")).status_code == 200
+        reclaimed = await RunRepo(runtime.db).get(principal, run.id)
+        assert reclaimed is not None
+        assert (reclaimed.status, reclaimed.error_code) == ("failed", PROCESS_RESTARTED)
+        assert reclaimed.finished_at is not None
+        # The bus wired at boot is the durable one, so the death is on the truth
+        # stream, not only in the row: a client replaying the thread sees it end.
+        events = await EventLogRepo(runtime.db).replay(principal, thread.id)
+
+    assert [event.event_type for event in events] == ["run.failed", "error"]
+    assert events[0].payload["error_code"] == PROCESS_RESTARTED
+    assert events[0].payload["details"]["found_status"] == "running"
+    assert runtime.db.closed is True
 
 
 # --- healthz needs no session, no config, no DB-read dependency ---------------
