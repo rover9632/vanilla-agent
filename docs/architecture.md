@@ -158,7 +158,11 @@ class Event(BaseModel):
 
 ### 6.4 模块边界契约（plan §4 摘要；规范性代码形态在 plan，实现落地后以代码为准）
 
-- **ModelClient**：`async def stream(req: ModelRequest) -> AsyncIterator[ModelEvent]`；`ModelEvent` = TextDelta | ReasoningDelta | ToolCallDelta | UsageDelta | Stop(reason)。实现：OpenAI 兼容 client（chunk 归一化，T4.2）+ `ScriptedModelClient`（注入 delta/错误/取消，使 loop 完全离线可测）。
+- **ModelClient**（`app/agent/model.py`，T4.1 已落地）：`stream = await client.stream(req)` → `AsyncIterator[ModelEvent]`；**一次调用 = 一个 assistant turn**（一次 provider 请求，非整段对话）。`ModelEvent` = TextDelta | ReasoningDelta | ToolCallDelta(index 分片) | UsageDelta | Stop(reason)。
+  - **终止契约（由 fold 强制，非口头约定）**：若干内容 delta（+ 任意 `UsageDelta`，语义是**本次请求的绝对总量**、非增量），末尾**恰好一个且位于末位**的 `Stop`；否则 `ModelStreamError`。取消 = `asyncio.CancelledError` 落在 await 边界，**永不伪装成 Stop**（不变量#3）。
+  - **装配归接缝**：`fold_model_events/stream` → `ModelTurn{text, reasoning, tool_calls, usage, stop}`，parallel tool call 的 `arguments` 分片在此拼回 —— 故 **T4.2 只做 chunk→delta 翻译、不持累积状态**。工具参数全程是 JSON **文本**（坏 JSON 是 loop 要分类的失败，不是传输层的）；`ModelTurn.is_empty` 的空轮由 loop 决策，`to_assistant_message()` 拒绝把它写进历史。
+  - **请求 DTO provider-neutral**：`ModelRequest{model, messages, tools, temperature?, top_p?, max_tokens?}`，可选 scalar 的 `None` = **不发这个参数**（部分模型发了就 400）；`ModelTool` 只带 name/description/input_schema —— registry 的 `kind/read_only/timeout_s/args_model` 不上行（把"模型受什么约束"描述给模型看本身是攻击面）。历史完整性（未答/多余的 tool result）**可查不拒构造**：被取消的 run 的历史就是这个形状，loop 要能拿到它去修。
+  - 实现：OpenAI 兼容 client（T4.2）+ `ScriptedModelClient`（脚本第 n 轮答第 n 次调用；注入三种结局 —— 正常/中途断（`fail_after`，含"未产事件即断"与生成到一半断）/卡住等外部取消（`hang_after`）；脚本耗尽是异常而非"模型说完了"；`delay_s` 走可注入时钟），使 loop/SSE/权限/HITL 完全离线可测。
 - **ToolSpec**（frozen）：name（全局唯一；mcp/plugin 带命名空间前缀）/description/input_schema（发给模型的 JSON Schema）/args_model/namespace ∈ {builtin, mcp, plugin}/kind/read_only/destructive/concurrency_safe（可并行）/timeout_s（`tools.yaml` 只能收紧、不能突破硬上限）/max_result_bytes/permission_target(args) → 权限模式串/handler → `ToolResult{ok, content, artifact_id?, metadata}`。
 - **HookOutcome**：action ∈ {continue, block, modify, inject} + stop + updated_input/additional_context；合并规则 block 优先、modify 串行；无 hook 时零开销。
 - **Sandbox protocol**：`ensure(ws) / exec(argv, cwd, env, timeout_s) / release(ws)`；实现 DockerSandbox（生产）/ LocalSandbox（仅 dev，显式 env 开关）/ FakeSandbox（测试断言 argv/env/timeout）。

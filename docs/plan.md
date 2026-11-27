@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**25 / 81 TODO 完成**（r3.27）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。下一项：**M4** T4.1（`agent/model.py` ModelClient 协议 + ScriptedModelClient）。
+> 当前进度：**26 / 81 TODO 完成**（r3.28）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 开工**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）。下一项：**M4** T4.2（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -205,10 +205,36 @@ class EventType(StrEnum):
 # 注 2：必须写成 `MEMBER = "value"` 形式 —— T5.3 的 JSON Schema 生成依赖 StrEnum 的 value，
 #       裸成员列表（`A, B, C`）在 StrEnum 下不是合法枚举定义，会生成空 union 并让"漂移即失败"崩在这里。
 
-# app/agent/model.py
+# app/agent/model.py —— 一次调用 = 一个 assistant turn（非整段对话）
 class ModelClient(Protocol):
     async def stream(self, req: ModelRequest) -> AsyncIterator[ModelEvent]: ...
-    # ModelEvent: TextDelta | ReasoningDelta | ToolCallDelta | UsageDelta | Stop(reason)
+    # 调用即发请求（异常在此刻抛出）；返回的流按 §"流契约"终止。
+
+class ModelRequest:   # ContextBuilder(T4.3) 产出、loop(T4.4) 透传
+    model: str; messages: tuple[ModelMessage, ...]; tools: tuple[ModelTool, ...] = ()
+    temperature: float | None = None; top_p: float | None = None; max_tokens: int | None = None
+    # 三 scalar 用 None 表示"不发这个参数"（部分模型发了就 400），不是"发默认值"
+    # 形状自校验（ModelShapeError，非 AppError 子类）；summary() 脱敏可入库/打日志
+# ModelMessage.role = system|user|assistant|tool；assistant 必须有 content 或 tool_calls
+# 工具参数全程是 JSON **文本**（不解析），坏 JSON 是 loop 要分类的失败，不是传输层的
+# 工具调用历史完整性（未答/多余 result）**可查不拒构造**：被取消的 run 的历史就是这个形状
+
+class ModelEvent = TextDelta | ReasoningDelta | ToolCallDelta | UsageDelta | Stop(reason)
+# 流契约：若干内容 delta（+ 任意 UsageDelta，**替换语义**=本次请求绝对总量非增量），
+#   末尾**恰好一个** Stop；Stop 之后不得有事件；无 Stop 即 `ModelStreamError`
+#   —— "这轮到底结束了没"决定 run 可否续，故强制而非口头约定
+# 取消 = `asyncio.CancelledError` 在 await 边界抛出（不变量#3），永远不伪装成 Stop
+
+class ModelTurn:      # fold_model_events / fold_model_stream 把事件流装配回一轮
+    text; reasoning; tool_calls: tuple[ModelToolCall, ...]; usage; stop: StopReason
+    # stop 必非空（未终止的轮流到 fold 里就是异常，不是一个缺 reason 的值）
+    is_empty → loop 先判空再决定重发/失败；to_assistant_message() 拒空轮
+    # 拼接归属：ToolCallDelta 按 index 交错装配在此完成，故 T4.2 只做 chunk→delta 翻译
+
+class ScriptedModelClient:   # 离线 provider，让 loop/SSE/权限/HITL 全无可网可测
+    # 第 n 轮答第 n 次调用；脚本耗尽是 `ScriptExhaustedError`，不是"模型说完了"
+    # ScriptedTurn: events（末位 Stop）| error+fail_after（含 0=未产事件即断）| hang_after（ stall 等外部 cancel）
+    # requests / pending_turns / queue() 供断言与中途补轮；delay_s 走可注入时钟
 
 # app/tools/base.py
 @dataclass(frozen=True)
@@ -459,10 +485,10 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T4.1 | `agent/model.py`：`ModelClient` protocol + `ModelEvent/ModelRequest` DTO + `ScriptedModelClient`（注入 delta/错误/取消） | 单测：脚本回放顺序、Stop 语义 | ⬜ |
-| T4.2 | `agent/openai_client.py`：`AsyncOpenAI(base_url=)` → `chat.completions.create(stream=True)`，chunk 归一化为 `ModelEvent`（含 usage、`finish_reason`、tool_call 参数增量拼接、httpx 超时与重试、取消传播） | 单测用录制 chunk fixture 断言归一化；真实调用仅在 `VANILLA_RUN_LIVE=1` | ⬜ |
+| T4.1 | `agent/model.py`：`ModelClient` protocol + `ModelEvent/ModelRequest` DTO + `ScriptedModelClient`（注入 delta/错误/取消）**+ `fold_model_events/stream` 装配（ModelTurn）** | 单测：脚本回放顺序、Stop 语义 —— **已验**：48 用例（`model.py` 100%），`app.agent.model` 全套离线可测；细节见 progress.md | ✅ |
+| T4.2 | `agent/openai_client.py`：`AsyncOpenAI(base_url=)` → `chat.completions.create(stream=True)`，chunk 归一化为 `ModelEvent`（含 usage、`finish_reason`、**delta 原样透出**、httpx 超时与重试、取消传播）。**参数增量拼接归 T4.1 的 fold**，本项不得自带累积状态 | 单测用录制 chunk fixture 断言归一化；真实调用仅在 `VANILLA_RUN_LIVE=1` | ⬜ |
 | T4.3 | `agent/context.py`：ContextBuilder **从 `ConfigSnapshot` 取料**（agent persona + 环境信息 + tool catalog 摘要 + skills 索引 + 历史渲染 + chars/4 token 估算），`settings.yaml` 提供 model/温度/max_turns | 单测：system prompt 随 snapshot 变化；token 估算单调；未启用工具不出现在 catalog | ⬜ |
-| T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例 | ⬜ |
+| T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例。**另清偿两处 `TODO(T4.4)`**：定稿状态机（`cancelling` 到底是不是一个状态，还是 `cancel_requested` 位足够）并使 `0001_init.sql` 的 status CHECK 与 `db/runs.py` 的 `RUN_ACTIVE`/`RUN_TERMINAL` 一致（历史迁移不动，改枚举走新迁移）；`ModelTurn.is_empty` 的分支处置（重发/失败/记 no-op） | ⬜ |
 | T4.5 | `agent/runner.py`：RunManager（进程内 task 监督、`cancel_requested`、崩溃→`RUN_FAILED`、重启回收悬挂 run） | 集成：启动→cancel→终态正确；模拟重启后悬挂 run 被标记 | ⬜ |
 
 ### M5 SSE 运行时 + 前端骨架（端到端聊天）

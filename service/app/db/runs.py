@@ -2,11 +2,12 @@
 
 Run lifecycle persistence per §6/§7 and invariant #4: an
 ``awaiting_input`` run is resumable purely from its DB row (+ `interrupt`
-+ `event_log`), so the status machine lives here even though T4.1 owns
-the transitions themselves. The schema's status CHECK pins the v1 set;
-``RUN_ACTIVE``/``RUN_TERMINAL`` mirror it for repo-side decisions
-(cancel semantics, finished_at stamping) — TODO(T4.1) re-validates both
-when the state machine is finalized.
++ `event_log`), so the status *storage* lives here even though the loop
+(T4.4 ``agent/loop.py``) owns the transitions themselves. The schema's
+status CHECK pins the v1 set; ``RUN_ACTIVE``/``RUN_TERMINAL`` mirror it for
+repo-side decisions (cancel semantics, finished_at stamping) — TODO(T4.4)
+re-validates both when the state machine is finalized (notably whether
+``cancelling`` is a real state or the cancel flag alone suffices).
 
 `create` also sets ``thread.last_run_id`` + bumps ``updated_at`` inside
 the same transaction (the thread's activity order stays truthful without
