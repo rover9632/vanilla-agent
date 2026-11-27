@@ -10,6 +10,9 @@ provider:
   # 模型名是部署选择：这里给可运行的缺省占位，账户实际可用的模型用
   # settings.local.yaml（CONFIG_ALLOW_LOCAL=1）或改动本文件后评审来覆盖。
   model_name: deepseek-flash
+  # temperature / top_p / max_tokens 三态（T4.3 起可写 null）：给数字=发这个值，
+  # `null`=请求里根本不出现该参数（有的模型只要 temperature 出现就 400）。
+  # 缺省 temperature/top_p = 1.0，max_tokens = null。归并规则见 agent/context.py。
   # temperature: 0.7
   max_tokens: 10240
   timeout_s: 600

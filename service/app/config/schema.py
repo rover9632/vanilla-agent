@@ -201,15 +201,25 @@ class ProviderConfig(BaseModel):
     """§13-D1: exactly three required fields (base_url / api_key /
     model_name) plus generic chat-parameters. No Azure-specific branch
     (ADR-001): anything non-OpenAI-compatible fronts itself behind
-    ``base_url``."""
+    ``base_url``.
+
+    ``temperature`` / ``top_p`` / ``max_tokens`` carry the same three-state
+    meaning they have on ``ModelRequest`` (§4, T4.1): a number means *send
+    that value*, ``None`` means *omit the parameter from the request*. The
+    scalars are nullable so an operator can express the second one — writing
+    ``temperature: null`` is the only way to serve a model that answers 400
+    as soon as the field appears at all, and without it the omission path
+    T4.1's DTO supports would be unreachable from config. Defaults stay at
+    ``1.0`` (absent = "send the neutral value"), so an unannotated config
+    behaves exactly as before; ``max_tokens`` has always been nullable."""
 
     model_config = MODEL_CONFIG
 
     base_url: HttpUrlStr
     api_key: SecretStr
     model_name: NonEmptyStr
-    temperature: Annotated[float, Field(ge=0, le=2)] = 1.0
-    top_p: Annotated[float, Field(gt=0, le=1)] = 1.0
+    temperature: Annotated[float, Field(ge=0, le=2)] | None = 1.0
+    top_p: Annotated[float, Field(gt=0, le=1)] | None = 1.0
     max_tokens: PositiveInt | None = None
     timeout_s: PositiveFloat = 120.0
     retries: Annotated[int, Field(ge=0, le=10)] = 2

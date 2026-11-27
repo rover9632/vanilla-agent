@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**27 / 81 TODO 完成**（r3.29）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 进行中**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）。下一项：**M4** T4.3（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 ModelRequest）。
+> 当前进度：**28 / 81 TODO 完成**（r3.31）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 进行中**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。下一项：**M4** T4.4（`agent/loop.py`：turn 循环 + 错误分类 + `RunStatus` 状态机定稿）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -50,7 +50,7 @@
 
 | # | 决策 | 理由 / 代价 |
 |---|---|---|
-| ADR-001 | **OpenAI SDK + Chat Completions API**，不用 Responses API | 循环与工具语义完全自控、可移植。**provider 形态（§13-D1 已决）**：`config/settings.yaml` 只暴露 `base_url` + `api_key`（值经 `${env:OPENAI_API_KEY}` 引用，**全局唯一一把**）+ `model_name` + 通用默认参数（`temperature`/`max_tokens`/`top_p`/超时/重试/`allowed_models`）。**不做 Azure OpenAI 专用分支** —— api-version query、deployment 路由、AAD/Entra token 刷新都不实现；要用 Azure 就前面挂一层 OpenAI-compatible 网关。代价：Azure-only 用户需要自备转换层，我们不承担那部分鉴权复杂度。reasoning item、内置 web search 等同样自己做或不做（不在范围内）。SDK 已在 venv（`openai 3.51`）。 |
+| ADR-001 | **OpenAI SDK + Chat Completions API**，不用 Responses API | 循环与工具语义完全自控、可移植。**provider 形态（§13-D1 已决）**：`config/settings.yaml` 只暴露 `base_url` + `api_key`（值经 `${env:OPENAI_API_KEY}` 引用，**全局唯一一把**）+ `model_name` + 通用默认参数（`temperature`/`max_tokens`/`top_p`/超时/重试/`allowed_models`）。三个 chat scalar 是**三态**（T4.3 起）：给数字=发这个值、写 `null`=请求里不出现该参数、缺省=`1.0`/`null` —— 现下有的模型只要 `temperature` 出现就 400，没有 `null` 这一档，§4 里"None 表示不发"的语义就无法从配置表达。**不做 Azure OpenAI 专用分支** —— api-version query、deployment 路由、AAD/Entra token 刷新都不实现；要用 Azure 就前面挂一层 OpenAI-compatible 网关。代价：Azure-only 用户需要自备转换层，我们不承担那部分鉴权复杂度。reasoning item、内置 web search 等同样自己做或不做（不在范围内）。SDK 已在 venv（`openai 3.51`）。 |
 | ADR-002 | **事件溯源为核心**：`event_log` 是唯一真相流 | SSE、持久化、HITL 等待、断线重放、subagent 事件转发、trace inspector、调试全部复用同一模型。代价：需要 retention/compact 策略。 |
 | ADR-003 | **SQLite + 手写迁移**（stdlib `sqlite3`，不引 Alembic） | WAL + `busy_timeout` + 单写者 executor 足够这个规模。要求 SQLite ≥ 3.37（UPSERT + JSON1），部署环境不满足即 fail fast。**入库的只有运行时事实**（对话、run、事件、工具调用、中断、用量、审计）。 |
 | ADR-004 | **多用户 + cookie session + 开放注册，且没有 admin 角色**（用户选定，r3 修订） | `users`/`sessions` 表、HttpOnly `SameSite=Lax` cookie + double-submit CSRF token、口令用 stdlib `hashlib.scrypt`（零依赖、memory-hard）。**`users.role` 取消**：能力全在文件里（ADR-015），应用内不存在"能改配置的角色"，所以 admin 是个空概念 —— 有 shell 的运维才是配置的唯一变更者，那是部署身份不是应用角色。`users.status`(active/disabled) 保留，只由运维 CLI 改（滥用注册时需要能关掉账号）。所有用户**共享同一份能力快照**，隔离的是 thread/消息/用量/workspace。<br>**连带后果（必须正视）**：开放注册 + 沙箱 bash + 只有一把 provider key ⇒ 任何互联网访客注册后就能消耗同一账户的钱与宿主的内存。护栏见 §8.10/§8.11（per-user 预算 + 全局容器上限 + 注册限速），默认值按部署环境的可用内存核定。 |
@@ -235,6 +235,40 @@ class ScriptedModelClient:   # 离线 provider，让 loop/SSE/权限/HITL 全无
     # 第 n 轮答第 n 次调用；脚本耗尽是 `ScriptExhaustedError`，不是"模型说完了"
     # ScriptedTurn: events（末位 Stop）| error+fail_after（含 0=未产事件即断）| hang_after（ stall 等外部 cancel）
     # requests / pending_turns / queue() 供断言与中途补轮；delay_s 走可注入时钟
+
+# app/agent/context.py —— T4.3 落地的装配面（一个 run 构造一次，持有该 run 的快照）
+class ContextBuilder:
+    def __init__(self, snapshot, *, tools=(), skills=(), persona=None,
+                 thread: ThreadParams = ..., environment: EnvironmentInfo | None = None,
+                 clock=None): ...
+    def build(self, history: Sequence[ModelMessage] = ()) -> BuiltContext
+    # 可寻址读面：system_prompt / sections / tools / params / config_version / notes
+class BuiltContext:   # 只读派生物：不含 user/thread/run 身份（不变量#1）
+    request: ModelRequest; params: ResolvedParams; sections: tuple[ContextSection, ...]
+    estimated_{system,history,tool}_tokens   # 相加 = estimated_input_tokens（水位输入）
+    unanswered_tool_calls; stray_tool_calls; notes: tuple[str, ...]
+    def params_summary() -> dict   # §6 run.params_json 的内容（含 config_version/max_turns）
+
+def render_history(rows) -> HistoryRender   # message_part 行 → 模型消息；dropped 只记 code
+# build() 收 Sequence[ModelMessage] 或 HistoryRender；传后者才把丢行原因并进 notes
+# （否则"写侧坏了"与"用户取消了"在 run.params_json 里长得一模一样）
+def wrap_untrusted(source, content, status=None) -> str    # §8.5；content 里出现本 tag 会被中和
+def estimate_tokens(text) -> int             # chars/4；只用于水位，预算按 provider usage
+
+# 三条归属决定（实现已钉死，改动等于改契约）：
+# · 取料：system prompt = persona + 环境 + 权限模式 + tool catalog 摘要 + skills 索引 +
+#   untrusted 声明六段。tools 由 T6.1 投影后传入、skills 由 T9.2 的 SkillIndex 传入、
+#   persona 是**代码常量**（voice ≠ capability，走代码评审；T10.1 用 persona= 注入子 agent 正文）。
+#   本模块零 I/O（AST 守卫），故同快照渲染逐字节一致、宿主事实不进 prompt。
+#   catalog/index 里**别人写的文本**（MCP tools/list 的 description、插件 skill frontmatter）走
+#   `_data_line`：取首行 + 截断 + 中和本 tag —— 否则第三方能在"可信的那半"里关掉 §8.5 的隔离区，
+#   且无需改配置或 reload。skills 段的成立条件不是 `tools.yaml` 的开关，而是**本次请求的 catalog
+#   里真有 `skill_load`**（T10.1 的子集会收窄工具集，promise 一个不存在的工具 = 每轮 tool-not-found）。
+# · 拒 vs 滤：model 不在 allowed_models、permission_mode 不在 allowed_modes（含被移除的
+#   plan 与被禁的 bypass）⇒ ContextError(code=…) 拒 —— 不换模型、不改用户的审批姿态；
+#   被关掉的 tool/skill ⇒ 消失 + note（只会让 run 变弱）。
+# · 三态 scalar：thread 覆盖 ?? settings.provider；provider 侧写 null = **不发该参数**
+#   （ProviderConfig.temperature/top_p 可空，T4.3 与 ADR-001 同步）。
 
 # app/tools/base.py
 @dataclass(frozen=True)
@@ -487,7 +521,7 @@ SSE 细节：
 |---|---|---|---|
 | T4.1 | `agent/model.py`：`ModelClient` protocol + `ModelEvent/ModelRequest` DTO + `ScriptedModelClient`（注入 delta/错误/取消）**+ `fold_model_events/stream` 装配（ModelTurn）** | 单测：脚本回放顺序、Stop 语义 —— **已验**：48 用例（`model.py` 100%），`app.agent.model` 全套离线可测；细节见 progress.md | ✅ |
 | T4.2 | `agent/openai_client.py`：`AsyncOpenAI(base_url=)` → `chat.completions.create(stream=True)`，chunk 归一化为 `ModelEvent`（含 usage、`finish_reason`、**delta 原样透出**、超时与重试、取消传播）。**参数增量拼接归 T4.1 的 fold**，本项不得自带累积状态 | 单测用录制 chunk fixture 断言归一化；真实调用仅在 `VANILLA_RUN_LIVE=1` —— **已验**：48 用例（`openai_client.py` 100%，与 `model.py` 合计 540 stmts 全覆盖），录制 SSE fixture 经**真 SDK 解析路径**（`httpx2.MockTransport`）断言；默认门 `-m 'not live'` 结构上跑不到真实调用，`make test-live` 才跑；细节见 progress.md | ✅ |
-| T4.3 | `agent/context.py`：ContextBuilder **从 `ConfigSnapshot` 取料**（agent persona + 环境信息 + tool catalog 摘要 + skills 索引 + 历史渲染 + chars/4 token 估算），`settings.yaml` 提供 model/温度/max_turns | 单测：system prompt 随 snapshot 变化；token 估算单调；未启用工具不出现在 catalog | ⬜ |
+| T4.3 | `agent/context.py`：ContextBuilder **从 `ConfigSnapshot` 取料**（agent persona + 环境信息 + tool catalog 摘要 + skills 索引 + 历史渲染 + chars/4 token 估算），`settings.yaml` 提供 model/温度/max_turns | 单测：system prompt 随 snapshot 变化；token 估算单调；未启用工具不出现在 catalog —— **已验**：82 用例（`context.py` **100%**，/code-review high 后修正六处），三条验收各有专组；另钉住 §4 三条归属决定（tools/skills/persona 注入式接缝、拒 vs 滤、三态 scalar 归并）与"零 I/O"的 AST 守卫。细节见 progress.md | ✅ |
 | T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例。**另清偿两处 `TODO(T4.4)`**：定稿状态机（`cancelling` 到底是不是一个状态，还是 `cancel_requested` 位足够）并使 `0001_init.sql` 的 status CHECK 与 `db/runs.py` 的 `RUN_ACTIVE`/`RUN_TERMINAL` 一致（历史迁移不动，改枚举走新迁移）；`ModelTurn.is_empty` 的分支处置（重发/失败/记 no-op） | ⬜ |
 | T4.5 | `agent/runner.py`：RunManager（进程内 task 监督、`cancel_requested`、崩溃→`RUN_FAILED`、重启回收悬挂 run） | 集成：启动→cancel→终态正确；模拟重启后悬挂 run 被标记 | ⬜ |
 

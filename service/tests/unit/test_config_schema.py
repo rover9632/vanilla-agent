@@ -614,6 +614,26 @@ def test_default_knobs_of_the_remaining_files() -> None:
     assert listed.effective_allowed_models == ("vanilla-mini", "vanilla-max")
 
 
+def test_provider_chat_scalars_are_three_state() -> None:
+    """T4.3: a number means *send it*, ``null`` means *omit the parameter* —
+    the same rule ``ModelRequest`` carries (§4), and the only way an operator
+    can serve a model that 400s when ``temperature`` appears at all. Absent
+    stays ``1.0``, so an unannotated config behaves exactly as before."""
+    absent = ProviderConfig.model_validate(PROVIDER)
+    explicit = ProviderConfig.model_validate(
+        {**PROVIDER, "temperature": 0.2, "top_p": 0.9}
+    )
+    omitted = ProviderConfig.model_validate(
+        {**PROVIDER, "temperature": None, "top_p": None, "max_tokens": None}
+    )
+    assert (absent.temperature, absent.top_p) == (1.0, 1.0)
+    assert (explicit.temperature, explicit.top_p) == (0.2, 0.9)
+    assert omitted.temperature is omitted.top_p is omitted.max_tokens is None
+    # The ranges still bind a value that is present.
+    with pytest.raises(ValidationError):
+        ProviderConfig.model_validate({**PROVIDER, "temperature": 2.5})
+
+
 def test_hard_caps_admit_overshoot_for_t6_1_to_clamp() -> None:
     """T6.1's contract is *clamp + ConfigIssue warning*; rejecting >cap at
     the schema would make that untestable (the config could not even load)."""
