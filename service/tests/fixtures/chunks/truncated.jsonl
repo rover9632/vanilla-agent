@@ -1,0 +1,2 @@
+{"id":"chatcmpl-recorded04","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"Half a"},"finish_reason":null}]}
+{"id":"chatcmpl-recorded04","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o-mini","choices":[{"index":0,"delta":{"content":" sentence"},"finish_reason":null}]}

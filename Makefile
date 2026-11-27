@@ -18,11 +18,12 @@ UV ?= uv
 # 由 settings.sandbox.image_tag 重新校验（docs/plan.md §11）。
 SANDBOX_IMAGE ?= vanilla-agent/sandbox:latest
 
-.PHONY: help lint format test dev config-check sandbox-build gen-ts
+.PHONY: help lint format test test-live dev config-check sandbox-build gen-ts
 
 help:
 	@echo "lint           ruff check + ruff format --check + pyright + config-check"
-	@echo "test           pytest -q（容忍'尚无测试'的退出码 5；tests/ 非空后以真实结果判定）"
+	@echo "test           pytest -q -m 'not live'（容忍'尚无测试'的退出码 5；tests/ 非空后以真实结果判定）"
+	@echo "test-live      附带真实 provider 调用（需 VANILLA_RUN_LIVE=1 与 OPENAI_API_KEY，会产生花费）"
 	@echo "dev            运行已就绪的进程：uvicorn :8000 与 next dev :3000（守卫见上）"
 	@echo "config-check   配置校验 + 密钥扫描（T1.6；未落地时 SKIP）"
 	@echo "sandbox-build  构建沙箱镜像（T6.3；未落地时如实报错）"
@@ -43,7 +44,16 @@ format:
 	cd service && $(UV) run ruff check --fix .
 
 test:
-	cd service && $(UV) run pytest -q || [ $$? -eq 5 ]
+	@# `-m 'not live'` is not a courtesy: the live cases (T4.2) spend money and
+	@# need a credential, so the default gate must be structurally unable to run
+	@# them. They exist for `make test-live`, which sets nothing on your behalf.
+	cd service && $(UV) run pytest -q -m 'not live' || [ $$? -eq 5 ]
+
+test-live:
+	@# Opt-in real provider call (docs/plan.md T4.2). Requires VANILLA_RUN_LIVE=1
+	@# and a working provider config; without the flag the case skips and reports
+	@# zero failures, which is why this target sets it.
+	cd service && VANILLA_RUN_LIVE=1 $(UV) run pytest -q -m live -rs
 
 config-check:
 	@if (cd service && $(UV) run python -c "import app.__main__") >/dev/null 2>&1; then \

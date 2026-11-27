@@ -1,0 +1,4 @@
+{"id":"chatcmpl-recorded03","object":"chat.completion.chunk","created":1700000000,"model":"compatible-reasoner","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"Let me"},"finish_reason":null}]}
+{"id":"chatcmpl-recorded03","object":"chat.completion.chunk","created":1700000000,"model":"compatible-reasoner","choices":[{"index":0,"delta":{"reasoning_content":" check."},"finish_reason":null}]}
+{"id":"chatcmpl-recorded03","object":"chat.completion.chunk","created":1700000000,"model":"compatible-reasoner","choices":[{"index":0,"delta":{"content":"42"},"finish_reason":null}]}
+{"id":"chatcmpl-recorded03","object":"chat.completion.chunk","created":1700000000,"model":"compatible-reasoner","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
