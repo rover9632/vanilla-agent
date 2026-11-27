@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**28 / 81 TODO 完成**（r3.31）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 进行中**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。下一项：**M4** T4.4（`agent/loop.py`：turn 循环 + 错误分类 + `RunStatus` 状态机定稿）。
+> 当前进度：**29 / 81 TODO 完成**（r3.32）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 进行中**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）。下一项：**M4** T4.5（`agent/runner.py`：RunManager 进程内监督 + 崩溃落 `RUN_FAILED` + 重启回收悬挂 run）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -270,6 +270,44 @@ def estimate_tokens(text) -> int             # chars/4；只用于水位，预�
 # · 三态 scalar：thread 覆盖 ?? settings.provider；provider 侧写 null = **不发该参数**
 #   （ProviderConfig.temperature/top_p 可空，T4.3 与 ADR-001 同步）。
 
+# app/agent/loop.py —— T4.4 落地的主循环（纯函数 + 全量依赖注入 ⇒ 无可网可测）
+async def run_turns(deps: LoopDeps, *, identity: RunTarget,
+                    history: Sequence[ModelMessage] = ()) -> LoopResult
+# LoopDeps = 三个 repo(runs/messages/usage) + context(T4.3) + model(T4.1) +
+#            events(EventSink) + tools(可空；T6.8 填) + cancel(可空；缺省读 run.cancel_requested) + clock
+# LoopResult = {status, error_code, turns, message_ids, final_text, total_tokens, notes}
+#   —— 除"接线错误"（run 不存在 / run 行与快照不一致）外一律**返回不抛出**：模型失败是运行结果，
+#      不是 HTTP 异常；我们的 bug 则先落终态再**重新抛出**（traceback 必须存活，§12 排障前提）
+# EventSink.emit(EventType, payload)：seq/cursor 与 §8.6 redaction 归 sink（T5.1），loop 不自造序号
+# EventType（app/agent/events.py；信封仍归 T5.1）= §4 那 26 个点分值，冻结，值集由守卫用例钉住
+
+# 错误分类表（模块 docstring 是权威副本，每行都有用例）：
+#   completed | provider_error | model_stream_error | empty_response | response_truncated |
+#   content_filtered | max_turns_exceeded | wall_clock_exceeded | ContextError.code |
+#   internal_error(且重新抛出) | cancelled
+# 状态机（定稿）：6 态两集 —— RUN_ACTIVE{pending,running,awaiting_input} /
+#   RUN_TERMINAL{completed,failed,cancelled}；**没有 `cancelling`**，取消 = `cancel_requested` 位
+#   （`status` 与它组成的二元组严格比合并成单值更有表达力）。0001 的 CHECK 与这两个集合**必须相等**，
+#   由 test_db_migrate 的结构守卫钉住（解析 DDL 的值集 == repo 集合；插入 `cancelling` 被拒）。
+# 终态是吸收态且由 repo 强制：同态重入 no-op，从终态改向任何其他状态（含回到 active）抛
+#   ConflictError —— run 行必须是记录，不能被崩溃兜底或一个 bug 改写。
+# 终态写盘之后的一切（params 审计快照、终态事件、aborted 收尾）都是 best-effort：行一旦终态
+#   就不再被改写，投递失败只记日志。
+# 取消的两张脸都收敛在此：/cancel 置位 → 每 turn 边界轮询；`task.cancel()` → CancelledError
+#   在流内抛出 → 终态写盘走 `asyncio.shield`，记为 cancelled 并**正常返回**（取消是意图不是崩溃）。
+#   被取消的那一轮绝不落 assistant 行（不变量#3：取消永不伪装成 Stop）。
+# 轮次预算来自**行本身**：`run.max_turns` 是创建时授予的额度，起点是 `run.turn_count`
+#   （T8 恢复同一条 run 行）；与快照不一致时以行为准并记 note，不拒运行。
+# `message.started` 之后必有收尾：失败/取消路径发 `message.completed{status:"aborted"}`（无
+#   `message_id`，因为没有行）—— 前端不能留永不闭合的气泡，流上与重放必须一致。
+# `stop=length` 在回答 tool_calls **之前**判（参数被截断 = 调用从未完成）。
+# runner 的结果必须收敛：多余/重复的 call id 丢弃（留下即 stray tool 消息 ⇒ 该线程之后每个请求
+#   都被 provider 拒），缺失的补一条诚实拒绝，两者都记 note。
+# 历史修复（`repair_history`）把补的答案插在**开它的那条 assistant 之后**，不是队尾：
+#   provider 要求 tool 消息紧跟开它的 turn，而 §7 的 steer 可能落在两者之间。
+# assistant/tool 行的 payload 键与 T4.3 的渲染契约同源；`<untrusted>` 包裹两侧共用一个函数
+#   ⇒ 在世轮次与重放历史逐字节相同（守卫用例）。
+
 # app/tools/base.py
 @dataclass(frozen=True)
 class ToolSpec:
@@ -522,7 +560,7 @@ SSE 细节：
 | T4.1 | `agent/model.py`：`ModelClient` protocol + `ModelEvent/ModelRequest` DTO + `ScriptedModelClient`（注入 delta/错误/取消）**+ `fold_model_events/stream` 装配（ModelTurn）** | 单测：脚本回放顺序、Stop 语义 —— **已验**：48 用例（`model.py` 100%），`app.agent.model` 全套离线可测；细节见 progress.md | ✅ |
 | T4.2 | `agent/openai_client.py`：`AsyncOpenAI(base_url=)` → `chat.completions.create(stream=True)`，chunk 归一化为 `ModelEvent`（含 usage、`finish_reason`、**delta 原样透出**、超时与重试、取消传播）。**参数增量拼接归 T4.1 的 fold**，本项不得自带累积状态 | 单测用录制 chunk fixture 断言归一化；真实调用仅在 `VANILLA_RUN_LIVE=1` —— **已验**：48 用例（`openai_client.py` 100%，与 `model.py` 合计 540 stmts 全覆盖），录制 SSE fixture 经**真 SDK 解析路径**（`httpx2.MockTransport`）断言；默认门 `-m 'not live'` 结构上跑不到真实调用，`make test-live` 才跑；细节见 progress.md | ✅ |
 | T4.3 | `agent/context.py`：ContextBuilder **从 `ConfigSnapshot` 取料**（agent persona + 环境信息 + tool catalog 摘要 + skills 索引 + 历史渲染 + chars/4 token 估算），`settings.yaml` 提供 model/温度/max_turns | 单测：system prompt 随 snapshot 变化；token 估算单调；未启用工具不出现在 catalog —— **已验**：82 用例（`context.py` **100%**，/code-review high 后修正六处），三条验收各有专组；另钉住 §4 三条归属决定（tools/skills/persona 注入式接缝、拒 vs 滤、三态 scalar 归并）与"零 I/O"的 AST 守卫。细节见 progress.md | ✅ |
-| T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例。**另清偿两处 `TODO(T4.4)`**：定稿状态机（`cancelling` 到底是不是一个状态，还是 `cancel_requested` 位足够）并使 `0001_init.sql` 的 status CHECK 与 `db/runs.py` 的 `RUN_ACTIVE`/`RUN_TERMINAL` 一致（历史迁移不动，改枚举走新迁移）；`ModelTurn.is_empty` 的分支处置（重发/失败/记 no-op） | ⬜ |
+| T4.4 | `agent/loop.py`（纯函数式 + 依赖注入）：turn 循环、`max_turns`、错误分类、`RunStatus` 迁移、事件产出、`run.config_version` 落库 | ScriptedModelClient 驱动：单轮/多轮/超轮/模型错误 四条用例。**清偿两处 `TODO(T4.4)` **：状态机定稿为 **6 态、无 `cancelling`**（取消 = `cancel_requested` 位），`0001_init.sql` 的 CHECK **就地收紧**（首次部署前、库内无数据；重建表配方在 `migrate.py` 的事务契约下会触发子表 CASCADE，故不走新迁移）+ 结构守卫用例钉两侧相等；`ModelTurn.is_empty` ⇒ `failed/empty_response`（不重发：SDK 已重试过传输，重发只是烧钱）。细节见 progress.md | ✅ |
 | T4.5 | `agent/runner.py`：RunManager（进程内 task 监督、`cancel_requested`、崩溃→`RUN_FAILED`、重启回收悬挂 run） | 集成：启动→cancel→终态正确；模拟重启后悬挂 run 被标记 | ⬜ |
 
 ### M5 SSE 运行时 + 前端骨架（端到端聊天）

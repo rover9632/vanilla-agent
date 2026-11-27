@@ -646,7 +646,8 @@ class ModelTurn:
 
 @dataclass
 class _CallSlot:
-    """Accumulation state for one parallel tool call."""
+    """Accumulation state for one parallel tool call (private to
+    :class:`TurnFolder`)."""
 
     index: int
     first_seen: int
@@ -655,9 +656,24 @@ class _CallSlot:
     fragments: list[str] = field(default_factory=list)
 
 
-class _TurnFolder:
-    """The single implementation of the fold, shared by the sync and async
-    entry points — one state machine rather than two that can drift."""
+class TurnFolder:
+    """The single implementation of the fold, shared by every caller.
+
+    Public on purpose (T4.4): the loop must forward deltas to the stream *as
+    they arrive* **and** obtain the assembled turn, so it needs to feed events
+    one at a time rather than hand a finished sequence to
+    :func:`fold_model_events`. Either alternative is worse — buffering the whole
+    turn to fold it after the fact makes the SSE layer wait for text it has
+    already received, and re-implementing assembly in the loop would give delta
+    concatenation a second owner, which is exactly the drift §4's split exists
+    to prevent.
+
+    Usage: ``folder = TurnFolder()``, then ``folder.feed(event)`` per event
+    (raises :class:`ModelStreamError` on a contract violation, so a broken
+    stream is discovered at the event that broke it), then ``folder.finish()``
+    once — ``finish`` raises if no ``Stop`` was ever fed, so no partial stream
+    can be mistaken for a completed turn.
+    """
 
     def __init__(self) -> None:
         self._text: list[str] = []
@@ -689,8 +705,19 @@ class _TurnFolder:
         elif isinstance(event, UsageDelta):
             # Replace, never add: these are per-request totals (UsageDelta).
             self._usage = event
-        else:
+        elif isinstance(event, Stop):
             self._stop = event.reason
+        else:
+            # `ModelEvent` is a closed union, so this is unreachable for a
+            # conforming client — and reachable the moment one is not (a raw
+            # dict from a hand-rolled client, a variant added without updating
+            # the union). Reading `.reason` off whatever arrived would end the
+            # turn with a nonsense stop reason, or raise AttributeError and get
+            # classified as *our* bug; a stream-contract violation is what it is.
+            raise ModelStreamError(
+                f"event at position {position} is not a ModelEvent:"
+                f" {type(event).__name__}"
+            )
 
     def _feed_call(self, event: ToolCallDelta, position: int) -> None:
         slot = self._calls.get(event.index)
@@ -763,7 +790,7 @@ def fold_model_events(events: Iterable[ModelEvent]) -> ModelTurn:
     keeping "delta assembly" in one reviewed function is what stops it from
     being reimplemented (and diverging) inside the loop and inside T4.2.
     """
-    folder = _TurnFolder()
+    folder = TurnFolder()
     for event in events:
         folder.feed(event)
     return folder.finish()
@@ -777,7 +804,7 @@ async def fold_model_stream(events: AsyncIterator[ModelEvent]) -> ModelTurn:
     turn (invariant #3 — the caller must not mistake a cancelled turn for a
     completed one).
     """
-    folder = _TurnFolder()
+    folder = TurnFolder()
     async for event in events:
         folder.feed(event)
     return folder.finish()

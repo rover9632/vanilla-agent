@@ -3,11 +3,26 @@
 Run lifecycle persistence per §6/§7 and invariant #4: an
 ``awaiting_input`` run is resumable purely from its DB row (+ `interrupt`
 + `event_log`), so the status *storage* lives here even though the loop
-(T4.4 ``agent/loop.py``) owns the transitions themselves. The schema's
-status CHECK pins the v1 set; ``RUN_ACTIVE``/``RUN_TERMINAL`` mirror it for
-repo-side decisions (cancel semantics, finished_at stamping) — TODO(T4.4)
-re-validates both when the state machine is finalized (notably whether
-``cancelling`` is a real state or the cancel flag alone suffices).
+(T4.4 ``agent/loop.py``) owns the transitions themselves.
+
+**The state machine is final (T4.4).** Six states, in two sets:
+``RUN_ACTIVE`` (``pending``/``running``/``awaiting_input``) and
+``RUN_TERMINAL`` (``completed``/``failed``/``cancelled``). There is no
+``cancelling`` state — cancellation is the ``cancel_requested`` bit, which
+carries strictly more information than a merged state would (it keeps
+*which* active state the run was winding down from), and a crashed
+``cancelling`` run would need exactly the same reconciliation as a crashed
+``running`` one (T4.5). Terminal states are absorbing and the repo enforces it:
+``set_status`` re-entering the same terminal state is a no-op, and moving a
+terminal run to a *different* status (including back to an active one) raises
+``ConflictError`` — so the loop's terminal write really is the last word on the
+row, and a supervisor's crash handler cannot overwrite it by accident.
+
+``RUN_ACTIVE``/``RUN_TERMINAL`` are the authority for what may be written
+(``create``/``set_status`` raise ``ValueError`` for anything else), and a
+guard test in ``tests/unit/test_db_migrate.py`` parses the schema's status
+CHECK and asserts the two sets are equal, so the DDL and these frozensets
+cannot drift apart in either direction.
 
 `create` also sets ``thread.last_run_id`` + bumps ``updated_at`` inside
 the same transaction (the thread's activity order stays truthful without
@@ -202,10 +217,21 @@ class RunRepo:
         *,
         error_code: str | None = None,
     ) -> Run:
-        """Move the run to *status*; terminal states stamp
-        ``finished_at``. Re-entering the same terminal state is idempotent
-        (recorder retries shouldn't error). Raises NotFoundError for
-        foreign/missing runs."""
+        """Move the run to *status*; terminal states stamp ``finished_at``.
+
+        **Terminal is absorbing.** Re-entering the *same* terminal state is
+        idempotent (a recorder retry must not error), but moving a terminal run
+        anywhere else raises :class:`ConflictError` — including back to an active
+        state. Without that guard the row is not a record: a crash handler that
+        stamps ``failed`` would silently overwrite a run that already reported
+        ``completed``, and a bug could resurrect one to ``running`` (both
+        reproduced before this guard existed). Callers that legitimately race a
+        terminal write (T4.5's supervisor) must read the status first or catch
+        the conflict; the loop's own best-effort terminal writes swallow it.
+
+        Raises NotFoundError for foreign/missing runs, ValueError for a status
+        outside RUN_STATUSES.
+        """
         if status not in RUN_STATUSES:
             raise ValueError(f"unknown run status {status!r}")
         rid = as_entity_id(run_id)
@@ -220,8 +246,13 @@ class RunRepo:
             if row is None:
                 raise NotFoundError("run not found")
             current = _run(row)
-            if current.status == status and status in RUN_TERMINAL:
-                return current
+            if current.status in RUN_TERMINAL:
+                if current.status == status:
+                    return current
+                raise ConflictError(
+                    f"run is already terminal ({current.status}); refusing to"
+                    f" move it to {status}"
+                )
             conn.execute(
                 "UPDATE run SET status = ?, error_code = ?, finished_at = ?"
                 " WHERE id = ? AND user_id = ?",
@@ -239,6 +270,41 @@ class RunRepo:
             ).fetchone()
             assert after is not None
             return _run(after)
+
+        return await self._db.write(op)
+
+    async def set_params(
+        self, principal: Principal, run_id: EntityId, params: Mapping[str, Any]
+    ) -> Run:
+        """Overwrite ``run.params_json`` with the run's audit snapshot.
+
+        Two writers, by design: the endpoint that created the run records the
+        request it built (so a run that died before its first turn is still
+        explainable), and the loop overwrites it at the terminal write with the
+        full picture — what was actually sent, the resolved parameters, the
+        context sizes, and every degradation note. This is a *snapshot*, not an
+        append-only ledger: the ordered truth is ``event_log``.
+
+        The payload is JSON-encoded here so the schema's ``json_valid`` CHECK
+        cannot be tripped by a caller passing something unserializable by
+        accident (that raises from ``dumps`` before the write).
+        """
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+        body = dumps(params)
+
+        def op(conn) -> Run:
+            cur = conn.execute(
+                "UPDATE run SET params_json = ? WHERE id = ? AND user_id = ?",
+                (body, rid, user_id),
+            )
+            if cur.rowcount != 1:
+                raise NotFoundError("run not found")
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ?", (rid,)
+            ).fetchone()
+            assert row is not None
+            return _run(row)
 
         return await self._db.write(op)
 

@@ -472,6 +472,50 @@ async def test_run_lifecycle_and_cancel(repos: Repos) -> None:
     ).finished_at == done.finished_at
 
 
+async def test_run_terminal_state_is_absorbing(repos: Repos) -> None:
+    """T4.4's guard, in both directions of the mistake it prevents: a crash
+    handler stamping ``failed`` over a run that already reported ``completed``,
+    and a bug resurrecting a terminal row to ``running``. Re-entering the *same*
+    terminal state stays a no-op, because a retried write is not an error."""
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    run = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=2, config_version=1, status="running"
+    )
+    done = await repos.runs.set_status(U1, run.id, "completed")
+    assert (await repos.runs.set_status(U1, run.id, "completed")).finished_at == (
+        done.finished_at
+    )
+    with pytest.raises(ConflictError, match="already terminal"):
+        await repos.runs.set_status(U1, run.id, "failed", error_code="boom")
+    with pytest.raises(ConflictError, match="already terminal"):
+        await repos.runs.set_status(U1, run.id, "running")
+    still = await repos.runs.get(U1, run.id)
+    assert still is not None
+    assert (still.status, still.error_code) == ("completed", None)
+
+
+async def test_run_params_snapshot_is_overwritable(repos: Repos) -> None:
+    """``params_json`` is an audit snapshot, not a ledger: the endpoint records
+    the request it built and the loop overwrites it with the terminal picture
+    (notes, sizes, outcome). The ordered truth stays in ``event_log``."""
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    run = await repos.runs.create(
+        U1,
+        thread.id,
+        model="m",
+        max_turns=2,
+        config_version=1,
+        params={"model": "m", "turns": 0},
+    )
+    assert run.params["turns"] == 0
+    after = await repos.runs.set_params(
+        U1, run.id, {"model": "m", "turns": 2, "notes": ["tools_unwired"]}
+    )
+    assert after.params == {"model": "m", "turns": 2, "notes": ["tools_unwired"]}
+    with pytest.raises(NotFoundError):
+        await repos.runs.set_params(U2, run.id, {})
+
+
 async def test_run_validation(repos: Repos) -> None:
     thread = await repos.threads.create(U1, model="m", permission_mode="default")
     with pytest.raises(ValueError, match="status"):
@@ -494,6 +538,19 @@ async def test_run_validation(repos: Repos) -> None:
             config_version=1,
             parent_run_id="ghost",
         )
+
+    thread2 = await repos.threads.create(U1, model="m", permission_mode="default")
+    run2 = await repos.runs.create(
+        U1, thread2.id, model="m", max_turns=1, config_version=1
+    )
+    with pytest.raises(ValueError, match="status"):
+        await repos.runs.set_status(U1, run2.id, "zombie")
+    # turn accounting refuses a run the principal cannot see (same answer as
+    # missing: §8.2 does not leak existence).
+    with pytest.raises(NotFoundError):
+        await repos.runs.bump_turn(U2, run2.id)
+    with pytest.raises(NotFoundError):
+        await repos.runs.add_usage(U2, run2.id, in_tok=1)
 
 
 async def test_run_list_newest_first(repos: Repos) -> None:

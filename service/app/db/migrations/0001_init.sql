@@ -94,7 +94,18 @@ CREATE TABLE run (
     agent_name       TEXT,                  -- NULL = 主 agent
     status           TEXT NOT NULL
                      CHECK (status IN ('pending','running','awaiting_input',
-                                       'cancelling','completed','failed','cancelled')),  -- TODO(T4.1) 状态机定稿时复核
+                                       'completed','failed','cancelled')),
+                     -- 状态机定稿（T4.4）：**没有 `cancelling` 状态**。取消是一个请求位
+                     -- （cancel_requested）而不是一个状态：`status='running' AND
+                     -- cancel_requested=1` 表达的正是"已请求取消、正在收尾"，且比合并成
+                     -- 单一状态多保留了"从哪个状态进入收尾"这一事实；而崩溃后卡在
+                     -- cancelling 的 run 与卡在 running 的 run 需要同一种对账（T4.5），
+                     -- 所以多一个状态换不到任何新信息，只多一种悬挂形态。
+                     -- 可写集合的权威是 app/db/runs.py 的 RUN_ACTIVE|RUN_TERMINAL（create/
+                     -- set_status 对集合外的值抛 ValueError）；两者相等由
+                     -- tests/unit/test_db_migrate.py 的 CHECK 解析守卫钉住 —— 这条守卫是
+                     -- "就地收紧 0001" 之所以安全的原因：任何一侧漂移都会在这里红，而不是
+                     -- 等到某个 run 卡在没人认识的状态上。
     model            TEXT NOT NULL,
     turn_count       INTEGER NOT NULL DEFAULT 0 CHECK (turn_count >= 0),
     max_turns        INTEGER NOT NULL CHECK (max_turns >= 1),

@@ -44,6 +44,7 @@ from app.agent.model import (
     StopReason,
     TextDelta,
     ToolCallDelta,
+    TurnFolder,
     UsageDelta,
     check_tool_call_integrity,
     fold_model_events,
@@ -838,3 +839,19 @@ def test_events_that_carry_nothing_are_rejected() -> None:
     ):
         with pytest.raises(ModelShapeError):
             factory()
+
+
+def test_folder_rejects_a_non_event_instead_of_reading_reason_off_it() -> None:
+    """`ModelEvent` is a closed union, so a conforming client cannot reach this —
+    and a non-conforming one must get a stream error rather than an
+    ``AttributeError`` (which the loop would classify as *our* bug) or a turn
+    silently ended by a bogus ``.reason``. Public since T4.4."""
+    folder = TurnFolder()
+    with pytest.raises(ModelStreamError, match="not a ModelEvent"):
+        folder.feed({"reason": "stop"})  # type: ignore[arg-type]
+    with pytest.raises(ModelStreamError):
+        TurnFolder().feed(None)  # type: ignore[arg-type]
+    # A conforming Stop still ends the turn, and the message names no content.
+    ok = TurnFolder()
+    ok.feed(Stop(StopReason.STOP))
+    assert ok.finish().stop is StopReason.STOP

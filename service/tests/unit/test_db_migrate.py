@@ -11,6 +11,7 @@ semantics:
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from app.core.clock import DEFAULT_FAKE_START, FakeClock
+from app.db import runs as run
 from app.db.migrate import (
     MigrationError,
     current_version,
@@ -303,6 +305,67 @@ def test_unterminated_statement_is_named(mdir: Path, db_path: Path) -> None:
     )
     with pytest.raises(MigrationError, match="unterminated statement"):
         migrate_database(db_path, mdir)
+
+
+# --- run status CHECK vs the repo's authority (T4.4 state machine) ------------
+
+
+_RUN_STATUS_CHECK_RE = re.compile(r"CHECK \(status IN \(([^)]*)\)\)", re.DOTALL)
+
+
+def test_run_status_check_equals_the_repo_sets(conn1: sqlite3.Connection) -> None:
+    """``app/db/runs.py``'s ``RUN_ACTIVE | RUN_TERMINAL`` is what the loop may
+    write; the schema CHECK is defense in depth. Neither is allowed to drift:
+    a value only the DDL knows about is a state nothing can read back, and a
+    value only the code knows about is a row the DB refuses at runtime — which
+    is a broken run, discovered by a user.
+
+    This is also what makes tightening ``0001_init.sql`` in place (rather than
+    via a new migration) safe: the guarantee is checked structurally instead of
+    living only in prose.
+    """
+    ddl = conn1.execute("SELECT sql FROM sqlite_master WHERE name='run'").fetchone()[0]
+    match = _RUN_STATUS_CHECK_RE.search(ddl)
+    assert match, "the run.status CHECK is not parseable — schema drift by hand"
+    declared = set(re.findall(r"'([a-z_]+)'", match.group(1)))
+    assert declared == run.RUN_STATUSES, (
+        f"DDL allows {sorted(declared)} but the repo allows {sorted(run.RUN_STATUSES)}"
+    )
+    # `cancelling` was deliberately removed (T4.4): cancellation is the
+    # cancel_requested bit, not a state.
+    assert "cancelling" not in declared
+
+
+def test_run_status_check_rejects_the_removed_state(
+    conn1: sqlite3.Connection,
+) -> None:
+    """Not just absent from the DDL — actually refused, so an old code path (or
+    a hand-edited row) cannot create a run nobody's reconciliation understands."""
+    ts = "2026-01-01T00:00:00+00:00"
+    conn1.execute(
+        "INSERT INTO users(id, email, pw_hash, pw_alg, max_concurrent_runs,"
+        " daily_token_budget, created_at) VALUES ('ur','ur@x.test','h','s',1,10,?)",
+        (ts,),
+    )
+    conn1.execute(
+        "INSERT INTO thread(id, user_id, model, permission_mode, created_at,"
+        " updated_at) VALUES ('tr','ur','m','default',?,?)",
+        (ts, ts),
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="status IN"):
+        conn1.execute(
+            "INSERT INTO run(id, thread_id, user_id, status, model, max_turns,"
+            " started_at, config_version) VALUES ('rr','tr','ur','cancelling',"
+            " 'm',5,?,1)",
+            (ts,),
+        )
+
+
+def test_run_repo_refuses_unknown_status_too() -> None:
+    """The same guarantee on the code side: the repo would have raised before
+    the DB ever saw the value."""
+    assert "cancelling" not in run.RUN_STATUSES
+    assert run.RUN_ACTIVE | run.RUN_TERMINAL == run.RUN_STATUSES
 
 
 # --- 0001_init.sql semantics ------------------------------------------------------
