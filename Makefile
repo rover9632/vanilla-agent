@@ -7,7 +7,9 @@
 #     config-check    由 T1.6 完整实现；在 service/app/__main__.py 存在前
 #                     打印 SKIP 并 exit 0 —— lint 串了它，落地当天自动
 #                     变成硬门槛，无需再改 Makefile。
-#     gen-ts          由 T5.3 提供（scripts/gen_typescript.py），此前报错退出。
+#     gen-ts          由 T5.3 提供（scripts/gen_typescript.py + scripts/codegen/）。
+#                     一次性准备：`npm ci --prefix scripts/codegen`（缺依赖时
+#                     gen-ts / gen-ts-check 会指名这条命令而不是静默跳过）。
 #     sandbox-build   由 T6.3 提供（sandbox/image/Dockerfile），此前报错退出。
 #     dev             API 进程在 app/main.py（T5.2）出现后自动启用，
 #                     前端进程在 web/package.json（T5.4）出现后自动启用。
@@ -18,16 +20,17 @@ UV ?= uv
 # 由 settings.sandbox.image_tag 重新校验（docs/plan.md §11）。
 SANDBOX_IMAGE ?= vanilla-agent/sandbox:latest
 
-.PHONY: help lint format test test-live dev config-check sandbox-build gen-ts
+.PHONY: help lint format test test-live dev config-check sandbox-build gen-ts gen-ts-check
 
 help:
-	@echo "lint           ruff check + ruff format --check + pyright + config-check"
+	@echo "lint           ruff check + ruff format --check + pyright + config-check + gen-ts-check"
 	@echo "test           pytest -q -m 'not live'（容忍'尚无测试'的退出码 5；tests/ 非空后以真实结果判定）"
 	@echo "test-live      附带真实 provider 调用（需 VANILLA_RUN_LIVE=1 与 OPENAI_API_KEY，会产生花费）"
 	@echo "dev            运行已就绪的进程：uvicorn :8000 与 next dev :3000（守卫见上）"
 	@echo "config-check   配置校验 + 密钥扫描（T1.6；未落地时 SKIP）"
 	@echo "sandbox-build  构建沙箱镜像（T6.3；未落地时如实报错）"
-	@echo "gen-ts         事件 DTO -> TypeScript 类型（T5.3；未落地时如实报错）"
+	@echo "gen-ts         线格式模型 -> web/src/types/generated/api.ts（T5.3；会改写该文件）"
+	@echo "gen-ts-check   同上但只比较不写；有漂移即失败（lint 已串它）"
 
 lint:
 	cd service && $(UV) run ruff check .
@@ -38,6 +41,8 @@ lint:
 	cd service && $(UV) run ruff format --check ../scripts
 	cd service && $(UV) run pyright
 	$(MAKE) --no-print-directory config-check
+	@# 漂移即失败（docs/plan.md §10 / T5.3）：只比较、不改工作区。
+	$(MAKE) --no-print-directory gen-ts-check
 
 format:
 	cd service && $(UV) run ruff format .
@@ -63,8 +68,11 @@ config-check:
 	fi
 
 gen-ts:
-	@test -f scripts/gen_typescript.py || { echo "gen-ts: scripts/gen_typescript.py 尚不存在（由 T5.3 提供）" >&2; exit 1; }
 	cd service && $(UV) run python ../scripts/gen_typescript.py
+
+gen-ts-check:
+	@# --check 不写文件：lint 是只读门槛，跑完不该让工作区变脏（T5.3）。
+	cd service && $(UV) run python ../scripts/gen_typescript.py --check
 
 sandbox-build:
 	@test -f sandbox/image/Dockerfile || { echo "sandbox-build: sandbox/image/Dockerfile 尚不存在（由 T6.3 提供）" >&2; exit 1; }

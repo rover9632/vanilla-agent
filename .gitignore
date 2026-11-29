@@ -23,6 +23,9 @@ config/*.local.yaml
 
 # web
 web/node_modules/
+# T5.3 codegen 工具链的本地安装：产物 api.ts 必须入库，依赖目录不入库。
+# 锁文件 scripts/codegen/package-lock.json 入库（生成结果要可复现）。
+scripts/codegen/node_modules/
 web/.next/
 web/out/
 web/next-env.d.ts

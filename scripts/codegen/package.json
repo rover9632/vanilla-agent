@@ -1,0 +1,11 @@
+{
+  "name": "vanilla-agent-codegen",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Toolchain for scripts/gen_typescript.py (docs/plan.md T5.3): pydantic JSON Schema -> TypeScript. Not a shipped artifact; `web/package.json` (T5.4) owns the frontend's own dependencies.",
+  "type": "module",
+  "devDependencies": {
+    "json-schema-to-typescript": "16.0.0",
+    "prettier": "3.10.1"
+  }
+}

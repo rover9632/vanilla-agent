@@ -82,6 +82,9 @@ IGNORED_PATHS = [
     "service/.pytest_cache/CACHEDIR.TAG",
     # web scaffold output (§13-D…/T5.4)
     "web/node_modules/react/package.json",
+    # T5.3 codegen toolchain: the install dir is junk, the lockfile and the
+    # generated api.ts are the tracked halves (see NOT_IGNORED_PATHS).
+    "scripts/codegen/node_modules/prettier/package.json",
     "web/.next/BUILD_ID",
     "web/out/index.html",
     "web/next-env.d.ts",
@@ -109,6 +112,15 @@ NOT_IGNORED_PATHS = [
     "service/tests/unit/test_env.py",
     "config/settings.yaml",
     "config/skills/demo/SKILL.md",
+    # T5.3: the generated types are committed *on purpose* — `web/` must build
+    # without running codegen, and ADR-013's "no hand-copied shapes" only holds if
+    # the file is in review. Gitignoring it would keep `make gen-ts` green while
+    # deleting the thing it is supposed to protect, so it is asserted trackable.
+    "scripts/codegen/package.json",
+    "scripts/codegen/package-lock.json",
+    "scripts/codegen/compile.mjs",
+    "scripts/gen_typescript.py",
+    "web/src/types/generated/api.ts",
 ]
 
 
@@ -137,6 +149,7 @@ FORBIDDEN_TRACKED_PATHSPECS = [
     "*.db-wal",
     "web/node_modules/*",
     "web/.next/*",
+    "scripts/codegen/node_modules/*",
     ".coverage",
     ".coverage.*",
     "htmlcov/*",
@@ -184,6 +197,7 @@ def test_gitignore_covers_the_full_runtime_surface() -> None:
         ".venv/",
         "web/node_modules/",
         "web/.next/",
+        "scripts/codegen/node_modules/",
         ".coverage",
         "htmlcov/",
         "cov.json",

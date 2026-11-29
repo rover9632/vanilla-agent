@@ -1,0 +1,296 @@
+// GENERATED FILE — DO NOT EDIT.
+// Produced by scripts/gen_typescript.py from the service's pydantic wire models
+// (docs/plan.md T5.3, ADR-013). Change the Python models, then run `make gen-ts`
+// and commit the result; `make lint` fails if this file no longer matches.
+//
+// Reading the shapes:
+//   * field names are snake_case, exactly as the API sends and accepts them;
+//   * every key of a response type is present (a nullable value is `T | null`,
+//     never an absent key), so a reducer needs no `undefined` handling;
+//   * a request body keeps `?` on fields the server defaults;
+//   * `Record<string, unknown>` members (`Event.payload`, `ApiError.details`) are
+//     untyped at the producer today — narrow them with a type guard in web/lib,
+//     and when the producer gains a model the type here gains it too;
+//   * `ApiErrorEnvelope` is the body of every *handled* failure. A 404/405 raised by
+//     routing itself (unknown path or method) is Starlette's `{"detail": ...}`.
+
+// json-schema-to-typescript 16.0.0
+
+export interface ActiveRunView {
+  id: string;
+  status: string;
+  started_at: string;
+  cancel_requested: boolean;
+}
+
+export interface ApiError {
+  code: ApiErrorCode;
+  message: string;
+  request_id: string | null;
+  details?: {
+    [k: string]: unknown;
+  };
+}
+
+export type ApiErrorCode =
+  | "client_error"
+  | "conflict"
+  | "internal_error"
+  | "invalid_request"
+  | "not_found"
+  | "permission_denied"
+  | "provider_error"
+  | "rate_limited"
+  | "server_error"
+  | "unauthenticated"
+  | "unsupported_field"
+  | "validation_failed";
+
+export interface ApiErrorEnvelope {
+  error: ApiError;
+}
+
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  status: "active" | "disabled";
+  created_at: string;
+  last_login_at: string | null;
+  max_concurrent_runs: number;
+  daily_token_budget: number;
+}
+
+export interface CancelRunResponse {
+  run_id: string;
+  status: string;
+  cancel_requested: boolean;
+  requested: boolean;
+  interrupted: boolean;
+  already_terminal: boolean;
+}
+
+export interface CapabilitiesResponse {
+  tools: CapabilityTool[];
+  skills: CapabilitySkill[];
+  agents: CapabilityAgent[];
+}
+
+export interface CapabilityAgent {
+  slug: string;
+  name: string;
+  description: string;
+}
+
+export interface CapabilitySkill {
+  slug: string;
+  name: string;
+  description: string;
+  when_to_use: string | null;
+}
+
+export interface CapabilityTool {
+  name: string;
+  description: string;
+  requires_approval: boolean;
+}
+
+export interface CreateThreadBody {
+  model?: string | null;
+  permission_mode?: string | null;
+  temperature?: number | null;
+  title?: string | null;
+}
+
+export interface Event {
+  v: 1;
+  seq: number;
+  cursor: number;
+  ts: string;
+  thread_id: string;
+  run_id: string;
+  source_run_id: string | null;
+  type: EventType;
+  payload: {
+    [k: string]: unknown;
+  };
+}
+
+export type EventType =
+  | "run.started"
+  | "run.status"
+  | "run.finished"
+  | "run.failed"
+  | "run.cancelled"
+  | "message.started"
+  | "text.delta"
+  | "thinking.delta"
+  | "message.completed"
+  | "tool_call.started"
+  | "tool_call.args_delta"
+  | "tool_call.completed"
+  | "tool_call.failed"
+  | "permission.requested"
+  | "permission.resolved"
+  | "interrupt.raised"
+  | "interrupt.resolved"
+  | "hook.started"
+  | "hook.finished"
+  | "hook.blocked"
+  | "subagent.started"
+  | "subagent.finished"
+  | "context.compacted"
+  | "usage"
+  | "error"
+  | "heartbeat";
+
+export interface LoginBody {
+  email: string;
+  password: string;
+}
+
+export interface LoginResponse {
+  user: AuthUser;
+  session_expires_at: string;
+}
+
+export interface LogoutResponse {
+  status: "logged_out";
+  was_live: boolean;
+}
+
+export interface MCPServerStatus {
+  name: string;
+  transport: "stdio" | "streamable_http";
+  enabled: boolean;
+  requires_approval: boolean;
+  state: "not_connected";
+  tool_count: number | null;
+  last_error: string | null;
+}
+
+export interface MeResponse {
+  user: AuthUser;
+  session_expires_at: string;
+}
+
+export interface MessagePage {
+  messages: MessageView[];
+  next_after_seq: number | null;
+}
+
+export interface MessagePartView {
+  type: "text" | "tool_call" | "tool_result" | "thinking" | "image" | "file";
+  payload: {
+    [k: string]: unknown;
+  };
+  artifact_id: string | null;
+}
+
+export interface MessageView {
+  id: string;
+  seq: number;
+  role: "system" | "user" | "assistant" | "tool";
+  run_id: string | null;
+  client_msg_id: string | null;
+  created_at: string;
+  parts: MessagePartView[];
+}
+
+export interface PasswordChangeBody {
+  current_password: string;
+  new_password: string;
+}
+
+export interface PasswordChangeResponse {
+  sessions_revoked: number;
+}
+
+export interface PostMessageBody {
+  content: string;
+  attachments?: {
+    [k: string]: unknown;
+  }[];
+  client_msg_id?: string | null;
+}
+
+export interface RegisterBody {
+  email: string;
+  password: string;
+}
+
+export interface RegisterResponse {
+  user: AuthUser;
+}
+
+export interface RunAccepted {
+  run_id: string;
+  thread_id: string;
+  message_id: string;
+  replayed: boolean;
+}
+
+export interface RunEventsPage {
+  run_id: string;
+  run_status: string;
+  events: Event[];
+  next_after_seq: number | null;
+}
+
+export interface RunView {
+  id: string;
+  thread_id: string;
+  status:
+    | "pending"
+    | "running"
+    | "awaiting_input"
+    | "completed"
+    | "failed"
+    | "cancelled";
+  model: string;
+  agent_name: string | null;
+  turn_count: number;
+  max_turns: number;
+  error_code: string | null;
+  cancel_requested: boolean;
+  config_version: number;
+  started_at: string;
+  finished_at: string | null;
+  cost_usd: number;
+  tokens: TokenTotals;
+}
+
+export interface ThreadDetail {
+  id: string;
+  title: string | null;
+  model: string;
+  permission_mode: string;
+  temperature: number | null;
+  status: "open" | "archived";
+  created_at: string;
+  updated_at: string;
+  last_run_id: string | null;
+  active_run: ActiveRunView | null;
+}
+
+export interface ThreadListResponse {
+  threads: ThreadView[];
+  next_cursor: string | null;
+}
+
+export interface ThreadView {
+  id: string;
+  title: string | null;
+  model: string;
+  permission_mode: string;
+  temperature: number | null;
+  status: "open" | "archived";
+  created_at: string;
+  updated_at: string;
+  last_run_id: string | null;
+}
+
+export interface TokenTotals {
+  in_tok: number;
+  out_tok: number;
+  cache_read_tok: number;
+}

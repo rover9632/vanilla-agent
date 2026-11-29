@@ -33,7 +33,9 @@
 
 - **2026-11-29 r3.39 / T5.2 评审轮修正 ✅**：对已收官的 T5.2 四处口径修正 —— per-thread 提交闸（`_ThreadGate`，补上 check-then-act 缺的仲裁者）、两个会把 500 交到客户端的输入面改 4xx、消息长度上界 `MAX_CONTENT_CHARS=100_000` 且值策略归口装配层、竞速输家回拨 `thread.last_run_id`；两条未采纳项连同理由记录在案。详见 §2「T5.2 评审轮」行。全套 **1320 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。
 
-- **当前状态（2026-11-29）**：**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮；服务可起、可注册登录、可建 thread、可发消息起 run、可挂流、可 cancel）；**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T5.3**（`scripts/gen_typescript.py`：pydantic JSON Schema → json-schema-to-typescript + `make gen-ts` + 漂移即失败；本里程碑生成的正是 `Event`/`EventType` 与 `/threads`、`/runs` 的视图模型）；开放问题见 `plan.md` §13.2。
+- **2026-11-29 r3.40 / T5.3 ✅ —— TS 类型生成落地（M5 的"前后端不再手抄"这条线接通）**：`scripts/gen_typescript.py` + `scripts/codegen/{package.json,package-lock.json,compile.mjs}` + 入库产物 `web/src/types/generated/api.ts`（296 行 / 33 个导出类型）+ `tests/unit/test_typescript_codegen.py`（13 例）+ `test_repo_hygiene.py` 四处断言 + `Makefile` 的 `gen-ts-check` 串进 `lint`。三条范围决定开工前由用户选定（错误信封纳入、payload 维持 `unknown`、单文件产物），见 §2「T5.3」行。全套 **1339 passed + 1 skipped(live)**、`make lint`（ruff / format / pyright 0 error / `config-check` / 新的 `gen-ts-check`）全绿；`make gen-ts` 两次运行字节一致，人为脏化产物与伪造信封必出键两条变异各自让对应用例红。
+
+- **当前状态（2026-11-29）**：**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）；**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮；服务可起、可注册登录、可建 thread、可发消息起 run、可挂流、可 cancel）；**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T5.4**（`web/` 脚手架：Next.js(App Router)+TS+Tailwind、`lib/api.ts`(CSRF/session)、登录页、`lib/sse.ts` 自解帧、`lib/reduce.ts` 事件→UI state —— 消费的正是 `web/src/types/generated/api.ts`）；开放问题见 `plan.md` §13.2。
 
 ## 2. 已完成 TODO 的实现与验证记录（M5）
 
@@ -306,3 +308,49 @@
   变异自证：拆掉闸（并发用例红）、去掉 content 上界（两条红）、去掉 key 去空白（红）、
   去掉指针修复（竞速用例红）。全套 **1320 passed + 1 deselected(live)**，
   `make lint`（ruff / format / pyright 0 error）、`config-check` 全绿。
+
+- **2026-11-29 T5.3 ✅ —— `scripts/gen_typescript.py`：线格式模型 → 客户端类型（ADR-013）**
+
+  **任务要求**：pydantic JSON Schema → json-schema-to-typescript，`make gen-ts` 生成、漂移即失败
+  （§10 静态行列它、§11 指明产物落 `web/src/types/generated`）。`Makefile` 里那条"未落地时如实报错"
+  的守卫从此变成真命令。
+
+  **三条范围决定（开工前确认，不是实现中途改口）**：① **错误信封纳入** —— `_envelope()` 是手写的
+  dict 而不是 pydantic 模型，但它是客户端最离不开的形状；`ApiErrorCode` 全集由 `AppError` 子类内省得出
+  （`__init_subclass__` 强制每个子类声明 `code` ⇒ 加一个错误类就自动扩 union），信封本体在生成器里写
+  schema，代价是**必须被测**：真 handler 的 401/403/400/404/422 响应逐个 `jsonschema` 校验过
+  `ApiErrorEnvelope`。② **payload 维持 `Record<string, unknown>`** —— 生产端今天就是 `dict[str, Any]`，
+  在这里发明字段等于把契约从 `app/agent/` 搬到生成器；T6.8/M8 给 payload 建模后本表自动跟进。
+  ③ **产物是一个文件**而不是按模块切若干 —— 分片会让 `Event`（SSE 帧与 `/runs/{id}/events` 共用同一个
+  信封）在两个文件里各声明一次。
+
+  **三条归一化，都是关于字节的断言**（守卫用例用 boot 真 app 的响应校验它们，而不是相信注释）：
+  ① 响应类型每个键必出 —— pydantic 的 `required` 描述的是**入参**，而 `model_dump_json` 写全部字段，
+  `Event` 的 docstring 本来就把"`source_run_id: null` 而非缺键"写成契约；标成可选等于逼 reducer 处理一个
+  永不出现的 `undefined`。② 声明了 `properties` 的对象一律闭合 —— 否则 json-schema-to-typescript 给每个
+  interface 挂一条 `[k: string]: unknown`，请求侧失去多余字段检查、响应侧允许凭空取字段；
+  `dict[str, Any]` 成员没有 `properties`，因而不受影响（这也是它保持 `unknown` 的机制）。
+  ③ `description`/`title` 不进客户端 —— 否则改一句措辞会伪装成线格式漂移，而那条信号正是整个门槛的价值。
+  ③ 的递归只在 schema 位置剥离：`title` 既是 JSON Schema 注解又是 `threads` 的真实列名、`description`
+  又是三个 capability 模型的字段名，所以专门有一条用例断言"每个 `model_fields` 都到达 schema"。
+
+  **两处工具链判断**：Node 侧只落在 `scripts/codegen/`（不进 `web/`：T5.4 的 `npm ci` 不该为一次代码生成
+  拉依赖，脚手架初始化也不该撞上一个已存在的 `package.json`），版本精确 pin + lockfile 入库 +
+  `node_modules` 由 `.gitignore` 排除并被 hygiene 的三层各自看住；生成的文本最后过一遍 prettier 默认配置 ——
+  json-schema-to-typescript 内部硬编码 `printWidth: 120` 而 prettier 默认 80，不补这一步，T5.4 第一次全仓
+  `format` 就会脏掉这个文件、让 `lint` 因一个与线格式毫无关系的原因变红。缺依赖时 `gen-ts` / `--check`
+  报错并指名 `npm ci --prefix scripts/codegen`，**不静默跳过**（跳过等于取消这条护栏）。
+
+  **完整性靠守卫而不是靠记得**：`app/api` 里定义的每个 `BaseModel`、每条路由声明的 `response_model`
+  （含 `list[...]` 解包）都必须在 `WIRE` 里 —— 否则"新端点没有类型"在文本漂移里根本看不见（文件没变 ⇒ 绿）。
+  唯一豁免 `/healthz`（§7 的存活探针不是前端要 import 的契约），且豁免本身也被断言仍然成立，防止它长成后门。
+
+  **验证**：`make gen-ts` 两次运行 md5 一致；`--check` 对人为追加的 interface 给出统一 diff 并 exit 1（实测）；
+  13 条守卫用例绿，两条变异（从 `WIRE` 删 `ThreadView`、给信封塞一个必出的 `details`）分别让 1 条与 3 条用例红。
+  全套 **1339 passed + 1 skipped(live)**，`make lint`（ruff / format / pyright 0 error / `config-check` /
+  新增的 `gen-ts-check`）全绿。
+
+  **交给 T5.4 的三件事**：产物已是 prettier-clean，格式化不需要 ignore（eslint 侧仍视 T5.4 的规则集而定）；
+  想要具名 `RunStatus` 的正确做法是在 `app/api/runs.py` 声明一个 `Literal` 别名给 `RunView.status` 用，
+  而不是让生成器给匿名 union 起名（那是发明生产端没有的名字）；`EventType`/`ApiErrorCode` 是类型 union 而非
+  runtime 常量，reducer 若要穷尽校验需自带 `const` 表 —— 或者届时让生产端导出真正的枚举再重新生成。
