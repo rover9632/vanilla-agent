@@ -183,6 +183,38 @@ async def test_replay_visibility_filter(repo: EventLogRepo) -> None:
     assert [s.visibility for s in everything] == ["ui", "internal"]
 
 
+async def test_run_events_pages_one_run_in_seq_order(repo: EventLogRepo) -> None:
+    """§7's `GET /runs/{id}/events` — the run-local read T2.3 explicitly deferred to
+    its API owner. Two different axes on purpose: `replay` is thread-scoped by global
+    cursor (SSE reconnect), this is run-scoped by `seq` (invariant #2's replay order),
+    so a trace panel walks one attempt without seeing its siblings on the thread."""
+    await repo.append(P, ev("r1"))
+    await repo.append(P, ev("r2"))
+    await repo.append(P, ev("r1"))
+    await repo.append(P, ev("r1", kind="run.status", visibility="internal"))
+    await repo.append(P, ev("r3", thread="t2"))
+
+    ui = await repo.run_events(P, "r1")
+    assert [row.seq for row in ui] == [1, 2]
+    assert {row.run_id for row in ui} == {"r1"}
+    assert all(row.visibility == "ui" for row in ui)
+
+    everything = await repo.run_events(P, "r1", visibility=None)
+    assert [row.seq for row in everything] == [1, 2, 3]
+
+    assert [row.seq for row in await repo.run_events(P, "r1", after_seq=1)] == [2]
+    assert len(await repo.run_events(P, "r1", limit=1)) == 1
+    assert [row.run_id for row in await repo.run_events(P, "r2")] == ["r2"]
+    # A caller who is not the thread's owner gets the same empty answer as a run that
+    # does not exist (§8.2: foreign and missing must not be distinguishable).
+    assert await repo.run_events(Principal("u9"), "r1") == []
+    assert await repo.run_events(P, "no-such-run") == []
+    with pytest.raises(ValueError, match="limit"):
+        await repo.run_events(P, "r1", limit=0)
+    with pytest.raises(ValueError, match="after_seq"):
+        await repo.run_events(P, "r1", after_seq=-1)
+
+
 async def test_replay_rejects_bad_limit(repo: EventLogRepo) -> None:
     with pytest.raises(ValueError, match="limit"):
         await repo.replay(P, "t1", limit=0)

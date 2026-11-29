@@ -15,6 +15,7 @@ snapshot (§6 note) — the write-side validation belongs to the API layer
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from app.core.errors import NotFoundError
 from app.core.principal import Principal
@@ -137,21 +138,42 @@ class ThreadRepo:
         *,
         include_archived: bool = False,
         limit: int = 50,
+        before_updated_at: str | None = None,
+        before_id: str | None = None,
     ) -> list[Thread]:
-        """§7 thread list, newest activity first. Cursor paging arrives
-        with the T5.1 endpoint (§12 says nothing finer is needed here)."""
+        """§7 thread list, newest activity first, keyset-paged.
+
+        The cursor is the pair ``(updated_at, id)`` of the last row a caller was
+        given, and the ordering ends with ``id`` because two threads touched in the
+        same millisecond would otherwise straddle a page boundary in an
+        unreproducible order (UUIDv7 ids sort by creation time, so the tie-break is
+        stable).
+
+        One honest limit: ``updated_at`` moves when a run starts, so a walk that
+        spans a moment of activity can miss a thread that jumped ahead of the cursor
+        (it appears on the *next* walk from the beginning, never twice for the same
+        cursor). A sidebar list wants that eventually-consistent behaviour; a
+        consistent snapshot across pages would need a repeated-read transaction on
+        the writer, which is not what a listing endpoint is worth.
+        """
         if limit < 1:
             raise ValueError(f"limit must be >= 1 (got {limit})")
-        sql = (
-            f"SELECT {_THREAD_COLUMNS} FROM thread WHERE user_id = ?"
-            + ("" if include_archived else " AND status = 'open'")
-            + " ORDER BY updated_at DESC LIMIT ?"
+        if (before_updated_at is None) != (before_id is None):
+            raise ValueError(
+                "the cursor is a pair: both updated_at and id must be given (got"
+                f" updated_at={before_updated_at!r}, id={before_id!r})"
+            )
+        sql = f"SELECT {_THREAD_COLUMNS} FROM thread WHERE user_id = ?" + (
+            "" if include_archived else " AND status = 'open'"
         )
-        user_id = principal.user_id
+        params: list[Any] = [principal.user_id]
+        if before_updated_at is not None and before_id is not None:
+            sql += " AND (updated_at < ? OR (updated_at = ? AND id < ?))"
+            params += [before_updated_at, before_updated_at, before_id]
+        sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params.append(limit)
         return await self._db.read(
-            lambda conn: [
-                _row_to_thread(r) for r in conn.execute(sql, (user_id, limit))
-            ]
+            lambda conn: [_row_to_thread(r) for r in conn.execute(sql, params)]
         )
 
     async def update(

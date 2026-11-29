@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from app.core.clock import FakeClock, use_clock
 from app.core.errors import ConflictError, NotFoundError
 from app.core.principal import Principal
 from app.db import compactions as comp_mod
@@ -452,6 +453,42 @@ async def test_add_part_appends_in_order(repos: Repos) -> None:
     assert fetched is not None
     assert [p.payload["t"] for p in fetched.parts] == ["a", "b"]
     assert fetched.parts[1].id > fetched.parts[0].id
+
+
+async def test_thread_list_pages_by_keyset_without_gaps(repos: Repos) -> None:
+    """§7's cursor-paged thread list, at the repository: the cursor is the last row's
+    ``(updated_at, id)``, and the id tie-break is what keeps two threads touched in the
+    same instant from straddling a page boundary in an unreproducible order."""
+    # A frozen clock is the point: five threads created in the same instant share
+    # `updated_at`, which is exactly the case the `id` tie-break exists for. Without the
+    # freeze, wall-clock milliseconds hide the bug instead of testing it.
+    with use_clock(FakeClock()):
+        created = [
+            await repos.threads.create(
+                U1, model="m", permission_mode="default", title=f"t{i}"
+            )
+            for i in range(5)
+        ]
+    seen: list[str] = []
+    before: tuple[str, str] | None = None
+    for _ in range(10):  # bounded: a cursor that walks in a circle is the bug
+        page = await repos.threads.list(
+            U1,
+            limit=2,
+            before_updated_at=before[0] if before else None,
+            before_id=before[1] if before else None,
+        )
+        if not page:
+            break
+        seen.extend(row.id for row in page)
+        before = (page[-1].updated_at, page[-1].id)
+        if len(page) < 2:
+            break
+    assert sorted(seen) == sorted(row.id for row in created)
+    assert len(set(seen)) == len(seen)
+
+    with pytest.raises(ValueError, match="both updated_at and id"):
+        await repos.threads.list(U1, before_updated_at=created[0].updated_at)
 
 
 async def test_run_active_for_answers_the_per_thread_question(repos: Repos) -> None:

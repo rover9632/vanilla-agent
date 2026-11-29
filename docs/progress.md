@@ -62,6 +62,14 @@
   42 用例、`runner.py` 与 `db/runs.py` **100%**、全套 **1201 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。**M4 收官**；验证细节见 §2 T4.5 行。
 - **2026-11-29 r3.34 / T5.1 ✅**：`app/agent/sse.py` + `agent/events.py` 的 `Event` 信封 + `runner.py` 删 `EventLogBus` + `main.py` 改接 hub —— **SSE 是 `event_log` 的视图**：`EventHub` 只传**唤醒**，帧一律由读者按自己的 cursor 从库里读 ⇒ 在线送达的每一帧都先是一行已提交的记录（live ⊆ durable 是结构事实而非纪律），慢客户端没有 per-client 队列可丢、写者物理上无法等待读者，而 live 与 replay 走同一个循环（"流上与重放必须一致"不再是两条要分别守的承诺）。四条实现口径（delta 批量 / shape 事件即时 flush、supervisor 终态经该 run 的 recorder 落库以保证排在自家 delta 之后、流结束条件取自生产者事件序而非计时器、§8.6 redaction 单点在 append 前）见 §4。接手 T4.5 两条：① hub 顶上 `RunEventBus` 接缝并删除只落库的 `EventLogBus`（协议未动 ⇒ runner 发布点零改动，`main.py`/lifespan 改接）；② aborted 气泡规则**按开工前确认仍归 reducer**（T5.4 `web/lib/reduce.ts`），本层交付其前提并用测试内参考 fold 钉住两路一致。36 用例、`sse.py` 99%（唯一未覆盖行是一处防御分支）、八条变异自证各自让对应用例失败、全套 **1242 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。验证细节见 §2 T5.1 行。
 - **2026-11-29 r3.36 / T5.2a ✅**：`app/agent/assembly.py` + `RunRepo.active_for` + `MessageRepo.find_by_client_msg_id` + `core/errors` 新增 `UnsupportedFieldError(422/unsupported_field)` + `RunManager.retire`/`TerminalBy.ASSEMBLY` + `main.py` 装配 —— **全仓第一处真的 `start()`**：`RunAssembler.submit` 是「建 run 行 → 落 message → 起 run」的唯一顺序，八步顺序写进 §4；`ProviderClients` 按**配置代际引用计数**持有 `ModelClient`（凭据在快照里 ⇒ 改 key 后 SIGHUP 即对新 run 生效、在跑的 run 继续用它出生那代，归零才 `aclose` —— 于是 ADR-011「reload 不中断在跑的 run」是结构事实而不是「保留 N 代」的启发式）。四条决定由用户选定（代际持有／同 thread 有 active run ⇒ 409／`attachments` 保留字段但非空即 422／三片逐片确认）。26 + 2 用例、九条变异自证、全套 **1270 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2a 行。
+- **2026-11-29 r3.37 / T5.2b ✅**：`app/api/{threads,messages,runs}.py` + `main.py` 挂载 + `build_runtime(client_factory=…)` 注入缝 + 三处新库读（`RunRepo.active_for`、`MessageRepo.find_by_client_msg_id`、`EventLogRepo.run_events`）+ `RunHandle.request_cancel` 的一条新不变量 ——
+ **§7 的 REST 面接上**：`POST /threads`（经 `build_context` 用同一份快照求值，越界 400）、`GET /threads`（不透明 keyset cursor）、`GET /threads/{id}`（带 `active_run`）、`GET/POST /threads/{id}/messages`（202+run_id、幂等重放、409 busy、attachments 422）、`GET /runs/{id}(/events)`、`POST /runs/{id}/cancel`。
+ 两处口径由本片的变异自证逼出来：① `already_terminal` **取自行**而不是取行 manager 的说法（终态行写在 task 结束之前，重复 cancel 落在那个窗口就会说「还在取消」）；② `limit` 的守卫只在 `Query(ge/le)` 一处 —— 路由里再写一遍是永远不会触发的死码，变异体删掉它零测试失败正是证据。
+ 三片路由 100% 覆盖、`assembly.py` 96%，30 + 24 用例（HTTP 走真 app，只注入 provider 工厂），`app.openapi()` 有守卫用例（T5.3 的生成物依赖它），全套 **1301 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2b 行。
+- **2026-11-29 r3.37 / T5.2b ✅**：`app/api/{threads,messages,runs}.py` + `main.py` 挂载 + `build_runtime(client_factory=…)` 注入缝 + 三处新库读（`RunRepo.active_for`、`MessageRepo.find_by_client_msg_id`、`EventLogRepo.run_events`）+ `RunHandle.request_cancel` 一条新不变量 ——
+ **§7 的 REST 面接上**：`POST /threads`（与 run 共用 `build_context` 求值，越界 400）、`GET /threads`（不透明 keyset cursor）、`GET /threads/{id}`（带 `active_run`）、`GET/POST /threads/{id}/messages`（202+run_id、幂等重放、busy 409、attachments 422）、`GET /runs/{id}(/events)`、`POST /runs/{id}/cancel`。
+ 两处口径由变异自证逼出来：① `already_terminal` **取自行**而非取行 manager 的说法（终态行写在 task 结束之前，落进那扇窗就会答「还在取消」）；② `limit` 的守卫只留 `Query(ge/le)` 一处（路由里再写一份是永远不会触发的死码，变异体删掉它零用例变红即为证据）。
+ 三片路由 100% 覆盖、`assembly.py` 96%，30 + 4 新用例，`app.openapi()` 有守卫用例，全套 **1301 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2b 行。
 - **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 入口切片提前落地 🔵**（服务可启动、已调通既有 API）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——**T5.1 ✅（M5 开工）**（SSE 流门面，见上一行），下一项 **T5.2 剩余路由**（threads/messages/runs/stream，把 `RunManager.start()` 接上真实调用方）；开放问题见 §13.2。
 
 
@@ -489,6 +497,51 @@
   **移交 b/c**：路由只需 `assembler.submit(...)`（202 + `{run_id, replayed}`）、`hub.stream(...)`（c 片）、
   `runner.cancel(...)`（已就位）；`Runtime` 已带 `assembler`/`clients`，lifespan 收尾顺序为
   `assembler.settle() → events.close() → clients.aclose() → db.close()`（T13.5 在其前面插 `runner.drain()`）。
+
+- **2026-11-29 T5.2b ✅ —— `app/api/{threads,messages,runs}.py`：§7 的 REST 面接上**
+
+  **一片真 app，不是一堆桩**：HTTP 用例走 `create_app(env=…, client_factory=…)`（`build_runtime` 新增的注入缝，
+  与既有 `env`/`environ` 同一条理由——测试要能起全栈而不必花钱联网），于是 session 门、CSRF、错误处理器、
+  `RunManager`、`EventHub` 全在被测路径上。`Runtime` 是 frozen dataclass（设计如此），所以要"让 manager 撒谎"时
+  另起一个 standalone router 切片（`app/api/__init__.py` 记的旧惯例），而不是往 Runtime 上塞属性。
+
+  **两个由变异自证逼出来的口径**：
+  · **`already_terminal` 取自行，不取行 `RunManager.cancel` 的返回**。supervisor 先写终态行、后结束 task，
+    中间那几毫秒里 manager 仍能"打断"一个已经结束的 run；照抄它就会答出 `status=cancelled` 与
+    `already_terminal=false` 互相打脸。改成行优先后，用例用一个谎报 `already_terminal=false` 的 manager 双具
+    **确定性**钉住，而不是靠时序去撞那扇窗。同一窗口的另一半补在 `RunHandle.request_cancel`：已写下 report 的
+    handle 不再算可被打断——`interrupted` 从此只描述"本次调用打断了谁"，与行的事实分家，响应两个都给并写清语义。
+  · **`limit` 的守卫只留 `Query(ge=1, le=MAX_PAGE)` 一处**。我最初在 handler 里又写了一份边界检查，
+    变异实验把守卫拆掉后**没有任何用例变红**——框架层先答 422，那份检查永远不会执行；两个数字将来必然漂移，
+    于是删掉重复守卫，改加一条"越界即 422 `validation_failed`"的用例把真正的 owner 钉住。
+
+  **两种坏输入两个 code**（客户端真用得上这条区分）：形状不对 → 422 `validation_failed`（框架合成）；
+  形状对本 build 拒做 → 400 `invalid_request`（空正文、`title` 超长、坏 cursor）或 422 `unsupported_field`
+  （`attachments` 非空，M6 前）。`ContextError` 的翻译在 `build_context` 做一次，`POST /threads` 与
+  `POST /messages` 共用——否则会出现"建的时候答应、第一条消息就拒"的最坏次序。
+
+  **分页三种形状各有所指**：thread 列表用 `(updated_at, id)` keyset，cursor 是 base64url 不透明串（满页才给
+  `next_cursor`；坏 cursor 答 400 而不是"悄悄回到第一页"，否则截断的 URL 会让客户端看到无法解释的重复）；
+  message 历史按 thread 局 `seq`；run 的 events 按 **run 局** `seq`（§7 的 trace inspector，与 SSE 的 thread
+  cursor 是两个轴；`EventLogRepo.run_events` 是 T2.3 显式让给 API owner 的那处）。events 页额外带 `run_status`：
+  面板问"读完了吗"需要行与事件一起答，两次读互相打脸的可能不该留给客户端处理。
+
+  **视图取舍**（都写进模块 docstring）：不回 `user_id`/`workspace_id`/预算列/`params_json`；
+  `ThreadView.temperature` 存**请求值**而非解析值（§4 三态：null=跟着 settings.yaml），`model` 存**解析值**
+  （列 NOT NULL ⇒ thread 天然钉住模型）；`/threads/{id}` 带 `active_run`，谓词与 409 共用同一个
+  `RunRepo.active_for`，客户端不必靠撞 409 来发现"有 run 在跑"。
+
+  **验证**：30 用例（HTTP）+ 4 条新库读用例 + 上一片的回归全绿；`app/api/{threads,messages,runs}.py` **100%**、
+  `assembly.py` 96%（未覆盖是终态退休失败的日志支路、`aclose` 抛错的清理支路，以及 `settle()` 的循环体——
+  实测清理任务总在 `settle()` 复查之前就跑完，那个循环是防御）。`app.openapi()` 有守卫用例（六条新路径、
+  `Event` 九键、`EventType` 枚举非空且点分），T5.3 的生成物直接依赖它。
+  全套 **1301 passed + 1 deselected(live)**、`make lint`（ruff / format / pyright 0 error）、`config-check`
+  （0 error，2 条既有 warning）全绿，隐私 grep 干净。
+  **一处诚实的空白**：`ORDER BY updated_at DESC, id DESC` 的 `id` tie-break 是**等价变异**——现有索引
+  `idx_thread_user_updated` 让 SQLite 对相同 `updated_at` 反向扫索引、恰好给出 id 降序，所以删掉它当前没有
+  任何用例变红；保留它是因为这个保证来自查询计划而不是契约（T13.5 若动 retention 索引就会翻脸）。
+  **移交 c**：`/threads/{id}/stream` 只需把 `hub.stream(...)` 包进
+  `StreamingResponse(media_type=SSE_MEDIA_TYPE, headers=dict(SSE_HEADERS))`；e2e（POST→读流→终态）亦归 c。
   八条变异自证：**断开 recorder 路由** → 搁浅/乱序用例红、**去掉写侧 redaction** → 秘密上 wire 用例红、
   **在终态帧掐流** → 四条 §7/error 相关用例红、**从不按边界 flush** → 三条红、
   **丢弃 `EventBatcher.append` 的 count-trigger 返回值**（边界事件恰好把批次写满时行落库了却不唤醒读者，

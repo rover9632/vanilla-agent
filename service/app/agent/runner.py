@@ -416,9 +416,17 @@ class RunHandle:
         and :class:`CancelOutcome` must not claim an interruption the caller
         refused: the flag's effect is visible in the run's own terminal state,
         and ``requested`` covers the durable half.
+
+        A handle that already carries a report is not interruptible either. The
+        supervisor records the terminal state *before* its task returns, so there is a
+        window where the row says "cancelled" and ``task.done()`` is still False — a
+        second cancel arriving in it would call ``task.cancel()`` on a task that has
+        already finished its work and report an interruption that changed nothing.
+        Reading the report is how this layer knows the run is over without re-reading
+        the row on the hot path.
         """
         self._token.fire()
-        if self._task is None or self._task.done():
+        if self._task is None or self._task.done() or self._report is not None:
             return False
         if not interrupt:
             return False

@@ -55,12 +55,15 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
 
-from app.agent.assembly import ProviderClients, RunAssembler
+from app.agent.assembly import ClientFactory, ProviderClients, RunAssembler
 from app.agent.runner import RunManager
 from app.agent.sse import EventHub
 from app.api.auth import build_router as build_auth_router
 from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
+from app.api.messages import build_router as build_messages_router
+from app.api.runs import build_router as build_runs_router
+from app.api.threads import build_router as build_threads_router
 from app.auth.csrf import CsrfMiddleware
 from app.auth.deps import SessionAuthMiddleware
 from app.auth.registration import RegistrationService
@@ -134,7 +137,10 @@ class Runtime:
 
 
 async def build_runtime(
-    *, env: EnvSettings | None = None, environ: dict[str, str] | None = None
+    *,
+    env: EnvSettings | None = None,
+    environ: dict[str, str] | None = None,
+    client_factory: ClientFactory | None = None,
 ) -> Runtime:
     """Order-sensitive boot (see the module docstring's pipeline).
 
@@ -145,6 +151,13 @@ async def build_runtime(
     process env + dotenv. Split from :func:`create_app` so a test can assemble
     services without the ASGI layer, and so shutdown can reach the reloader and
     DB handle.
+
+    ``client_factory`` replaces the provider client constructor
+    (:class:`app.agent.openai_client.OpenAIModelClient` by default). It exists for the
+    same reason ``env`` does: the HTTP tests boot the whole stack and must not spend
+    money or touch a network to drive a run. Nothing is built at boot either way —
+    :class:`app.agent.assembly.ProviderClients` is lazy, so a deployment with no key
+    still boots and fails on the first run instead of at startup.
     """
     configure_logging()
     env = env if env is not None else load_env()
@@ -219,7 +232,11 @@ async def build_runtime(
     messages = MessageRepo(db)
     events = EventHub(event_repo, runs=runs)
     runner = RunManager(runs, events=events)
-    clients = ProviderClients()
+    clients = (
+        ProviderClients()
+        if client_factory is None
+        else ProviderClients(factory=client_factory)
+    )
     assembler = RunAssembler(
         store,
         threads=ThreadRepo(db),
@@ -246,10 +263,15 @@ async def build_runtime(
 
 
 async def create_app(
-    *, env: EnvSettings | None = None, environ: dict[str, str] | None = None
+    *,
+    env: EnvSettings | None = None,
+    environ: dict[str, str] | None = None,
+    client_factory: ClientFactory | None = None,
 ) -> FastAPI:
     """Build the fully-assembled FastAPI app. Awaiting this boots everything."""
-    return _build_asgi(await build_runtime(env=env, environ=environ))
+    return _build_asgi(
+        await build_runtime(env=env, environ=environ, client_factory=client_factory)
+    )
 
 
 def _build_asgi(runtime: Runtime) -> FastAPI:
@@ -291,6 +313,18 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
             config_dir=runtime.env.config_dir,
             repo_root=runtime.env.repo_root,
         )
+    )
+    # T5.2b's routes. Repositories are rebuilt here rather than carried on `Runtime`:
+    # they are stateless wrappers over the one shared `SqliteDatabase` handle, so a
+    # second instance shares everything that matters (the writer thread, the read pool,
+    # the WAL), and four more frozen fields would not.
+    threads = ThreadRepo(runtime.db)
+    messages = MessageRepo(runtime.db)
+    runs = RunRepo(runtime.db)
+    api.include_router(build_threads_router(threads, runs, runtime.store))
+    api.include_router(build_messages_router(threads, messages, runtime.assembler))
+    api.include_router(
+        build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)
     )
     app.include_router(api, prefix="/api/v1")
 

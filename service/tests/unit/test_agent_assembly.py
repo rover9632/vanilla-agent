@@ -67,7 +67,7 @@ from app.db.event_log import EventLogRepo
 from app.db.messages import Message, MessageRepo, PartInput
 from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
-from app.db.sqlite import SqliteDatabase, open_connection
+from app.db.sqlite import SqliteDatabase, SqliteUsageError, open_connection
 from app.db.threads import ThreadRepo
 from app.db.usage import UsageRepo
 
@@ -223,6 +223,21 @@ class Harness:
             clients=self.clients,
             clock=self.clock,
         )
+
+    def with_message_repo(self, messages: MessageRepo) -> RunAssembler:
+        """An assembler over a substituted message repository (the doubles below)."""
+        self.assembler = RunAssembler(
+            self.store,
+            threads=self.threads,
+            runs=self.runs,
+            messages=messages,
+            usage=self.usage,
+            hub=self.hub,
+            runner=self.runner,
+            clients=self.clients,
+            clock=self.clock,
+        )
+        return self.assembler
 
     def refusing_assembler(self) -> RunAssembler:
         """An assembler whose supervisor will not take the run (step 8's failure)."""
@@ -878,6 +893,111 @@ async def test_history_is_paged_and_an_overlong_thread_is_refused_not_truncated(
     assert "T13" in str(raised.value.details["lands_with"])
     # Nothing was written for the refusal: the guard's ordering is the point.
     assert await h.user_texts() == [f"q{index}" for index in range(6)]
+
+
+async def test_an_unexpected_failure_still_retires_the_row_and_propagates(
+    db: SqliteDatabase,
+) -> None:
+    """The outer guard: the run row exists before the message write, so any failure in
+    between must not leave a ``pending`` row for the next boot to discover — and must
+    not be swallowed on the way, because the caller is the one who can say what
+    happened. Row recorded, resources returned, original exception intact."""
+    h = Harness(db)
+    await h.make_thread()
+
+    class Broken(MessageRepo):
+        def __init__(self, inner: MessageRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def append(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the writer died mid-submit")
+
+    with pytest.raises(RuntimeError, match="writer died"):
+        await h.with_message_repo(Broken(h.messages)).submit(
+            U1, h.thread_id, content="boom"
+        )
+
+    rows = await h.runs.list_by_thread(U1, h.thread_id)
+    assert len(rows) == 1
+    assert (rows[0].status, rows[0].error_code) == ("failed", "internal_error")
+    await h.settle()
+    assert h.built[0].closes == 1 and h.hub.stats()["recorded_runs"] == 0
+
+
+async def test_a_retire_failure_does_not_replace_the_evidence(
+    db: SqliteDatabase,
+) -> None:
+    """When even the retirement write fails, the caller still gets the *original*
+    exception: swapping it for "could not mark the run failed" would send a client a
+    500 about our bookkeeping while the real cause disappears."""
+
+    h = Harness(db)
+    await h.make_thread()
+
+    class BlindRuns(RunRepo):
+        def __init__(self, inner: RunRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def set_status(self, *args: Any, **kwargs: Any) -> Any:
+            raise SqliteUsageError("write on a closed database")
+
+    class Broken(MessageRepo):
+        def __init__(self, inner: MessageRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def append(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("the writer died mid-submit")
+
+    runs = BlindRuns(h.runs)
+    h.runs = runs
+    h.assembler = RunAssembler(
+        h.store,
+        threads=h.threads,
+        runs=runs,
+        messages=Broken(h.messages),
+        usage=h.usage,
+        hub=h.hub,
+        runner=RunManager(runs, events=h.hub),
+        clients=h.clients,
+        clock=h.clock,
+    )
+    with pytest.raises(RuntimeError, match="writer died"):
+        await h.assembler.submit(U1, h.thread_id, content="boom")
+    rows = await h.runs.list_by_thread(U1, h.thread_id)
+    assert len(rows) == 1
+    # Still active: the retirement write failed, and that is survivable — the next
+    # boot's reclaim is the backstop, which is exactly why swallowing the original
+    # exception in favour of "could not mark the run failed" would be worse.
+    assert rows[0].status == "pending"
+
+
+async def test_the_run_task_callback_returns_both_borrowed_objects(
+    db: SqliteDatabase,
+) -> None:
+    """The done-callback is the only thing that gives the client and the recorder back
+    on a *successful* run (nothing else in the request path ever sees the run end), so
+    its wiring is asserted directly: the cleanup task exists before settling, and the
+    client is closed by settling."""
+    h = Harness(db)
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.handle is not None
+    await submitted.handle.wait(timeout=5)
+    # Nothing else in the request path ever sees a run end, so the callback is the only
+    # way the lease can be back. Asserted through the count rather than the task list:
+    # the drain's own completion races this assertion, the release does not.
+    assert h.clients.stats()["references"] == 0, "the run task never returned the lease"
+    await h.settle()
+    assert h.assembler._cleanup_tasks == set() and h.built[0].closes == 1
 
 
 async def test_the_cleanup_tasks_are_settled_at_shutdown(db: SqliteDatabase) -> None:

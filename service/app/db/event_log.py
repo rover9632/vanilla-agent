@@ -220,6 +220,48 @@ class EventLogRepo:
         params.append(limit)
         return await self._db.read(lambda conn: _materialize(conn, sql, params))
 
+    async def run_events(
+        self,
+        principal: Principal,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        limit: int = DEFAULT_REPLAY_LIMIT,
+        visibility: str | None = "ui",
+    ) -> list[StoredEvent]:
+        """One run's events in ``seq`` order — §7's
+        ``GET /runs/{id}/events?after_seq=&limit=``, the read this module's docstring
+        deferred to the API owner (T5.2b).
+
+        Run-local rather than thread/cursor-local because that is what a trace
+        panel pages on: ``(run_id, seq)`` is invariant #2's replay order, and a
+        client walking it never needs to know that other runs share the thread.
+        Ownership is enforced through the thread (``event_log`` has no user column),
+        so a foreign or deleted run yields ``[]`` — the route turns "no such run"
+        into a 404 from the run row, and this read never distinguishes the two
+        (§8.2: missing and foreign are one answer).
+
+        ``visibility=None`` includes internal events; the trace inspector wants
+        them (it is the diagnostic view), while §7's stream-facing default is ui.
+        """
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1 (got {limit})")
+        if after_seq < 0:
+            raise ValueError(f"after_seq must be >= 0 (got {after_seq})")
+        sql = (
+            "SELECT e.id, e.run_id, e.thread_id, e.seq, e.ts, e.type,"
+            " e.payload_json, e.source_run_id, e.visibility FROM event_log e"
+            " JOIN thread t ON t.id = e.thread_id"
+            " WHERE e.run_id = ? AND e.seq > ? AND t.user_id = ?"
+        )
+        params: list[Any] = [run_id, after_seq, principal.user_id]
+        if visibility is not None:
+            sql += " AND e.visibility = ?"
+            params.append(visibility)
+        sql += " ORDER BY e.seq LIMIT ?"
+        params.append(limit)
+        return await self._db.read(lambda conn: _materialize(conn, sql, params))
+
 
 def _materialize(conn: Any, sql: str, params: Sequence[Any]) -> list[StoredEvent]:
     return [

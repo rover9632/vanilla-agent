@@ -29,6 +29,7 @@ cross-user maintenance write stays out of reach of any route.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -686,6 +687,46 @@ async def test_cancel_a_row_that_is_not_live_here_still_records_the_bit(
     assert (outcome.requested, outcome.interrupted) == (True, False)
     assert outcome.already_terminal is False
     assert stranger.manager.live_ids == ()
+
+
+async def test_a_run_that_has_recorded_its_end_is_not_interruptible(
+    db: SqliteDatabase,
+) -> None:
+    """The window between the terminal write and the task returning.
+
+    ``_supervise`` records the row *before* its coroutine finishes, so for a few
+    awaits the row says ``cancelled`` while ``task.done()`` is still False. A second
+    cancel arriving there used to call ``task.cancel()`` and report
+    ``interrupted=True`` — an interruption of a run that had already ended, which the
+    API then repeated to the client as "we are cancelling it now". The handle knows
+    better without a read: a report means the outcome is settled.
+    """
+    h = Harness(db, ["fine"])
+    run_id = await h.make_run()
+    handle = RunHandle(h.identity(run_id), CancelToken())
+
+    async def pending_forever() -> RunReport:
+        await asyncio.sleep(30)
+        raise AssertionError("unreachable: this task is only cancelled")
+
+    task = asyncio.create_task(pending_forever(), name="pretend-run-task")
+    handle._attach(task)
+    handle._set_report(
+        RunReport(
+            run_id=run_id,
+            status=RunOutcome.CANCELLED,
+            terminal_by=TerminalBy.CANCEL,
+        )
+    )
+    try:
+        assert handle.live, "the task is still running: `done()` cannot tell us"
+        assert handle.request_cancel() is False
+        assert handle.token.requested, "the flag is still fired — it is not the report"
+        assert handle.request_cancel(interrupt=False) is False
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def test_cancel_foreign_run_is_not_found(db: SqliteDatabase) -> None:

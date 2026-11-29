@@ -335,6 +335,51 @@ class SubmittedRun:
 # ---------------------------------------------------------------------------
 
 
+def build_context(
+    snapshot: ConfigSnapshot,
+    *,
+    model: str | None = None,
+    temperature: float | None = None,
+    permission_mode: str | None = None,
+    tools: Sequence[Any] = (),
+    skills: Sequence[Any] = (),
+    clock: clock_mod.Clock | None = None,
+) -> ContextBuilder:
+    """Resolve thread-level intent against a snapshot, in one place for the whole
+    HTTP surface.
+
+    Both ``POST /threads`` (validating what it is about to store) and
+    :meth:`RunAssembler.submit` (building the run's request) need the same answer to
+    "is this model/mode allowed, and what does it resolve to", and
+    :class:`app.agent.context.ContextError` — deliberately a ``ValueError``, because
+    :mod:`app.core.errors` is a closed HTTP registry — has to be translated to an
+    envelope somewhere. Doing it twice is how the two endpoints start disagreeing
+    about the same request body; doing it here means one mapping, and the refusal is
+    raised before any row exists on either path.
+
+    ``None`` on any of the three means "no opinion, use ``settings.yaml``" (§4's
+    three-state scalars), which is why the return is a builder whose ``params`` are
+    the resolved truth rather than the caller's inputs.
+    """
+    try:
+        return ContextBuilder(
+            snapshot,
+            tools=tools,
+            skills=skills,
+            thread=ThreadParams(
+                model=model,
+                temperature=temperature,
+                permission_mode=permission_mode,
+            ),
+            clock=clock,
+        )
+    except ContextError as exc:
+        raise InvalidRequestError(
+            exc.message,
+            details={"context_code": exc.code, **dict(exc.details or {})},
+        ) from exc
+
+
 class RunAssembler:
     """Turns one inbound message into a supervised run.
 
@@ -571,31 +616,18 @@ class RunAssembler:
     # —— pieces ——
 
     def _context(self, snapshot: ConfigSnapshot, thread: Thread) -> ContextBuilder:
-        """Resolve the thread's parameters against this snapshot.
-
-        :class:`app.agent.context.ContextError` is a ``ValueError`` on purpose (its
-        docstring: ``core.errors`` is a closed HTTP registry), so translating it to
-        an envelope is this layer's job — and it happens here rather than in the
-        route because ``POST /threads`` needs the identical translation for the
-        identical refusal.
-        """
-        try:
-            return ContextBuilder(
-                snapshot,
-                tools=self._tools,
-                skills=self._skills,
-                thread=ThreadParams(
-                    model=thread.model,
-                    temperature=thread.temperature,
-                    permission_mode=thread.permission_mode,
-                ),
-                clock=self._clock,
-            )
-        except ContextError as exc:
-            raise InvalidRequestError(
-                exc.message,
-                details={"context_code": exc.code, **dict(exc.details or {})},
-            ) from exc
+        """The thread's parameters resolved against this snapshot — see
+        :func:`build_context`, the single place that translation happens for both
+        ``POST /threads`` and this path."""
+        return build_context(
+            snapshot,
+            model=thread.model,
+            temperature=thread.temperature,
+            permission_mode=thread.permission_mode,
+            tools=self._tools,
+            skills=self._skills,
+            clock=self._clock,
+        )
 
     async def _history(self, principal: Principal, thread_id: str) -> list[Message]:
         """Every message row of the thread, paged forward.
@@ -741,4 +773,5 @@ __all__ = [
     "ProviderClients",
     "RunAssembler",
     "SubmittedRun",
+    "build_context",
 ]
