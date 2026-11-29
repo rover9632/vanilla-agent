@@ -37,6 +37,8 @@ more.
 
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
@@ -52,6 +54,12 @@ from app.auth.deps import AuthedPrincipal
 from app.core.errors import InvalidRequestError, NotFoundError
 from app.db.runs import RunRepo
 from app.db.threads import ThreadRepo
+
+#: ASCII digits only. ``str.isdigit()`` also accepts Unicode digits, and some of them
+#: (``"²"``) pass that check but make ``int()`` raise — which would turn a bad header
+#: into a 500 rather than a 400. The cursor is a value this server produced, so anything
+#: else is malformed by definition.
+_CURSOR_RE = re.compile(r"[0-9]+")
 
 
 def resolve_cursor(request: Request, after: int | None) -> int:
@@ -69,7 +77,7 @@ def resolve_cursor(request: Request, after: int | None) -> int:
     if raw is None or not raw.strip():
         return 0
     text = raw.strip()
-    if not text.isdigit():
+    if not _CURSOR_RE.fullmatch(text):
         raise InvalidRequestError(
             "Last-Event-ID is not a cursor",
             details={"field": "Last-Event-ID", "given": text[:32]},

@@ -382,6 +382,10 @@ class RunManager:
 #   ① 同 thread 已有 active run ⇒ ConflictError（409）：两个 run 写一条 thread 的历史就是
 #     竞态；运行中追加引导是 §7 的 `/steer`（M8），不是第二个 run。与 T13.4 的
 #     `max_concurrent_runs` 不重叠 —— 那是 per-user 配额，这是 per-thread 语义。
+#     这个判据是 check-then-act，所以它需要仲裁者：**per-thread 内存锁**（`_ThreadGate`，
+#     覆盖 ①→⑧ 全程；ADR-014 单节点下是完备的，且并发不重叠时零成本）。
+#     刻意**不用**"每 thread 至多一条 active run"的部分唯一索引：T10.2 的子 run 与父 run
+#     同 thread 并存，那是计划已选的架构 —— "一次一条"是本入口的规则，不是 schema 的事实。
 #   ② `MessageRepo.append(client_msg_id=…)` 回 `created=False` ⇒ 幂等重放：直接回既有
 #     run_id，不建新行也不起新 task；仲裁者是唯一索引 `idx_message_client_msg`，不是
 #     读-后-写（那个窗口挡不住双击）。
@@ -390,6 +394,13 @@ class RunManager:
 #   ④ `start()` 失败（NotFound/Conflict）不能让行停在 pending：立刻 stamp `failed` 并发
 #     `error` 事件（客户端不该盯着一个永不动的气泡），recorder `aclose()`、lease 释放 ——
 #     失败与成功共用同一处收尾。
+# 值策略（空白/超长）归本层而非请求 schema：`content` ≤ `MAX_CONTENT_CHARS`、
+#   `client_msg_id` 去空白后 ≤ `MAX_CLIENT_MSG_ID_CHARS`（空白串视同没有 —— 它会让库层
+#   抛 ValueError 变成 500）。分工一句话：**形状不对 → 框架 422 `validation_failed`；
+#   形状对但本 build 拒做 → 400 `invalid_request`（带 `field`/`max`/`given`）**。
+#   放在装配层是因为这是每个调用方（含将来的 CLI/T8 恢复）共用的缝。
+# 竞速输家退掉自己的行之后，还要把 `thread.last_run_id` 指回赢家：建行那一步已经把指针
+#   挪到输家身上了，不改的话详情视图会与 202 的响应互相打脸（尽力而为，改不动只记日志）。
 # 历史 = `MessageRepo.list`（该 thread 全部行）→ `render_history` → `build(render)`
 #   （dropped 的 code 进 notes）。T6.1 的 tools 投影与 T9.2 的 SkillIndex 在此之前一律传空
 #   ⇒ M5 的 run 无工具；`EnvironmentInfo` 用缺省（沙箱事实属 T6.x）。

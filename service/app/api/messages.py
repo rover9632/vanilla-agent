@@ -43,13 +43,11 @@ from app.core.errors import NotFoundError
 from app.db.messages import Message, MessageRepo
 from app.db.threads import ThreadRepo
 
-#: Rows per history page. Same bound as the repository's default, restated as an
-#: HTTP-facing number so a client can rely on it.
+#: Rows per history page. Smaller than :meth:`app.db.messages.MessageRepo.list`'s own
+#: default (200) on purpose: a chat panel pages far more often than a history dump does,
+#: so the HTTP-facing number is its own decision, not a restatement of the repo's.
 DEFAULT_PAGE = 50
 MAX_PAGE = 500
-#: An idempotency key is a client-generated label, not content: bounded so a runaway
-#: caller cannot grow an index without limit.
-MAX_CLIENT_MSG_ID_CHARS = 128
 
 
 class MessagePartView(BaseModel):
@@ -84,9 +82,10 @@ class MessagePage(BaseModel):
 class PostMessageBody(BaseModel):
     content: str
     attachments: list[dict[str, Any]] = Field(default_factory=list)
-    client_msg_id: str | None = Field(
-        default=None, min_length=1, max_length=MAX_CLIENT_MSG_ID_CHARS
-    )
+    #: Only the shape is checked here (present, non-empty string); the *length* bound
+    #: lives in :mod:`app.agent.assembly` with the rest of the value policy, so the CLI
+    #: and resume paths of later milestones get the same answer over the same code.
+    client_msg_id: str | None = Field(default=None, min_length=1)
 
 
 class RunAccepted(BaseModel):
@@ -189,7 +188,6 @@ def build_router(
 
 __all__ = [
     "DEFAULT_PAGE",
-    "MAX_CLIENT_MSG_ID_CHARS",
     "MAX_PAGE",
     "MessagePage",
     "MessagePartView",

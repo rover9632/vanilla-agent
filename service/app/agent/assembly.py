@@ -32,36 +32,50 @@ exists because a specific failure is otherwise possible:
    run is answered with that run and **no writes at all**. This runs before the
    concurrency guard, or a legitimate retry arriving while its own run is still
    going would get a 409 instead of its answer.
-3. *one conversation at a time* — a thread with an active run is refused (409).
-   Two runs writing one thread's history is a race with no arbiter: invariant #1 is
-   per-run, and §7's sanctioned way to add input to a live run is ``/steer`` (M8).
-   T13.4's ``max_concurrent_runs`` is a different gate (per-user budget, not
-   per-thread semantics) and does not replace this one.
-4. *context* — resolve the snapshot's model/mode/scalars before writing anything,
-   so a refusal here (model not allowed, mode not allowed) costs no rows.
-6. *run row* — created with exactly the ``model``/``config_version`` step 4
-   resolved, because :func:`app.agent.loop.run_turns` refuses a row that disagrees
-   with its builder's snapshot (``_require_consistent``). Writing them from two
-   sources is how that check gets triggered by ordinary traffic.
-7. *user message* — appended by the caller, with ``run_id`` and ``client_msg_id``.
+3. *value policy* — content must be non-blank and within a bound, and a
+   ``client_msg_id`` is trimmed and bounded too. Enforced here rather than in the
+   request schema because this is the seam every caller shares (a T8 resume, an ops
+   CLI, a future ``/steer``), and because the shape/value split has to hold in one
+   place: a malformed *shape* is the framework's 422, a shape that is fine but this
+   build refuses is a 400 from here.
+4. *one conversation at a time* — a thread with an active run is refused (409). Two
+   runs writing one thread's history would interleave two conversations into one
+   transcript: invariant #1 is per-*run*, and §7's sanctioned way to add input to a
+   live run is ``/steer`` (M8). T13.4's ``max_concurrent_runs`` is a different gate
+   (per-user budget, not per-thread semantics) and does not replace this one.
+
+   The guard is check-then-act, so it needs an arbiter: :class:`_ThreadGate` holds a
+   per-thread lock across steps 4–9, which is complete on a single node (ADR-014)
+   and costs nothing when submits do not overlap. The DB-level alternative — a
+   partial unique index on active runs per thread — was rejected because T10.2 runs
+   a *child* run alongside its parent on the same thread: "one user-submitted run at
+   a time" is a rule about this entry point, not a schema truth.
+5. *context* — resolve the snapshot's model/mode/scalars before writing anything, so
+   a refusal here (model not allowed, mode not allowed) costs no rows.
+6. *history* — every message row of the thread, paged, rendered through
+   :func:`app.agent.context.render_history`, then the new user message appended. It is
+   read *before* any write so a thread this build cannot render is refused without
+   leaving a run row behind, and it is appended rather than re-read because the loop
+   never re-reads history mid-run (invariant #1): what is handed over is exactly what
+   the model will see, including the message step 8 stores.
+7. *run row* — created with exactly the ``model``/``config_version`` step 5 resolved,
+   because :func:`app.agent.loop.run_turns` refuses a row that disagrees with its
+   builder's snapshot (``_require_consistent``). Writing them from two sources is how
+   that check gets triggered by ordinary traffic.
+8. *user message* — appended with ``run_id`` and ``client_msg_id``.
    :class:`app.db.messages.MessageRepo` resolves a collision inside its own write
    transaction (one writer, T2.1), so the read in step 2 is a fast path and the
-   unique index is the arbiter: if ``created`` comes back ``False`` here, two
-   identical submits raced, the other one won, and *this* run row is retired
-   rather than left pending with no message.
-7. *history* — every message row of the thread, paged, rendered through
-   :func:`app.agent.context.render_history`, then the new user message appended. It is
-   read *before* any write (step 5) so a thread this build cannot render is refused
-   without leaving a run row behind, and it is appended rather than re-read because the
-   loop never re-reads history mid-run (invariant #1): what is handed over is exactly
-   what the model will see, including the message step 7 stored.
-8. *start* — then supervision owns the run. Steps 6–8 are this method's only
-   writes, and every refusal path before them leaves the thread exactly as it was. A refusal here is **not** raised to
-   the caller: the row is retired to a recorded failure with an ``error`` event and
-   the response still carries a ``run_id``, so a client that opens the stream sees
-   the reason instead of a 500 with no handle to anything. The exception itself is
-   logged — T4.5's rule, restated: the row is the record, the exception is the
-   evidence.
+   unique index is the arbiter: if ``created`` comes back ``False`` here, two identical
+   submits raced, the other one won, and *this* run row is retired rather than left
+   pending with no message — including putting ``thread.last_run_id`` back on the
+   winner, since step 7 had already pointed it here.
+9. *start* — then supervision owns the run. Steps 7–9 are this method's only writes,
+   and every refusal path before them leaves the thread exactly as it was. A refusal
+   here is **not** raised to the caller: the row is retired to a recorded failure with
+   an ``error`` event and the response still carries a ``run_id``, so a client that
+   opens the stream sees the reason instead of a 500 with no handle to anything. The
+   exception itself is logged — T4.5's rule, restated: the row is the record, the
+   exception is the evidence.
 
 What is deliberately not here: no budget or quota gating (T13.4 decides before a
 run row exists), no tool or skill injection (T6.1's projection and T9.2's
@@ -73,7 +87,14 @@ that call this live in :mod:`app.api` and translate its errors into envelopes.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -106,6 +127,17 @@ _logger = get_logger("vanilla.agent.assembly")
 #: is exactly what T4.5's boot sweep exists to clean up — and it is not an
 #: ``internal_error``, which would say "our bug" about a client's double-click.
 DUPLICATE_CLIENT_MSG: Final = "duplicate_client_msg_id"
+
+#: A message is a prompt, not a document. Stored verbatim and replayed into every
+#: later request of this thread, so one oversized turn would degrade the thread for its
+#: whole life (until T13.x compaction, which answers "long conversation", not "one
+#: enormous turn"). Sized generously: ~100k characters is already several times a
+#: typical context window's worth of a single user turn.
+MAX_CONTENT_CHARS: Final = 100_000
+
+#: An idempotency key is a client-generated label, not content: bounded so a runaway
+#: caller cannot grow a unique index without limit.
+MAX_CLIENT_MSG_ID_CHARS: Final = 128
 
 #: Rows per history page. :meth:`MessageRepo.list`'s default; paging rather than one
 #: unbounded read, because a thread's row count is unbounded by design.
@@ -335,6 +367,54 @@ class SubmittedRun:
 # ---------------------------------------------------------------------------
 
 
+class _ThreadGate:
+    """One lock per thread, alive only while submits for it overlap.
+
+    The per-thread guard in :meth:`RunAssembler.submit` is check-then-act: the row read
+    and the row insert are separate transactions with awaits between them, so two
+    concurrent submits to one thread can both pass the check and both start a run — two
+    conversations interleaving into one transcript, which invariant #1 does not cover
+    because it is a per-*run* rule.
+
+    A lock rather than a unique index, because "one run at a time" is a rule about this
+    entry point and not a schema truth: T10.2 runs a child run alongside its parent on
+    the same thread, and a partial unique index on active runs would forbid the
+    architecture the plan already chose. On a single node (ADR-014) an in-process lock is
+    complete; if the service ever forks, the guard moves to the database with it.
+
+    Entries are dropped when the last submit for a thread leaves, so the dictionary
+    tracks concurrent submits, not threads ever seen.
+    """
+
+    __slots__ = ("_locks",)
+
+    def __init__(self) -> None:
+        self._locks: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @asynccontextmanager
+    async def hold(self, thread_id: str) -> AsyncIterator[None]:
+        entry = self._locks.get(thread_id)
+        if entry is None:
+            entry = (asyncio.Lock(), 0)
+        lock, count = entry
+        # No await between the read and the write, so the counter is exact on one
+        # loop — and the release re-reads it rather than trusting a local, because
+        # another submit may have joined while this one held the lock.
+        self._locks[thread_id] = (lock, count + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            current_lock, current = self._locks[thread_id]
+            if current <= 1:
+                self._locks.pop(thread_id, None)
+            else:
+                self._locks[thread_id] = (current_lock, current - 1)
+
+    def __len__(self) -> int:
+        return len(self._locks)
+
+
 def build_context(
     snapshot: ConfigSnapshot,
     *,
@@ -422,6 +502,8 @@ class RunAssembler:
         #: Tracked so :meth:`settle` can await them at shutdown instead of letting
         #: a final flush race the DB close.
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
+        #: Serialises overlapping submits per thread (see :class:`_ThreadGate`).
+        self._gate = _ThreadGate()
 
     # —— the HTTP entry point ——
 
@@ -461,10 +543,23 @@ class RunAssembler:
             raise NotFoundError("thread not found")
         if thread.status != "open":
             raise ConflictError("thread is archived")
-        # 2. idempotent replay — before the concurrency guard, so a retry that
+        # 2. a key that is only whitespace is not a key: trimmed here, because a
+        #    lookup with " " would be a ValueError from the repository and a 500 for
+        #    what is plainly a client typo.
+        client_msg_id = (client_msg_id or "").strip() or None
+        if client_msg_id is not None and len(client_msg_id) > MAX_CLIENT_MSG_ID_CHARS:
+            raise InvalidRequestError(
+                "client_msg_id is too long",
+                details={
+                    "field": "client_msg_id",
+                    "max": MAX_CLIENT_MSG_ID_CHARS,
+                    "given": len(client_msg_id),
+                },
+            )
+        # 3. idempotent replay — before the concurrency guard, so a retry that
         #    arrives while its own run is still in flight gets its answer back
         #    instead of a 409 about a run it is the reason for.
-        if client_msg_id:
+        if client_msg_id is not None:
             prior = await self._messages.find_by_client_msg_id(
                 principal, thread.id, client_msg_id
             )
@@ -475,143 +570,178 @@ class RunAssembler:
                     message_id=prior.id,
                     replayed=True,
                 )
-        # 3. one conversation at a time
-        active = await self._runs.active_for(principal, thread.id)
-        if active is not None:
-            raise ConflictError(
-                "this thread already has a run in progress",
-                details={
-                    "run_id": active.id,
-                    "status": active.status,
-                    "use_instead": "/threads/{id}/cancel or /threads/{id}/steer (M8)",
-                },
-            )
-        text = content.strip()
-        if not text:
+        # 4. value policy, owned here rather than in the request schema: this is the
+        #    seam every caller shares, and a message that is stored verbatim and then
+        #    replayed into every later request of this thread must be bounded
+        #    (T13.x's compaction is the answer to a long conversation, not to one
+        #    enormous turn).
+        if not content.strip():
             raise InvalidRequestError(
                 "message content must not be empty", details={"field": "content"}
             )
-        # 4. one snapshot for the row, the builder and the credentials
-        snapshot = self._store.current
-        builder = self._context(snapshot, thread)
-        # 5. the conversation so far, paged and refused at its bound *before* any
-        #    write exists: an over-long history is a client-visible condition, and a
-        #    run row created and then retired to explain it would be noise in the
-        #    thread's run list.
-        history = render_history(await self._history(principal, thread.id))
-        lease = self._clients.acquire(snapshot)
-        run: Run | None = None
-        try:
-            # 6. the run row, with the generation it was born on
-            run = await self._runs.create(
-                principal,
-                thread.id,
-                model=builder.params.model,
-                max_turns=builder.params.max_turns,
-                config_version=builder.params.config_version,
+        if len(content) > MAX_CONTENT_CHARS:
+            raise InvalidRequestError(
+                "message content is too long",
+                details={
+                    "field": "content",
+                    "max": MAX_CONTENT_CHARS,
+                    "given": len(content),
+                },
             )
-            # 7. the user message, carrying the run and the idempotency key
-            message, created = await self._messages.append(
-                principal,
-                thread.id,
-                role="user",
-                parts=[PartInput(type="text", payload={"text": content})],
-                run_id=run.id,
-                client_msg_id=client_msg_id,
-            )
-            if not created:
-                # Two identical submits raced and the other one won: the winner's
-                # message owns the winner's run, so this row is retired rather than
-                # left `pending` for the next boot to find. `message.run_id` can be
-                # None only if the winner died between its own steps 6 and 7, and
-                # then this row is the one that will answer — start it anyway.
-                winner = message.run_id
-                if winner is not None:
-                    lease.release()
+
+        # 5–9. One thread, one submit at a time: the guard below is check-then-act,
+        # and the gate is what makes the check still true when the check ran.
+        async with self._gate.hold(thread.id):
+            # 5. one conversation at a time
+            active = await self._runs.active_for(principal, thread.id)
+            if active is not None:
+                raise ConflictError(
+                    "this thread already has a run in progress",
+                    details={
+                        "run_id": active.id,
+                        "status": active.status,
+                        # Real ids, not a template: a client (or a generated SDK) that
+                        # follows this hint must not have to guess the path.
+                        "use_instead": (
+                            f"POST /threads/{thread.id}/cancel, or POST"
+                            f" /threads/{thread.id}/steer once M8 lands"
+                        ),
+                    },
+                )
+            # 6. one snapshot for the row, the builder and the credentials
+            snapshot = self._store.current
+            builder = self._context(snapshot, thread)
+            # 7. the conversation so far, paged and refused at its bound *before* any
+            #    write exists: an over-long history is a client-visible condition, and a
+            #    run row created and then retired to explain it would be noise in the
+            #    thread's run list.
+            history = render_history(await self._history(principal, thread.id))
+            lease = self._clients.acquire(snapshot)
+            run: Run | None = None
+            try:
+                # 8. the run row, with the generation it was born on
+                run = await self._runs.create(
+                    principal,
+                    thread.id,
+                    model=builder.params.model,
+                    max_turns=builder.params.max_turns,
+                    config_version=builder.params.config_version,
+                )
+                # 9. the user message, carrying the run and the idempotency key
+                message, created = await self._messages.append(
+                    principal,
+                    thread.id,
+                    role="user",
+                    parts=[PartInput(type="text", payload={"text": content})],
+                    run_id=run.id,
+                    client_msg_id=client_msg_id,
+                )
+                if not created:
+                    # Two identical submits raced and the other one won: the winner's
+                    # message owns the winner's run, so this row is retired rather than
+                    # left `pending` for the next boot to find. `message.run_id` can be
+                    # None only if the winner died between its own steps 8 and 9, and
+                    # then this row is the one that will answer — start it anyway.
+                    winner = message.run_id
+                    if winner is not None:
+                        lease.release()
+                        await self._retire(
+                            principal,
+                            run,
+                            RunOutcome.CANCELLED,
+                            DUPLICATE_CLIENT_MSG,
+                            why="duplicate client_msg_id",
+                        )
+                        # Step 8 already pointed `thread.last_run_id` at this loser, and
+                        # the client is about to be told about the winner: leaving the
+                        # thread naming a run nobody will ever stream would make the
+                        # detail view and the response disagree. Best-effort — the
+                        # answer to give the caller is more important than the pointer.
+                        await self._best_effort(
+                            self._threads.update(
+                                principal, thread.id, last_run_id=winner
+                            ),
+                            "thread.last_run_id repair",
+                        )
+                        return SubmittedRun(
+                            run_id=winner,
+                            thread_id=thread.id,
+                            message_id=message.id,
+                            replayed=True,
+                        )
+                recorder = self._hub.recorder(
+                    principal, thread_id=thread.id, run_id=run.id
+                )
+                spec = RunSpec(
+                    identity=RunTarget(
+                        principal=principal, thread_id=thread.id, run_id=run.id
+                    ),
+                    deps=LoopDeps(
+                        runs=self._runs,
+                        messages=self._messages,
+                        usage=self._usage,
+                        context=builder,
+                        model=lease.client,
+                        events=recorder,
+                        clock=self._clock,
+                    ),
+                    # The rows render to what is already stored, and the message step 6
+                    # wrote is appended rather than re-read: one source of truth for the
+                    # conversation (the log) plus one explicit addition, so the loop never
+                    # needs a second read and the model sees exactly what the user typed.
+                    history=(*history.messages, ModelMessage.user(content)),
+                )
+                # 10. hand it to the supervisor
+                try:
+                    handle = await self._runner.start(spec)
+                except Exception as exc:  # deliberately blind: see the module docstring
+                    _logger.error(
+                        "a run could not be started",
+                        exc_info=exc,
+                        extra={
+                            "run_id": run.id,
+                            "thread_id": thread.id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    await self._close_out(recorder, lease)
                     await self._retire(
                         principal,
                         run,
-                        RunOutcome.CANCELLED,
-                        DUPLICATE_CLIENT_MSG,
-                        why="duplicate client_msg_id",
+                        RunOutcome.FAILED,
+                        INTERNAL_ERROR,
+                        why="start refused",
                     )
                     return SubmittedRun(
-                        run_id=winner,
+                        run_id=run.id,
                         thread_id=thread.id,
                         message_id=message.id,
-                        replayed=True,
+                        started=False,
+                        error_code=INTERNAL_ERROR,
                     )
-            recorder = self._hub.recorder(principal, thread_id=thread.id, run_id=run.id)
-            spec = RunSpec(
-                identity=RunTarget(
-                    principal=principal, thread_id=thread.id, run_id=run.id
-                ),
-                deps=LoopDeps(
-                    runs=self._runs,
-                    messages=self._messages,
-                    usage=self._usage,
-                    context=builder,
-                    model=lease.client,
-                    events=recorder,
-                    clock=self._clock,
-                ),
-                # The rows render to what is already stored, and the message step 6
-                # wrote is appended rather than re-read: one source of truth for the
-                # conversation (the log) plus one explicit addition, so the loop never
-                # needs a second read and the model sees exactly what the user typed.
-                history=(*history.messages, ModelMessage.user(content)),
-            )
-            # 8. hand it to the supervisor
-            try:
-                handle = await self._runner.start(spec)
-            except Exception as exc:  # deliberately blind: see the module docstring
-                _logger.error(
-                    "a run could not be started",
-                    exc_info=exc,
-                    extra={
-                        "run_id": run.id,
-                        "thread_id": thread.id,
-                        "error_type": type(exc).__name__,
-                    },
-                )
-                await self._close_out(recorder, lease)
-                await self._retire(
-                    principal,
-                    run,
-                    RunOutcome.FAILED,
-                    INTERNAL_ERROR,
-                    why="start refused",
-                )
+                self._release_with_run(handle, lease, recorder)
                 return SubmittedRun(
                     run_id=run.id,
                     thread_id=thread.id,
                     message_id=message.id,
-                    started=False,
-                    error_code=INTERNAL_ERROR,
+                    started=True,
+                    handle=handle,
                 )
-            self._release_with_run(handle, lease, recorder)
-            return SubmittedRun(
-                run_id=run.id,
-                thread_id=thread.id,
-                message_id=message.id,
-                started=True,
-                handle=handle,
-            )
-        except BaseException:
-            # Anything else (the message append refused, the history read failed, a
-            # DB that died): a row may already exist, and a row that exists without
-            # a task is a lie a later reader trusts. Retire it, release the lease,
-            # and let the original exception propagate — it is the evidence.
-            lease.release()
-            if run is not None:
-                await self._retire(
-                    principal,
-                    run,
-                    RunOutcome.FAILED,
-                    INTERNAL_ERROR,
-                    why="assembly failed",
-                )
-            raise
+            except BaseException:
+                # Anything else (the message append refused, the history read failed, a
+                # DB that died): a row may already exist, and a row that exists without
+                # a task is a lie a later reader trusts. Retire it, release the lease,
+                # and let the original exception propagate — it is the evidence.
+                lease.release()
+                if run is not None:
+                    await self._retire(
+                        principal,
+                        run,
+                        RunOutcome.FAILED,
+                        INTERNAL_ERROR,
+                        why="assembly failed",
+                    )
+                raise
 
     # —— pieces ——
 
@@ -702,6 +832,23 @@ class RunAssembler:
                 },
             )
 
+    async def _best_effort(self, awaitable: Any, what: str) -> None:
+        """Run something that must not be able to change the answer already decided.
+
+        Same rule as the loop's ``_best_effort`` and T5.1's terminal publish: a
+        bookkeeping write that fails after the outcome is settled is a log line, not a
+        reason to fail the request.
+        """
+        try:
+            await awaitable
+        except Exception as exc:  # deliberately blind: the outcome is already recorded
+            _logger.warning(
+                "%s could not be written",
+                what,
+                exc_info=exc,
+                extra={"error_type": type(exc).__name__},
+            )
+
     async def _close_out(self, recorder: Any, lease: ClientLease) -> None:
         """Release the lease and drain the recorder (T5.1's abandoned-run path)."""
         lease.release()
@@ -767,6 +914,8 @@ class RunAssembler:
 __all__ = [
     "DUPLICATE_CLIENT_MSG",
     "HISTORY_PAGE",
+    "MAX_CLIENT_MSG_ID_CHARS",
+    "MAX_CONTENT_CHARS",
     "MAX_HISTORY_PAGES",
     "ClientFactory",
     "ClientLease",

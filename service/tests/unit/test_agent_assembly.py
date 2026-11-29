@@ -709,6 +709,130 @@ async def test_a_replay_of_a_failed_attempt_replays_the_failure(
     await h.finish(fresh)
 
 
+async def test_two_concurrent_submits_cannot_both_start_a_run(
+    db: SqliteDatabase,
+) -> None:
+    """The guard is check-then-act, so the gate is what makes it mean anything.
+
+    Both submits are parked at the *same* moment the race would happen — inside the
+    active-run read, before either run row exists. Serialized, exactly one run starts
+    and the other is told why; without the gate both would read "nothing active" and
+    both would start, interleaving two conversations into one thread's history.
+    """
+    h = Harness(db, scripts=[*stuck_script(), *stuck_script()])
+    await h.make_thread()
+    release = asyncio.Event()
+    calls = []
+
+    class SlowGuard(RunRepo):
+        """Delegates everything, but makes the guard read observable and slow."""
+
+        def __init__(self, inner: RunRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def active_for(self, principal: Principal, thread_id: Any) -> Any:
+            calls.append(thread_id)
+            await release.wait()
+            return await self._inner.active_for(principal, thread_id)
+
+    runs = SlowGuard(h.runs)
+    h.runs = runs
+    # The supervisor has to be the double-wrapped one too, or `h.runner` would be a
+    # manager that never saw this run and every registry assertion would read empty.
+    h.runner = manager = RunManager(runs, events=h.hub)
+    h.assembler = RunAssembler(
+        h.store,
+        threads=h.threads,
+        runs=runs,
+        messages=h.messages,
+        usage=h.usage,
+        hub=h.hub,
+        runner=manager,
+        clients=h.clients,
+        clock=h.clock,
+    )
+
+    first = asyncio.create_task(
+        h.assembler.submit(U1, h.thread_id, content="one"), name="submit-a"
+    )
+    second = asyncio.create_task(
+        h.assembler.submit(U1, h.thread_id, content="two"), name="submit-b"
+    )
+    # Poll for one submit to reach the guard rather than sleeping a guess: on a loaded
+    # machine a fixed sleep is a flake with a comment attached. *Which* submit wins the
+    # gate is not decided by creation order — both await a thread read through the
+    # executor first — so every assertion below is about the pair, not about `first`.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while not calls and loop.time() < deadline:
+        await asyncio.sleep(0.005)
+    assert calls, "neither submit reached the guard"
+    # The other one is queued on the gate and cannot reach the guard until the holder is
+    # done — no amount of waiting changes that, which is the property under test.
+    await asyncio.sleep(0.05)
+    assert len(calls) == 1, (
+        "both submits reached the guard while neither had written a row"
+    )
+    release.set()
+
+    outcomes = await asyncio.gather(first, second, return_exceptions=True)
+    winners = [o for o in outcomes if isinstance(o, SubmittedRun)]
+    refused = [o for o in outcomes if isinstance(o, ConflictError)]
+    assert len(winners) == 1 and len(refused) == 1, outcomes
+    a = winners[0]
+    assert a.started
+    assert refused[0].details["run_id"] == a.run_id
+    # Both submits ran, in order: the guard was read twice, the second read seeing the
+    # winner's row.
+    assert len(calls) == 2, calls
+    assert h.runner.live_ids == (a.run_id,), "exactly one run is supervised"
+    assert a.handle is not None and a.handle.live
+    assert len(await h.runs.list_by_thread(U1, h.thread_id)) == 1
+    assert len(h.assembler._gate) == 0, "the gate leaked an entry for this thread"
+    await h.stop(a)
+
+
+async def test_a_whitespace_client_msg_id_is_not_a_key(db: SqliteDatabase) -> None:
+    """A key of ``" "`` is truthy and used to reach the repository's own guard, which
+    raises a plain ``ValueError`` — a 500 for what is a client typo. Trimmed to "no
+    key" instead: the submit proceeds, and a later retry with a real key still works.
+    """
+    h = Harness(db)
+    await h.make_thread()
+    first = await h.submit("hi", client_msg_id="   ")
+    assert first.started and not first.replayed
+    rows = await h.rows()
+    assert rows[0].client_msg_id is None, "a blank key must not be stored as one"
+    await h.finish(first)
+
+    again = await h.submit("hi again", client_msg_id=" real ")
+    assert again.started
+    rows = await h.rows()
+    assert [row.client_msg_id for row in rows if row.role == "user"] == [None, "real"]
+    await h.finish(again)
+
+
+async def test_an_oversized_message_is_refused_before_any_row(
+    db: SqliteDatabase,
+) -> None:
+    """Stored verbatim and replayed into every later request of the thread, so one
+    enormous turn would degrade that thread for its whole life. The bound is this
+    layer's, not the schema's: the CLI and resume paths get the same answer."""
+    h = Harness(db)
+    await h.make_thread()
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.submit("x" * (assembly_mod.MAX_CONTENT_CHARS + 1))
+    assert raised.value.details == {
+        "field": "content",
+        "max": assembly_mod.MAX_CONTENT_CHARS,
+        "given": assembly_mod.MAX_CONTENT_CHARS + 1,
+    }
+    assert await h.rows() == [] and h.clients.stats()["built"] == 0
+
+
 async def test_a_second_message_on_a_busy_thread_is_refused_before_any_row(
     db: SqliteDatabase,
 ) -> None:
@@ -850,6 +974,10 @@ async def test_a_lost_client_msg_id_race_retires_its_own_run_row(
         "cancelled",
         DUPLICATE_CLIENT_MSG,
     )
+    # Step 8 pointed the thread at this loser before step 9 found the winner; leaving
+    # it there would make `GET /threads/{id}` disagree with the 202 the client got.
+    thread = await h.threads.get(U1, h.thread_id)
+    assert thread is not None and thread.last_run_id == winner.id
     assert not losers[0].cancel_requested, "a retired race row is not a user cancel"
 
     await h.settle()

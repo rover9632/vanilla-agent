@@ -597,3 +597,46 @@
   `ThreadView`/`RunView`/`RunAccepted`/`CancelRunResponse`/`MessageView` 等模型就是生成物；
   `SSE_HEADERS`/`retry:`/`: ping` 与"按 `(run_id,seq)` 去重 + aborted 气泡收尾"是前端 `lib/sse.ts`/`lib/reduce.ts` 要照的规格。
 
+- **2026-11-29 T5.2 评审轮：四处口径修正（只修重要的，用户选定）**
+
+  **① per-thread 闸需要仲裁者（真 bug）**：`submit()` 的"同 thread 已有 active run"是
+  check-then-act —— 读 `active_for` 与写 run 行之间有若干 await，没有任何索引或锁裁决，
+  于是两个并发提交（双击、两个标签页，且没有 `client_msg_id`）可以都通过检查、都起 run，
+  两段对话交错进同一条 thread 的历史（不变量#1 是 per-run 的，管不到这里）。
+  幂等那条路有唯一索引当仲裁者，这条没有 ⇒ 补 `_ThreadGate`：每 thread 一把 `asyncio.Lock`，
+  覆盖闸读到 `start()` 的全程；条目在最后一个提交离开时移除，所以字典跟踪的是并发提交数而不是
+  见过的 thread 数。**刻意不用**"每 thread 至多一条 active run"的部分唯一索引：T10.2 的子 run
+  与父 run 同 thread 并存是计划已选的架构，"一次一条"是本入口的规则而非 schema 事实；
+  ADR-014 单节点下进程内锁是完备的，将来若真多进程，这个闸连同它的理由一起搬进数据库。
+  用例把两个提交**同时停在闸读里**（`SlowGuard` 双具 + 事件门），断言第二个提交在第一个持有锁时
+  到不了闸、释放后两次读都在、只有一条 run 被监督、且闸没有泄漏条目。
+  这条用例最初用固定 sleep 等第一个提交到位，在整机负载下会假失败 ⇒ 改成轮询 + 截止期。
+
+  **② 两个能把 500 交到客户端手里的输入**：`client_msg_id=" "` 是 truthy，会一路走到库层的
+  `ValueError`（不是 `AppError`）⇒ 变成 `server_internal`；`Last-Event-ID` 用 `str.isdigit()` 校验，
+  而它对 `"²"` 也为真、`int()` 却抛 ⇒ 同样是 500。分别改为**去空白后为空即视同没有 key**、
+  **游标只认 ASCII 数字正则**（`"١٢"` 这类也拒：游标只可能是本服务器发过的值）。
+  另补一条"带空白的头值仍照常续读"——容忍填充与拒绝胡写是同一条规则的两半。
+
+  **③ 消息长度必须有界**：`content` 是新面上唯一无界的用户输入（`title` 200、key 128 都有界），
+  而它会被原样存下、并被**之后每一次**请求重新读进历史 ⇒ 一个 50 MB 的 turn 会永久拖垮那条 thread
+  （compaction 属 T13.x，它答的是"对话太长"，不是"单条太大"）。定 `MAX_CONTENT_CHARS = 100_000`
+  （约几倍于单轮常见上下文，宽松但挡住病态值）。**值策略的归属同时收口**：长度与空白的判定放在
+  装配层（每个调用方共用的缝，含将来的 CLI 与 T8 恢复），请求 schema 只管形状 ——
+  于是"形状不对 → 框架 422 `validation_failed`，形状对但拒做 → 400 `invalid_request`
+  带 `field`/`max`/`given`"这条分工只有一个实现处；`client_msg_id` 的 `max_length` 因此从
+  pydantic 模型里移走（原先它答 422，现在答 400，用例已改）。
+
+  **④ 竞速输家会把 `thread.last_run_id` 留在自己身上**：建行那一步（§4 的 ⑧）已经把指针指向输家，
+  随后 ⑨ 才发现赢家 ⇒ 详情视图与 202 响应互相打脸。退掉输家之后把指针指回赢家（尽力而为，
+  改不动只记日志 —— 已经定了的答复比一个指针重要）。
+
+  **未采纳的两条**（记录理由，不是遗漏）：`POST /threads` 为了校验 model/mode 构造了完整
+  `ContextBuilder`（六段 system prompt + token 估算）却只取 `params` —— 是浪费但不是错误，
+  省它要在 `agent/context.py` 开一个 public resolver，属于 T13.x 的效率轮；
+  `main.py` 给 runs 路由新建了一个 `EventLogRepo` 而 hub 已暴露 `runtime.events.repo` —— 纯风格，
+  repo 是无状态包装，共享句柄才是共享的那部分。
+
+  变异自证：拆掉闸（并发用例红）、去掉 content 上界（两条红）、去掉 key 去空白（红）、
+  去掉指针修复（竞速用例红）。全套 **1320 passed + 1 deselected(live)**，
+  `make lint`（ruff / format / pyright 0 error）、`config-check` 全绿。

@@ -39,6 +39,7 @@ from http_app import (
     wait_status,
 )
 
+from app.agent.assembly import MAX_CONTENT_CHARS
 from app.core.principal import Principal
 from app.db.threads import ThreadRepo
 from app.db.users import UserRepo
@@ -357,11 +358,21 @@ async def test_blank_and_missing_content_are_two_different_codes(user: Session) 
     assert blank.status_code == 400
     assert envelope(blank)["details"] == {"field": "content"}
 
+    # The length bound is the assembler's, not the schema's (one owner for value
+    # policy, so a CLI or a resume path gets the same answer): 400 with a named max.
     long_key = await user.post(
         f"/threads/{thread_id}/messages",
         json={"content": "hi", "client_msg_id": "x" * 129},
     )
-    assert long_key.status_code == 422
+    assert long_key.status_code == 400
+    assert envelope(long_key)["details"]["field"] == "client_msg_id"
+
+    huge = await user.post(
+        f"/threads/{thread_id}/messages",
+        json={"content": "x" * (MAX_CONTENT_CHARS + 1)},
+    )
+    assert huge.status_code == 400
+    assert envelope(huge)["details"]["field"] == "content"
 
 
 async def test_a_message_history_pages_forward_on_seq(user: Session) -> None:

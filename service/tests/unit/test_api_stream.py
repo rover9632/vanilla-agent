@@ -228,6 +228,33 @@ async def test_a_reconnect_with_last_event_id_closes_the_gap(
     assert frame_types(delivered)[-2:] == ["run.cancelled", "error"]
 
 
+async def test_a_padded_resume_position_is_still_honoured(
+    booted: tuple[FastAPI, Any], user: Session
+) -> None:
+    """Header values arrive with surrounding whitespace often enough (proxies, hand-built
+    clients) that trimming it is the tolerant read; anything else about the value is
+    refused. Tolerating *padding* and refusing *nonsense* are the two halves of one rule:
+    the client's intent survives a proxy, and a wrong cursor cannot silently rewind.
+    """
+    app, _runtime = booted
+    thread_id = await new_thread(user)
+    posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "go"})
+    run_id = posted.json()["run_id"]
+    await wait_status(user, run_id, "completed")
+    events = (await user.get(f"/runs/{run_id}/events")).json()["events"]
+
+    stream = await open_stream(
+        app,
+        user,
+        f"{API}/threads/{thread_id}/stream",
+        query=f"run_id={run_id}",
+        extra_headers=[b"last-event-id:  " + str(events[1]["cursor"]).encode() + b"  "],
+    )
+    assert await stream.head() == 200
+    frames = await frames_of(stream)
+    assert cursors(frames) == [event["cursor"] for event in events[2:]]
+
+
 async def test_hanging_up_does_not_cancel_the_run(
     booted: tuple[FastAPI, Any], user: Session, provider: ProviderFactory
 ) -> None:
@@ -285,7 +312,11 @@ async def test_after_outranks_the_resume_header(
     assert cursors(frames) == [event["cursor"] for event in events[2:]], frames
 
 
-@pytest.mark.parametrize("bad", ["not-a-number", "12.5", "-3", "cursor:7"])
+# `"²"` is the case that justifies the regex: `str.isdigit()` accepts Unicode digits,
+# and some of them make `int()` raise — a 500 on a header this server never sent.
+@pytest.mark.parametrize(
+    "bad", ["not-a-number", "12.5", "-3", "cursor:7", "\u00b2", "\u0661\u0662"]
+)
 async def test_a_malformed_resume_position_is_refused(
     booted: tuple[FastAPI, Any], user: Session, bad: str
 ) -> None:
