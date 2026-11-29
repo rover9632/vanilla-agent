@@ -8,6 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Never edit `.env` or `.env.local` (secret files); update `.env.example` instead, and never print secret values from them.
 - Commit messages carry NO `Co-Authored-By` or similar attribution trailers.
 - Do not automatically commit, amend, squash, rebase, or push commits without my explicit authorization.
+- After completing a task, if any code was changed, review the pending changes and generate an appropriate Conventional Commit message. Do not create a commit unless explicitly authorized.
 - Keep repository files publishable: no machine-local facts in tracked files (see "Documentation privacy and portability").
 - Record decisions and portable requirements in repo files; keep decision rationale, investigation narratives, and review post-mortems in the conversation.
 
