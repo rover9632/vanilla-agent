@@ -148,6 +148,23 @@ class ConflictError(ClientError):
     http_status = 409
 
 
+class UnsupportedFieldError(ClientError):
+    """A request field that is well-formed but that this build cannot act on.
+
+    The 400 classes above answer "fix the request as written"; this answers "the
+    capability does not exist yet", which is a different thing to tell a client —
+    and a different thing to grep for. ``details`` carries the field name and the
+    milestone that will honor it, so a caller reading ``unsupported_field`` knows
+    whether to drop the field or wait for the release. §7's ``attachments`` is the
+    first user (§7, T5.2): the field is in the schema on purpose — T5.3 generates
+    the client type from it — so accepting-and-ignoring a value would be a silent
+    lie about what the stored message contains.
+    """
+
+    code = "unsupported_field"
+    http_status = 422
+
+
 class RateLimitedError(ClientError):
     """Budget/limiter refusal (§8.10, §8.11): login & register buckets,
     per-user concurrency, the global hourly-token circuit breaker, and the

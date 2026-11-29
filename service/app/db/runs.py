@@ -195,6 +195,43 @@ class RunRepo:
 
         return await self._db.read(op)
 
+    async def active_for(self, principal: Principal, thread_id: EntityId) -> Run | None:
+        """The thread's newest still-active run (§7's one-conversation-per-thread
+        rule, asked by T5.2a before starting another).
+
+        Why the row is the right authority, even though invariant #4 warns that a
+        ``running`` row is not proof of a live task: the question is not "is a task
+        running" but "may this thread take another run", and a row left active by a
+        dead process answers that the same way a live one does — no second run may
+        start on top of it. The dangling case cannot outlive boot: the lifespan runs
+        :meth:`app.agent.runner.RunManager.reclaim_dangling` *before* serving, so any
+        row an earlier process left active is terminal by the time a request could
+        read it.
+
+        The same ``RUN_ACTIVE`` set the reclaim uses is the predicate here, so the
+        two cannot drift into disagreeing about what "still going" means.
+        """
+        tid = as_entity_id(thread_id)
+        user_id = principal.user_id
+        marks = ", ".join("?" for _ in RUN_ACTIVE)
+        statuses = sorted(RUN_ACTIVE)
+
+        def op(conn) -> Run | None:
+            row = conn.execute(
+                f"SELECT {_RUN_COLUMNS} FROM run"
+                f" WHERE thread_id = ? AND user_id = ? AND status IN ({marks})"
+                # `id` is UUIDv7, so it orders by creation time: the tie-break makes
+                # "the newest active run" deterministic when two rows share a
+                # `started_at` (the clock is millisecond-granular), which matters only
+                # for the id reported in the 409's details — any active row already
+                # answers the question asked.
+                " ORDER BY started_at DESC, id DESC LIMIT 1",
+                (tid, user_id, *statuses),
+            ).fetchone()
+            return _run(row) if row is not None else None
+
+        return await self._db.read(op)
+
     async def list_by_thread(
         self, principal: Principal, thread_id: EntityId, *, limit: int = 50
     ) -> list[Run]:

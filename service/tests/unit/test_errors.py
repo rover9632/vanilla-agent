@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, field_validator
 
 from app.core.errors import (
+    VALIDATION_FAILED_CODE,
     AppError,
     AuthenticationError,
     ClientError,
@@ -28,6 +29,7 @@ from app.core.errors import (
     ProviderError,
     RateLimitedError,
     ServerError,
+    UnsupportedFieldError,
     install_error_handlers,
 )
 from app.core.logging import (
@@ -45,6 +47,11 @@ EXPECTED_REGISTRY: dict[str, tuple[str, int]] = {
     "PermissionDeniedError": ("permission_denied", 403),
     "NotFoundError": ("not_found", 404),
     "ConflictError": ("conflict", 409),
+    # T5.2a: a valid field this build cannot act on (§7 attachments). It shares 422
+    # with the framework-synthesized `validation_failed` — legal, because the rule is
+    # one *code* per status, not one status per code — and the distinct code is what
+    # tells a client "drop the field" from "your body was malformed".
+    "UnsupportedFieldError": ("unsupported_field", 422),
     "RateLimitedError": ("rate_limited", 429),
     "ServerError": ("server_error", 500),
     "ProviderError": ("provider_error", 502),
@@ -77,6 +84,12 @@ def test_error_codes_are_unique() -> None:
 
 def test_hierarchy_shape() -> None:
     """4xx and 5xx hang off their own intermediate, both under AppError."""
+    assert issubclass(UnsupportedFieldError, ClientError)
+    assert (UnsupportedFieldError.code, UnsupportedFieldError.http_status) == (
+        "unsupported_field",
+        422,
+    )
+    assert UnsupportedFieldError.code != VALIDATION_FAILED_CODE
     assert issubclass(InvalidRequestError, ClientError)
     assert issubclass(NotFoundError, ClientError)
     assert issubclass(ProviderError, ServerError)

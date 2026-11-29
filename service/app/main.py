@@ -55,6 +55,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
 
+from app.agent.assembly import ProviderClients, RunAssembler
 from app.agent.runner import RunManager
 from app.agent.sse import EventHub
 from app.api.auth import build_router as build_auth_router
@@ -72,9 +73,12 @@ from app.core.logging import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import RateLimiter
 from app.db.audit import AuditAction, AuditRepo
 from app.db.event_log import EventLogRepo
+from app.db.messages import MessageRepo
 from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
 from app.db.sqlite import SqliteDatabase
+from app.db.threads import ThreadRepo
+from app.db.usage import UsageRepo
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -118,6 +122,15 @@ class Runtime:
     #: `RunEventBus`, so a supervisor-stamped terminal state reaches a watching
     #: client without the runner knowing a client exists.
     events: EventHub
+    #: Model clients by config generation (T5.2a). Reference-counted rather than
+    #: process-singleton, because the provider credentials live in the snapshot: a
+    #: rotated key must apply to new runs on the next SIGHUP without a restart, and
+    #: must not be swapped out from under a run that is mid-stream (ADR-011).
+    clients: ProviderClients
+    #: The one caller of `runner.start()`: thread lookup, idempotent replay, the
+    #: per-thread concurrency guard, the run row, the user message, history, then
+    #: supervision (T5.2a). The routes in T5.2b call `submit()`.
+    assembler: RunAssembler
 
 
 async def build_runtime(
@@ -203,8 +216,20 @@ async def build_runtime(
     #    and not used yet.
     event_repo = EventLogRepo(db)
     runs = RunRepo(db)
+    messages = MessageRepo(db)
     events = EventHub(event_repo, runs=runs)
     runner = RunManager(runs, events=events)
+    clients = ProviderClients()
+    assembler = RunAssembler(
+        store,
+        threads=ThreadRepo(db),
+        runs=runs,
+        messages=messages,
+        usage=UsageRepo(db),
+        hub=events,
+        runner=runner,
+        clients=clients,
+    )
     return Runtime(
         env=env,
         db=db,
@@ -215,6 +240,8 @@ async def build_runtime(
         reloader=reloader,
         runner=runner,
         events=events,
+        clients=clients,
+        assembler=assembler,
     )
 
 
@@ -307,11 +334,13 @@ def _lifespan(
         finally:
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
-            # End live SSE streams before the DB goes away: a reader woken after
-            # `db.close()` would fail on a replay read it cannot answer, whereas
-            # closing the hub ends the stream, which a client treats as a
-            # reconnect (and after a restart, that is the truth).
+            # Order: settle per-run cleanup (a recorder's last flush must beat the
+            # DB close), then end live streams, then release every model client.
+            # T13.5's policy will insert `runner.drain()` ahead of all three; until
+            # then a run interrupted by shutdown is the next boot's reclaim case.
+            await runtime.assembler.settle()
             await runtime.events.close()
+            await runtime.clients.aclose()
             # TODO(T13.5): `runtime.runner.drain()` before closing the DB once
             # runs are actually started here (T5.2) — the mechanism is landed,
             # the shutdown *policy* (how long to wait, what a drained run means)

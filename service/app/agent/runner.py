@@ -149,18 +149,22 @@ class TerminalBy(StrEnum):
     """Who recorded the terminal state — the audit vocabulary that makes the
     crash path greppable without parsing log lines.
 
-    ``LOOP`` is the normal case, the other three each mean a writer upstream did
-    not finish its job, and ``RECORDED_ELSEWHERE`` is the reassuring one: this
-    layer was asked to record a state and found the row already terminal, so it
-    wrote nothing. It is *not* ``LOOP``, because the writer may have been an
-    earlier process's sweep — which is a fact an operator reading a crash log
-    needs.
+    ``LOOP`` is the normal case, the middle three each mean a writer upstream did
+    not finish its job, ``ASSEMBLY`` means a run row was created and never got a
+    task at all (:meth:`app.agent.assembly.RunAssembler.submit` retires it there,
+    because "the supervisor refused to start it" is a fact the request already
+    knows and must not wait for the next boot to state), and
+    ``RECORDED_ELSEWHERE`` is the reassuring one: this layer was asked to record a
+    state and found the row already terminal, so it wrote nothing. It is *not*
+    ``LOOP``, because the writer may have been an earlier process's sweep — which is
+    a fact an operator reading a crash log needs.
     """
 
     LOOP = "loop"
     CANCEL = "supervisor_cancel"
     CRASH = "supervisor_crash"
     SWEEP = "supervisor_sweep"
+    ASSEMBLY = "assembly_refused"
     RECORDED_ELSEWHERE = "recorded_elsewhere"
 
 
@@ -651,6 +655,40 @@ class RunManager:
             still_live=tuple(still_live),
             unrecorded=tuple(unrecorded),
             reports=tuple(reports),
+        )
+
+    async def retire(
+        self,
+        identity: RunTarget,
+        *,
+        status: RunOutcome = RunOutcome.FAILED,
+        error_code: str,
+    ) -> RunReport:
+        """Record a terminal state for a run that will never have a task here.
+
+        The one caller is :meth:`app.agent.assembly.RunAssembler.submit`: a run row
+        is written before supervision can be refused (the user message has to carry
+        the ``run_id`` §7's idempotent replay answers with), so a refusal leaves a
+        row nobody supervises — and a ``pending`` row is the false live state
+        invariant #4 forbids. Waiting for the next boot's
+        :meth:`reclaim_dangling` would be the wrong remedy for a fact this process
+        already knows.
+
+        This is :meth:`_record` and nothing more, deliberately: the absorbing rule
+        (a row that already reached a terminal state is not rewritten and not
+        re-reported), the shielded write, and the terminal event only when this call
+        is the one that wrote it. The report carries the row's own values, so a
+        caller can tell "recorded" from "someone else had already recorded it".
+        ``params_json`` is untouched — that is the loop's audit snapshot, not this
+        layer's; the audit lives in ``error_code`` and the event's
+        ``terminal_by`` note.
+        """
+        if identity.run_id in self._live:
+            raise ConflictError(
+                f"run {identity.run_id} is supervised here; it retires itself"
+            )
+        return await self._record(
+            identity, status, TerminalBy.ASSEMBLY, error_code=error_code
         )
 
     # —— boot 对账 ——

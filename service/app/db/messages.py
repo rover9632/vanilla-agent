@@ -230,6 +230,39 @@ class MessageRepo:
 
         return await self._db.read(op)
 
+    async def find_by_client_msg_id(
+        self, principal: Principal, thread_id: EntityId, client_msg_id: str
+    ) -> Message | None:
+        """The message an earlier submit stored under this client id (§7's
+        idempotent replay, T5.2a).
+
+        Parts are deliberately not loaded: a replay answer needs ``run_id`` and
+        nothing else, and paying a part scan to say "that was already submitted"
+        would make the retry path more expensive than the one it replaces. The
+        predicate runs through the thread's owner, so a foreign thread is *not
+        found* — the same answer as no message (§8.2).
+
+        This read is a fast path, not the arbiter: ``append`` resolves a genuine
+        collision inside its own write transaction (one writer, T2.1), and the
+        unique index ``idx_message_client_msg`` is the constraint that makes that
+        guarantee outlast this process.
+        """
+        if not client_msg_id or not client_msg_id.strip():
+            raise ValueError("client_msg_id must be non-empty for a lookup")
+        tid = as_entity_id(thread_id)
+        user_id = principal.user_id
+
+        def op(conn) -> Message | None:
+            row = conn.execute(
+                f"SELECT m.{_MESSAGE_COLUMNS.replace(', ', ', m.')} FROM message m"
+                " JOIN thread t ON t.id = m.thread_id"
+                " WHERE m.thread_id = ? AND m.client_msg_id = ? AND t.user_id = ?",
+                (tid, client_msg_id, user_id),
+            ).fetchone()
+            return _message(row) if row is not None else None
+
+        return await self._db.read(op)
+
     async def get(
         self, principal: Principal, thread_id: EntityId, message_id: EntityId
     ) -> Message | None:

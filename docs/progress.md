@@ -61,6 +61,7 @@
   **全仓唯一没有 principal 的库写**是 `reclaim_active`（先例 `AuditRepo.record(principal=None)`）：一条事务的 compare-and-set（`UPDATE … WHERE status IN RUN_ACTIVE`，被抢先终态的行既不改也不返回），本进程在跑的 run 按 id 排除；事件按各行**自己的 user** 追加；有用例扫 `app/api/**` 钉死它不可从 HTTP 到达。
   42 用例、`runner.py` 与 `db/runs.py` **100%**、全套 **1201 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。**M4 收官**；验证细节见 §2 T4.5 行。
 - **2026-11-29 r3.34 / T5.1 ✅**：`app/agent/sse.py` + `agent/events.py` 的 `Event` 信封 + `runner.py` 删 `EventLogBus` + `main.py` 改接 hub —— **SSE 是 `event_log` 的视图**：`EventHub` 只传**唤醒**，帧一律由读者按自己的 cursor 从库里读 ⇒ 在线送达的每一帧都先是一行已提交的记录（live ⊆ durable 是结构事实而非纪律），慢客户端没有 per-client 队列可丢、写者物理上无法等待读者，而 live 与 replay 走同一个循环（"流上与重放必须一致"不再是两条要分别守的承诺）。四条实现口径（delta 批量 / shape 事件即时 flush、supervisor 终态经该 run 的 recorder 落库以保证排在自家 delta 之后、流结束条件取自生产者事件序而非计时器、§8.6 redaction 单点在 append 前）见 §4。接手 T4.5 两条：① hub 顶上 `RunEventBus` 接缝并删除只落库的 `EventLogBus`（协议未动 ⇒ runner 发布点零改动，`main.py`/lifespan 改接）；② aborted 气泡规则**按开工前确认仍归 reducer**（T5.4 `web/lib/reduce.ts`），本层交付其前提并用测试内参考 fold 钉住两路一致。36 用例、`sse.py` 99%（唯一未覆盖行是一处防御分支）、八条变异自证各自让对应用例失败、全套 **1242 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。验证细节见 §2 T5.1 行。
+- **2026-11-29 r3.36 / T5.2a ✅**：`app/agent/assembly.py` + `RunRepo.active_for` + `MessageRepo.find_by_client_msg_id` + `core/errors` 新增 `UnsupportedFieldError(422/unsupported_field)` + `RunManager.retire`/`TerminalBy.ASSEMBLY` + `main.py` 装配 —— **全仓第一处真的 `start()`**：`RunAssembler.submit` 是「建 run 行 → 落 message → 起 run」的唯一顺序，八步顺序写进 §4；`ProviderClients` 按**配置代际引用计数**持有 `ModelClient`（凭据在快照里 ⇒ 改 key 后 SIGHUP 即对新 run 生效、在跑的 run 继续用它出生那代，归零才 `aclose` —— 于是 ADR-011「reload 不中断在跑的 run」是结构事实而不是「保留 N 代」的启发式）。四条决定由用户选定（代际持有／同 thread 有 active run ⇒ 409／`attachments` 保留字段但非空即 422／三片逐片确认）。26 + 2 用例、九条变异自证、全套 **1270 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2a 行。
 - **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 入口切片提前落地 🔵**（服务可启动、已调通既有 API）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——**T5.1 ✅（M5 开工）**（SSE 流门面，见上一行），下一项 **T5.2 剩余路由**（threads/messages/runs/stream，把 `RunManager.start()` 接上真实调用方）；开放问题见 §13.2。
 
 
@@ -432,6 +433,62 @@
   **`EventHub.close()` 先 flush 在册 recorder 再关流** —— 那是最后一次保证能写库的时刻。
   连带清掉两处因本次改动而变陈旧的叙述：`docs/architecture.md` 仍把 `EventLogBus` 写成现行实现、
   `app/main.py` 的装配注释仍说 fan-out「将来」换进同一接缝。
+
+- **2026-11-29 T5.2a ✅ —— `app/agent/assembly.py`：ProviderClients + RunAssembler（第一处真的 `start()`）**
+
+  **四条决定开工前由用户选定**（不是实现中途改口）：**(a) provider client 按快照代际持有** ——
+  plan T4.2 的移交语写的是「lifespan 里建一次并共享」，而不变量#6 说「reload 只影响新 run」：
+  provider 的 `api_key`/`base_url` 就在快照里，两者在「改了 key 后 SIGHUP」这个场景下互相矛盾。
+  选定代际持有 ⇒ §5 的卖点对凭据同样成立。（具体机制比当初描述更强一档：不是「保留当前+上一代」的
+  启发式而是**引用计数**，于是"在跑的 run 被换掉 client"这件事没有窗口可寻；已回写 ADR-011。）
+  **(b) 同 thread 已有 active run ⇒ 409**（`/steer` 属 M8，per-user 配额属 T13.4，三件事不重叠）；
+  **(c) `attachments` 留在请求 schema 但非空即 422**（T5.3 生成的客户端类型第一天就是最终形状；
+  「收下但丢掉」会让库里那条消息与用户发出去的东西不一致）；**(d) T5.2 剩余拆 a/b/c 三片逐片确认**。
+
+  **顺序即契约（八步，§4 有完整清单）**，三处顺序是被具体失败逼出来的：
+  · **幂等重放的读必须在并发闸之前** —— 顺序反了就是"你这次提交被你自己上一次提交挡住了"的自指 409，
+    而双击/超时重试恰恰最常发生在前一个 run 还在跑的时候（变异自证：交换两步 → 两条用例红）。
+  · **history 的读与"读不下就拒"必须在建行之前** —— 过长 thread 是客户端可见的条件（compaction 属 T13.x），
+    先建行再退它，等于在 run 列表里留一条用来解释拒绝的行；本层的 `_retire` 只在"行已经存在"的两种情形里用
+    （start 被拒、竞速失败）。
+  · **run 行的 `model`/`config_version` 取自同一个 `ContextBuilder.params`** —— 取 `settings.provider.model_name`
+    在单模型配置下与取解析值**完全同值**，于是一整类装配 bug 只在"thread 选了 allowed_models 里的另一个模型"
+    时才现形（这条用例就是为此写的：变异后症状正是 `failed/internal_error` + `exception_type=ValueError`，
+    即 loop 的 `_require_consistent` 拒了行与快照不同代）。
+
+  **写面的形状**：`MessageRepo.find_by_client_msg_id` 是**快路**而非仲裁者 —— 所有写都走单写者连接（T2.1），
+  `append` 的"读-后-插"在同一事务里不可能被并发插队，真正的约束是 `idx_message_client_msg` 唯一索引；
+  因此竞速的输家走的是 `append` 回 `created=False` 这条分支（测试用 `TooBlind`/`RaceLost` 两个双具把两次前置读
+  按并发时序作答，其余全走真库）。输家的行落 `cancelled` + `error_code='duplicate_client_msg_id'`：
+  **不是 `internal_error`**（那会把客户端的双击写成我们的 bug），也不是"留在 pending 等下次开机回收"
+  （本机已知的事实不该等重启再说一遍）。为此 T4.5 补了 `RunManager.retire()` —— 它就是 `_record`，
+  吸收态、shield 写、只在真的写了行时发终态事件，一行都不重复实现，另加 `TerminalBy.ASSEMBLY`。
+
+  **资源归还与 run 同生死**：`ClientLease` 挂在 `RunHandle.task` 的 done-callback 上（§7 的 202 不 await run，
+  所以任何"等 run 结束再归还"的写法都会把请求挂住），回调里只 `create_task` 调度、不 await ——
+  与 runner 自己的孤儿兜底 finalizer 同形。两处 `settle()`（assembler / clients）存在的理由是同一个**时序坑**：
+  done-callback 是被调度而非已运行，不先让出一轮 loop 就会「settle 完 → 回调才创建清理任务 → 库已关 →
+  最后一次 flush 撞 closed database」。`release()` 幂等，且**按对象身份**回收（同版本重建后的新 client
+  不会被上一代的陈旧 lease 扣掉引用）。客户端没有 `aclose`（`ScriptedModelClient` 就不持有连接）⇒ 直接丢；
+  `aclose` 抛错只记日志，不挡下一代池的释放。
+
+  **HTTP 侧的形状（留给 b/c 的接口）**：`core/errors` 新增 `UnsupportedFieldError`（422 / `unsupported_field`）
+  —— 与框架合成的 `validation_failed` 共用状态、各占一个 code，正是"一 code 一状态"那条不变量的合法一侧；
+  注册表守卫用例已同步。`ContextError`（刻意是 `ValueError`，`core.errors` 是封闭注册表）在**装配层**翻译成
+  `InvalidRequestError` + `details.context_code`，`POST /threads` 与 `POST /messages` 因此共用同一份映射。
+  `submit()` 对 start 被拒的回答是 **202 + 一个可 stream 的 run_id**（行已记终态、`error` 事件已发）而不是 500：
+  异常进日志当证据，行与流当记录 —— 复述 T4.5 那句"行是记录、异常是证据"。
+
+  **验证**：`tests/unit/test_agent_assembly.py` 26 用例 + `test_db_repos.py` 2 条新库读用例；真 SQLite、真 loop、
+  真 supervisor、真 hub，只有 provider 是假的。parked run 一律用 `ScriptedTurn(hang_after=1)`（唯一能让
+  "run 正在跑"成为确定事实的手法），测试侧把 `finish`（等自然终态）与 `stop`（经 supervisor 取消）**分成两个 helper** ——
+  合成为一个就会写出"自己取消完再断言它成功"那种假过的用例（实测踩过并改掉）。九条变异自证：
+  每次新建池、归零不关、忽略代际键、闸在重放之前、行取 provider 缺省、start 被拒不退行、竞速不退行、
+  去掉 attachments 闸、history 移到建行之后 —— 各自让对应用例红。全套 **1270 passed + 1 deselected(live)**，
+  `make lint`（ruff / format / pyright 0 error）、`config-check`（0 error，2 条既有 warning）全绿，隐私 grep 干净。
+  **移交 b/c**：路由只需 `assembler.submit(...)`（202 + `{run_id, replayed}`）、`hub.stream(...)`（c 片）、
+  `runner.cancel(...)`（已就位）；`Runtime` 已带 `assembler`/`clients`，lifespan 收尾顺序为
+  `assembler.settle() → events.close() → clients.aclose() → db.close()`（T13.5 在其前面插 `runner.drain()`）。
   八条变异自证：**断开 recorder 路由** → 搁浅/乱序用例红、**去掉写侧 redaction** → 秘密上 wire 用例红、
   **在终态帧掐流** → 四条 §7/error 相关用例红、**从不按边界 flush** → 三条红、
   **丢弃 `EventBatcher.append` 的 count-trigger 返回值**（边界事件恰好把批次写满时行落库了却不唤醒读者，

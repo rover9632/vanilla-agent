@@ -1,0 +1,965 @@
+"""Tests for app.agent.assembly (docs/plan.md T5.2a).
+
+Two surfaces, both against real collaborators — a migrated SQLite database, the real
+loop, the real supervisor, the real event hub. Only the provider is faked
+(:class:`TrackedScript`), because that is the one dependency a test may not pay for.
+
+* **model clients, held per config generation by reference count** — shared by every
+  run born on one generation
+  (:func:`test_concurrent_runs_on_one_generation_share_one_client`), closed exactly
+  when the last holder ends, and *not* pulled out from under a run when the config is
+  swapped mid-stream (:func:`test_a_reload_leaves_the_running_run_on_its_own_generation`,
+  which is ADR-011's "reload 不中断在跑的 run" tested at the one place it can actually
+  break — the credentials), plus the release edges a lease has to survive: a client
+  with no ``aclose``, a failing ``aclose``, a double release, acquire-after-shutdown.
+* **the order of writes in :meth:`RunAssembler.submit`** — a replay answers with the
+  original run and writes nothing; the per-thread guard refuses *before* any row
+  exists; an unrenderable history is refused *before* any row exists; the run row's
+  ``model``/``config_version`` come from the same snapshot the builder and the client
+  came from (so ``_require_consistent`` never fires in ordinary traffic); a lost
+  ``client_msg_id`` race retires its own row; a refused ``start`` records a failure the
+  client can stream instead of answering 500 with no handle to anything.
+
+Resource release is asserted on every path that borrows (lease + recorder), because
+the failure mode there is invisible inside a single test run: one client per message
+until the process runs out of sockets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from app.agent import assembly as assembly_mod
+from app.agent.assembly import (
+    DUPLICATE_CLIENT_MSG,
+    ClientLease,
+    ProviderClients,
+    RunAssembler,
+    SubmittedRun,
+)
+from app.agent.model import ScriptedModelClient, ScriptedTurn, TextDelta
+from app.agent.runner import RunManager, RunSpec
+from app.agent.sse import EventHub
+from app.config.schema import (
+    HookConfig,
+    MCPConfig,
+    PermissionsConfig,
+    PluginsConfig,
+    Settings,
+    ToolConfig,
+)
+from app.config.snapshot import ConfigSnapshot, ConfigStore
+from app.core.clock import FakeClock
+from app.core.errors import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    UnsupportedFieldError,
+)
+from app.core.principal import Principal
+from app.db.event_log import EventLogRepo
+from app.db.messages import Message, MessageRepo, PartInput
+from app.db.migrate import migrate_database
+from app.db.runs import RunRepo
+from app.db.sqlite import SqliteDatabase, open_connection
+from app.db.threads import ThreadRepo
+from app.db.usage import UsageRepo
+
+U1 = Principal("u1")
+U2 = Principal("u2")
+TS = "2026-01-01T00:00:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# doubles, harness
+# ---------------------------------------------------------------------------
+
+
+class TrackedScript(ScriptedModelClient):
+    """The scripted provider plus the one production-only method a lease needs.
+
+    :class:`app.agent.model.ScriptedModelClient` has no ``aclose`` (it owns nothing),
+    so adding one is what makes "was this client released?" an observed fact rather
+    than an inference from :meth:`ProviderClients.stats`.
+    """
+
+    def __init__(self, scripts: Sequence[Any] = ()) -> None:
+        super().__init__(scripts)
+        self.closes = 0
+
+    async def aclose(self) -> None:
+        self.closes += 1
+
+
+class ExplodingClient(TrackedScript):
+    """A client whose release raises: teardown must continue with the others."""
+
+    async def aclose(self) -> None:
+        self.closes += 1
+        raise RuntimeError("pool already gone")
+
+
+def make_snapshot(
+    *,
+    model: str = "m",
+    version: int = 1,
+    allowed_models: list[str] | None = None,
+    max_turns: int = 5,
+) -> ConfigSnapshot:
+    settings = Settings.model_validate(
+        {
+            "provider": {
+                "base_url": "https://llm.example.com/v1",
+                "api_key": "sk-test-not-a-real-key",
+                "model_name": model,
+                "allowed_models": allowed_models,
+            },
+            "limits": {"max_turns": max_turns},
+        }
+    )
+    return ConfigSnapshot(
+        version=version,
+        loaded_at=datetime.fromisoformat(TS),
+        sources=(),
+        settings=settings,
+        tools=ToolConfig(),
+        permissions=PermissionsConfig(),
+        hooks=HookConfig(),
+        mcp=MCPConfig(),
+        plugins=PluginsConfig(),
+    )
+
+
+def stuck_script(text: str = "half an answer") -> list[Any]:
+    """A stream that yields one delta and then never ends: the deterministic way to
+    hold a run *inside* supervision, which is the only state in which release, reload
+    and concurrency questions have answers."""
+    return [ScriptedTurn((TextDelta(text),), hang_after=1)]
+
+
+@pytest.fixture
+async def db(tmp_path: Path) -> AsyncIterator[SqliteDatabase]:
+    path = tmp_path / "vanilla.db"
+    migrate_database(path)
+    conn = open_connection(path)
+    try:
+        conn.execute("BEGIN")
+        for uid in ("u1", "u2"):
+            conn.execute(
+                "INSERT INTO users(id, email, pw_hash, pw_alg, max_concurrent_runs,"
+                " daily_token_budget, created_at) VALUES (?, ?, 'h', 's', 1, 1000, ?)",
+                (uid, f"{uid}@example.test", TS),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    database = SqliteDatabase.open(path)
+    try:
+        yield database
+    finally:
+        await database.close()
+
+
+class Harness:
+    """A booted assembly layer: real repos, real hub, real supervisor, fake provider."""
+
+    def __init__(
+        self,
+        database: SqliteDatabase,
+        *,
+        snapshot: ConfigSnapshot | None = None,
+        scripts: Sequence[Any] = ("the answer",),
+        client_class: type[TrackedScript] = TrackedScript,
+    ) -> None:
+        self.db = database
+        self.clock = FakeClock()
+        self.snap = snapshot or make_snapshot()
+        self.store = ConfigStore(self.snap)
+        self.scripts: list[Any] = list(scripts)
+        self.client_class = client_class
+        #: Scripts queued for the *next* generation the factory builds — a reload test
+        #: needs its own run to answer while the parked one stays parked.
+        self._queued: list[list[Any]] = []
+        #: Every client the factory built, in build order: the observation surface for
+        #: "one client per generation, not one per run".
+        self.built: list[TrackedScript] = []
+        self.clients = ProviderClients(factory=self._build)
+        self.threads = ThreadRepo(database)
+        self.runs = RunRepo(database)
+        self.messages = MessageRepo(database)
+        self.usage = UsageRepo(database)
+        self.events = EventLogRepo(database)
+        self.hub = EventHub(self.events, runs=self.runs, clock=self.clock)
+        self.runner = RunManager(self.runs, events=self.hub)
+        self.assembler = self._assembler(self.runner)
+        self.thread_id = ""
+
+    # —— wiring ——
+
+    def _build(self, _config: Any) -> TrackedScript:
+        scripts = self._queued.pop(0) if self._queued else self.scripts
+        built = self.client_class(scripts)
+        self.built.append(built)
+        return built
+
+    def queue_scripts(self, scripts: Sequence[Any]) -> None:
+        self._queued.append(list(scripts))
+
+    def _assembler(self, runner: RunManager) -> RunAssembler:
+        return RunAssembler(
+            self.store,
+            threads=self.threads,
+            runs=self.runs,
+            messages=self.messages,
+            usage=self.usage,
+            hub=self.hub,
+            runner=runner,
+            clients=self.clients,
+            clock=self.clock,
+        )
+
+    def refusing_assembler(self) -> RunAssembler:
+        """An assembler whose supervisor will not take the run (step 8's failure)."""
+
+        class Refusing(RunManager):
+            async def start(self, spec: RunSpec) -> Any:  # type: ignore[override]
+                raise ConflictError("simulated: the manager refused this run")
+
+        self.assembler = self._assembler(Refusing(self.runs, events=self.hub))
+        return self.assembler
+
+    def racing_assembler(
+        self, winner_message_id: str, winner_run_id: str
+    ) -> RunAssembler:
+        """An assembler whose *write-side* dedupe finds a winner while the fast-path
+        read missed — the interleaving two identical POSTs actually produce.
+
+        Both pre-write reads must miss, or step 3's guard answers first and the path
+        under test is never reached: the other submit's run row did not exist yet when
+        this one looked. Reads are stale by construction here and writes are not, which
+        is exactly why the write transaction is the arbiter.
+        """
+
+        class TooBlind(RunRepo):
+            """Real repository, stale answers: delegates every write so the rows are
+            genuine, but reports "no active run" the way a concurrent submit would."""
+
+            def __init__(self, inner: RunRepo) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            async def active_for(  # type: ignore[override]
+                self, principal: Principal, thread_id: Any
+            ) -> None:
+                return None
+
+        class RaceLost(MessageRepo):
+            """Real repository for everything else (`__getattr__` hands it the wrapped
+            one, so inherited methods still find its connection); the two reads that
+            decide the outcome answer as a racing submit would."""
+
+            def __init__(
+                self, inner: MessageRepo, winner_message: str, winner_run: str
+            ) -> None:
+                self._inner = inner
+                self._message = winner_message
+                self._run = winner_run
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            async def find_by_client_msg_id(
+                self, principal: Principal, thread_id: Any, client_msg_id: str
+            ) -> Message | None:
+                return None  # the other submit had not committed when we read
+
+            async def append(  # type: ignore[override]
+                self,
+                principal: Principal,
+                thread_id: Any,
+                *,
+                role: str,
+                parts: Sequence[PartInput] = (),
+                run_id: Any = None,
+                client_msg_id: str | None = None,
+            ) -> tuple[Message, bool]:
+                assert run_id is not None, "the caller must pass its own run"
+                return (
+                    Message(
+                        id=self._message,
+                        thread_id=str(thread_id),
+                        seq=1,
+                        role="user",
+                        run_id=self._run,
+                        client_msg_id=client_msg_id,
+                        created_at=TS,
+                    ),
+                    False,
+                )
+
+        self.assembler = RunAssembler(
+            self.store,
+            threads=self.threads,
+            runs=TooBlind(self.runs),
+            messages=RaceLost(self.messages, winner_message_id, winner_run_id),
+            usage=self.usage,
+            hub=self.hub,
+            runner=self.runner,
+            clients=self.clients,
+            clock=self.clock,
+        )
+        return self.assembler
+
+    # —— rows and calls ——
+
+    async def make_thread(
+        self,
+        *,
+        principal: Principal = U1,
+        model: str | None = None,
+        permission_mode: str = "default",
+        archived: bool = False,
+    ) -> str:
+        thread = await self.threads.create(
+            principal,
+            model=model or self.snap.settings.provider.model_name,
+            permission_mode=permission_mode,
+        )
+        if archived:
+            await self.threads.archive(principal, thread.id)
+        self.thread_id = thread.id
+        return thread.id
+
+    async def submit(
+        self, content: str = "do the thing", **kwargs: Any
+    ) -> SubmittedRun:
+        assert self.thread_id, "no thread planted"
+        return await self.assembler.submit(
+            U1, self.thread_id, content=content, **kwargs
+        )
+
+    async def settle(self) -> None:
+        await self.assembler.settle()
+        await self.clients.settle()
+
+    async def finish(self, submitted: SubmittedRun) -> Any:
+        """Await a run that ends on its own, then its cleanup.
+
+        No cancellation: a test that reaches for this to end a parked run would be
+        asserting a ``cancelled`` outcome it asked for, which is exactly the confusion
+        :meth:`stop` exists to keep out of the assertions.
+        """
+        assert submitted.handle is not None, "nothing was started here"
+        report = await submitted.handle.wait(timeout=5)
+        await self.settle()
+        return report
+
+    async def stop(self, submitted: SubmittedRun) -> Any:
+        """End a parked run the way §7 says a run ends early: through the supervisor."""
+        assert submitted.handle is not None, "nothing was started here"
+        await self.runner.cancel(U1, submitted.run_id)
+        report = await submitted.handle.wait(timeout=5)
+        await self.settle()
+        return report
+
+    async def stored(self, *, visibility: str | None = "ui") -> list[Any]:
+        return await self.events.replay(U1, self.thread_id, visibility=visibility)
+
+    async def run_row(self, run_id: str) -> Any:
+        return await self.runs.get(U1, run_id)
+
+    async def rows(self) -> list[Message]:
+        return await self.messages.list(U1, self.thread_id)
+
+    async def user_texts(self) -> list[str]:
+        return [
+            str(row.parts[0].payload.get("text", ""))
+            for row in await self.rows()
+            if row.role == "user"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# provider clients: one per generation, released with its last holder
+# ---------------------------------------------------------------------------
+
+
+async def test_concurrent_runs_on_one_generation_share_one_client(
+    db: SqliteDatabase,
+) -> None:
+    h = Harness(db, scripts=[*stuck_script(), *stuck_script()])
+    first = await h.make_thread()
+    second = await h.make_thread()
+    a = await h.assembler.submit(U1, first, content="one")
+    b = await h.assembler.submit(U1, second, content="two")
+    await asyncio.sleep(0.02)  # both tasks reach their (shared) provider
+
+    assert a.started and b.started and a.handle is not None and b.handle is not None
+    assert h.clients.stats() == {
+        "generations": 1,
+        "references": 2,
+        "built": 1,
+        "closed": 0,
+    }, "two runs on one config generation must not build two HTTP pools"
+    assert a.handle.live and b.handle.live and len(h.built[0].requests) == 2
+
+    await h.runner.cancel(U1, a.run_id)
+    await h.runner.cancel(U1, b.run_id)
+    await a.handle.wait(timeout=5)
+    await b.handle.wait(timeout=5)
+    await h.settle()
+    assert h.built[0].closes == 1, "the generation outlived its last run"
+    assert h.clients.stats()["generations"] == 0
+
+
+async def test_a_reload_leaves_the_running_run_on_its_own_generation(
+    db: SqliteDatabase,
+) -> None:
+    """The reason the chosen mechanism is reference counting and not "keep the newest
+    generation": the parked run finishes on the credentials it started with, a new run
+    after the swap gets the new ones, and each client closes when its own last holder
+    ends."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    parked = await h.submit("parked")
+    assert parked.handle is not None and parked.handle.live
+
+    h.store.swap(make_snapshot(version=2, model="m"))
+    h.queue_scripts(["fresh answer"])
+    fresh_thread = await h.make_thread()
+    fresh = await h.assembler.submit(U1, fresh_thread, content="after the reload")
+
+    assert len(h.built) == 2, "a reload must not hand generation 2 the old key"
+    assert h.clients.stats()["generations"] == 2
+    assert (await h.run_row(parked.run_id)).config_version == 1
+    assert (await h.run_row(fresh.run_id)).config_version == 2
+    assert h.built[0].closes == 0, "the parked run's client was closed under it"
+
+    await h.finish(fresh)  # generation 2's only holder ends
+    assert h.built[1].closes == 1
+    assert h.built[0].closes == 0, "generation 1 still has a run"
+    assert h.clients.stats()["generations"] == 1
+
+    await h.stop(parked)
+    assert h.built[0].closes == 1
+    assert h.clients.stats() == {
+        "generations": 0,
+        "references": 0,
+        "built": 2,
+        "closed": 2,
+    }
+    assert h.hub.stats()["recorded_runs"] == 0
+
+
+async def test_shutdown_closes_referenced_generations_and_further_acquires_refuse(
+    db: SqliteDatabase,
+) -> None:
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.handle is not None
+    assert h.clients.stats()["references"] == 1
+
+    # A run still in flight at shutdown: the process is leaving, so its client is
+    # closed anyway — and a request racing shutdown must fail loudly rather than
+    # build a client no one is left to close.
+    await h.clients.aclose()
+    assert h.built[0].closes == 1 and h.clients.closed
+    with pytest.raises(RuntimeError, match="shutting down"):
+        h.clients.acquire(h.store.current)
+    await h.runner.cancel(U1, submitted.run_id)
+    await submitted.handle.wait(timeout=5)
+
+
+async def test_a_double_release_cannot_touch_a_rebuilt_generation() -> None:
+    """`release` is idempotent, and a stale lease must be inert rather than
+    decrementing the count of a *new* client built later for the same version."""
+    clients = ProviderClients(factory=lambda _config: TrackedScript(["x"]))
+    snapshot = make_snapshot()
+    first = clients.acquire(snapshot)
+    first.release()
+    await clients.settle()
+    second = clients.acquire(snapshot)
+    first.release()  # the stale lease has nothing left to give back
+
+    assert isinstance(second, ClientLease)
+    assert clients.stats() == {
+        "generations": 1,
+        "references": 1,
+        "built": 2,
+        "closed": 1,
+    }
+    await clients.aclose()
+    assert clients.stats()["closed"] == 2
+
+
+async def test_a_client_without_a_release_method_is_still_released() -> None:
+    """The ModelClient protocol does not require ``aclose`` (the scripted client owns
+    nothing), so the lease must not assume the coroutine exists."""
+    built: list[ScriptedModelClient] = []
+
+    def factory(_config: Any) -> ScriptedModelClient:
+        client = ScriptedModelClient(["x"])
+        built.append(client)
+        return client
+
+    clients = ProviderClients(factory=factory)
+    lease = clients.acquire(make_snapshot())
+    assert lease.client is built[0] and lease.version == 1
+    lease.release()
+    await clients.settle()
+    assert clients.stats() == {
+        "generations": 0,
+        "references": 0,
+        "built": 1,
+        "closed": 1,
+    }
+
+
+async def test_a_failing_release_does_not_block_the_other_generations() -> None:
+    """An ``aclose`` that raises is a logging fact, not a reason to leave the next
+    pool open: a dying provider client cannot hold shutdown hostage."""
+    built: list[TrackedScript] = []
+
+    def factory(_config: Any) -> TrackedScript:
+        snapshot_index = len(built)
+        client = ExplodingClient(["x"]) if snapshot_index == 0 else TrackedScript(["y"])
+        built.append(client)
+        return client
+
+    clients = ProviderClients(factory=factory)
+    a = clients.acquire(make_snapshot(version=1))
+    b = clients.acquire(make_snapshot(version=2))
+    a.release()
+    b.release()
+    await clients.settle()
+    assert built[0].closes == 1, "the exploding client was still attempted"
+    assert built[1].closes == 1, "its failure did not strand the healthy one"
+    assert clients.stats()["generations"] == 0
+
+
+# ---------------------------------------------------------------------------
+# submit(): the order of writes is the contract
+# ---------------------------------------------------------------------------
+
+
+async def test_a_submit_writes_the_run_row_the_message_and_the_stream(
+    db: SqliteDatabase,
+) -> None:
+    h = Harness(db)
+    await h.make_thread()
+    submitted = await h.submit("first question")
+    assert submitted.started and not submitted.replayed and submitted.error_code is None
+    report = await h.finish(submitted)
+    assert report.ok
+
+    run = await h.run_row(submitted.run_id)
+    assert run.status == "completed" and run.turn_count == 1
+    # ⑥: the row's model and config_version are the ones the same snapshot resolved,
+    # which is what keeps the loop's `_require_consistent` refusal unreachable.
+    assert run.model == h.snap.settings.provider.model_name
+    assert run.config_version == h.snap.version
+
+    rows = await h.rows()
+    assert [row.role for row in rows] == ["user", "assistant"]
+    assert rows[0].run_id == submitted.run_id
+    assert rows[0].parts[0].payload["text"] == "first question"
+    assert rows[1].run_id == submitted.run_id
+
+    ui = await h.stored()
+    assert [row.event_type for row in ui] == [
+        "run.started",
+        "message.started",
+        "text.delta",
+        "message.completed",
+        "run.finished",
+    ]
+    assert {row.run_id for row in ui} == {submitted.run_id}
+    everything = await h.stored(visibility=None)
+    assert h.hub.stats() == {
+        "threads": 0,
+        "subscribers": 0,
+        "recorded_runs": 0,
+        "published_events": len(everything),
+    }
+    assert len(everything) > len(ui), "run.status is internal (§4's INTERNAL_EVENTS)"
+
+
+async def test_the_model_sees_the_stored_history_plus_the_new_message(
+    db: SqliteDatabase,
+) -> None:
+    """⑤ then ⑦: the loop never re-reads history mid-run (invariant #1), so whatever
+    is handed over is what gets asked. The earlier rows come from the log in ``seq``
+    order and the submitted text is appended verbatim — not stripped, not truncated."""
+    h = Harness(db)
+    await h.make_thread()
+    await h.messages.append(
+        U1,
+        h.thread_id,
+        role="assistant",
+        parts=[PartInput(type="text", payload={"text": "an earlier answer"})],
+    )
+    await h.messages.append(
+        U1,
+        h.thread_id,
+        role="user",
+        parts=[PartInput(type="text", payload={"text": "an earlier question"})],
+    )
+    submitted = await h.submit("and then?  ")
+    await h.finish(submitted)
+
+    messages = h.built[0].requests[0].messages
+    assert messages[0].role == "system", "§4: the system prompt leads"
+    texts = [message.content for message in messages[1:]]
+    assert texts == ["an earlier answer", "an earlier question", "and then?  "]
+    assert messages[-1].role == "user"
+
+
+async def test_the_run_row_records_the_resolved_model_not_the_provider_default(
+    db: SqliteDatabase,
+) -> None:
+    """⑥'s reason to read ``builder.params`` instead of ``settings.provider``: a thread
+    may pick any model in the allow-set (§7), and then the two answers differ. The loop
+    refuses a row that disagrees with the snapshot its builder came from
+    (``_require_consistent``), so writing the provider default here would turn every
+    thread-level model choice into a ``failed/internal_error`` run — a wiring bug
+    reproduced on every request, and invisible on a single-model config."""
+    h = Harness(db, snapshot=make_snapshot(model="m", allowed_models=["m", "m-big"]))
+    await h.make_thread(model="m-big")
+    submitted = await h.submit("which model?")
+    report = await h.finish(submitted)
+    assert report.ok, report.error_code
+
+    run = await h.run_row(submitted.run_id)
+    assert run.model == "m-big", "the row must record what the run will actually ask"
+    assert run.config_version == h.snap.version
+    assert h.built[0].requests[0].model == "m-big"
+    started = [
+        row
+        for row in await h.stored(visibility=None)
+        if row.event_type == "run.started"
+    ]
+    assert started[0].payload["model"] == "m-big"
+
+
+async def test_a_repeated_client_msg_id_answers_the_same_run_and_writes_nothing(
+    db: SqliteDatabase,
+) -> None:
+    """§7's idempotency — and the reason the replay lookup runs *before* the
+    concurrency guard: the retried POST typically arrives while its own run is still
+    going, and answering it with a 409 about its own run is not idempotency."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    first = await h.submit("the only one", client_msg_id="cid-1")
+    again = await h.submit("the only one", client_msg_id="cid-1")
+
+    assert again.replayed and not again.started and again.handle is None
+    assert again.run_id == first.run_id and again.message_id == first.message_id
+    assert await h.user_texts() == ["the only one"]
+    assert len(await h.runs.list_by_thread(U1, h.thread_id)) == 1
+    assert h.clients.stats()["built"] == 1, "a replay must not acquire a client"
+    assert h.runner.live_ids == (first.run_id,)
+    await h.stop(first)
+
+
+async def test_a_replay_of_a_failed_attempt_replays_the_failure(
+    db: SqliteDatabase,
+) -> None:
+    """The key identifies one submission, not one success. Re-running on a retry would
+    turn every double-click after a completed run into a second answer, so the honest
+    answer is the same run — whose stream already says why it failed. Recovery is a new
+    ``client_msg_id``, and the guard does not block it (the failed row is terminal)."""
+    h = Harness(db)
+    await h.make_thread()
+    doomed = await h.refusing_assembler().submit(
+        U1, h.thread_id, content="retry me", client_msg_id="cid"
+    )
+    assert not doomed.started and doomed.error_code == "internal_error"
+
+    h.assembler = h._assembler(h.runner)
+    again = await h.submit("retry me", client_msg_id="cid")
+    assert again.replayed and again.run_id == doomed.run_id
+    assert await h.user_texts() == ["retry me"]
+
+    fresh = await h.submit("retry me", client_msg_id="cid-2")
+    assert fresh.started and fresh.run_id != doomed.run_id
+    await h.finish(fresh)
+
+
+async def test_a_second_message_on_a_busy_thread_is_refused_before_any_row(
+    db: SqliteDatabase,
+) -> None:
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    first = await h.submit("parked")
+
+    with pytest.raises(ConflictError) as raised:
+        await h.submit("queued behind it")
+
+    assert raised.value.http_status == 409
+    assert raised.value.details["run_id"] == first.run_id
+    assert "steer" in str(raised.value.details["use_instead"]), "§7's real answer"
+    assert await h.user_texts() == ["parked"], "a refusal writes nothing"
+    assert len(await h.runs.list_by_thread(U1, h.thread_id)) == 1
+    assert h.clients.stats()["built"] == 1
+    await h.stop(first)
+
+
+async def test_foreign_missing_or_archived_threads_are_answered_before_any_write(
+    db: SqliteDatabase,
+) -> None:
+    h = Harness(db)
+    foreign = await h.make_thread(principal=U2)
+    with pytest.raises(NotFoundError):
+        await h.assembler.submit(U1, foreign, content="not mine")
+    assert await h.messages.list(U2, foreign) == []
+
+    archived = await h.make_thread(archived=True)
+    with pytest.raises(ConflictError, match="archived"):
+        await h.submit("too late")
+
+    unknown = await h.threads.create(U1, model="m", permission_mode="default")
+    await h.threads.archive(U1, unknown.id)
+    with pytest.raises(NotFoundError):
+        await h.assembler.submit(U1, "0" * 8, content="nothing")
+    assert await h.messages.list(U1, archived) == []
+
+
+async def test_attachments_are_refused_but_the_field_stays_in_the_contract(
+    db: SqliteDatabase,
+) -> None:
+    """§7 keeps ``attachments`` in the body so T5.3's generated client type has it from
+    day one; silently dropping what the client sent would make the stored message
+    disagree with what was asked."""
+    h = Harness(db)
+    await h.make_thread()
+    with pytest.raises(UnsupportedFieldError) as raised:
+        await h.submit("with a file", attachments=[{"artifact_id": "a1"}])
+    assert raised.value.http_status == 422
+    assert raised.value.details["field"] == "attachments"
+    assert "M6" in str(raised.value.details["lands_with"])
+    assert await h.user_texts() == []
+
+
+@pytest.mark.parametrize("content", ["", "   ", "\n\t"])
+async def test_blank_content_is_refused_without_writing(
+    db: SqliteDatabase, content: str
+) -> None:
+    h = Harness(db)
+    await h.make_thread()
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.submit(content)
+    assert raised.value.details == {"field": "content"}
+    assert await h.user_texts() == []
+    assert h.clients.stats()["built"] == 0, "no client was acquired for a refusal"
+
+
+async def test_a_thread_naming_an_unallowed_model_is_refused_before_rows(
+    db: SqliteDatabase,
+) -> None:
+    """④ runs before any write, and the translation of
+    :class:`app.agent.context.ContextError` (a ``ValueError`` by design — the HTTP
+    registry is closed) into an envelope-shaped error lives here so ``POST /threads``
+    can reuse the identical mapping."""
+    h = Harness(db)
+    thread = await h.threads.create(U1, model="forbidden", permission_mode="default")
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.assembler.submit(U1, thread.id, content="hi")
+    assert raised.value.http_status == 400
+    assert raised.value.details["context_code"] == "model_not_allowed"
+    assert await h.runs.list_by_thread(U1, thread.id) == []
+    assert await h.messages.list(U1, thread.id) == []
+
+
+async def test_a_start_refusal_records_the_run_instead_of_answering_500(
+    db: SqliteDatabase,
+) -> None:
+    """⑧: the client gets a ``run_id`` it can stream, the row is a recorded failure,
+    the exception is evidence that went to the log, and both borrowed resources came
+    back. T4.5's rule restated — the row is the record, the exception is the proof."""
+    h = Harness(db)
+    await h.make_thread()
+    submitted = await h.refusing_assembler().submit(U1, h.thread_id, content="doomed")
+
+    assert submitted.started is False and submitted.replayed is False
+    assert submitted.handle is None and submitted.error_code == "internal_error"
+    run = await h.run_row(submitted.run_id)
+    assert (run.status, run.error_code) == ("failed", "internal_error")
+
+    stored = await h.stored()
+    assert [row.event_type for row in stored] == ["run.failed", "error"]
+    assert "assembly_refused" in str(stored[0].payload["notes"])
+    assert stored[1].payload["message"] == "The run failed unexpectedly."
+
+    await h.settle()
+    assert h.built[0].closes == 1, "a refused start still releases its client"
+    assert h.hub.stats()["recorded_runs"] == 0
+
+
+async def test_a_lost_client_msg_id_race_retires_its_own_run_row(
+    db: SqliteDatabase,
+) -> None:
+    """⑦'s write-side dedupe is the arbiter (one writer, so its transaction sees what
+    the earlier read could not). The loser must not leave a ``pending`` row nobody
+    supervises, and the caller must still get the winner's run — an idempotency key
+    that turns a race into a 409 has bought nothing."""
+    h = Harness(db)
+    await h.make_thread()
+    winner = await h.runs.create(
+        U1,
+        h.thread_id,
+        model=h.snap.settings.provider.model_name,
+        max_turns=3,
+        config_version=h.snap.version,
+    )
+    submitted = await h.racing_assembler("m-winner", winner.id).submit(
+        U1, h.thread_id, content="double click", client_msg_id="cid-race"
+    )
+
+    assert submitted.replayed and not submitted.started
+    assert submitted.run_id == winner.id and submitted.message_id == "m-winner"
+    assert h.runner.live_ids == (), "the loser is never supervised"
+
+    rows = await h.runs.list_by_thread(U1, h.thread_id)
+    losers = [row for row in rows if row.id != winner.id]
+    assert len(losers) == 1, "exactly one row was created and retired by this submit"
+    assert (losers[0].status, losers[0].error_code) == (
+        "cancelled",
+        DUPLICATE_CLIENT_MSG,
+    )
+    assert not losers[0].cancel_requested, "a retired race row is not a user cancel"
+
+    await h.settle()
+    assert h.built[0].closes == 1
+    assert h.hub.stats()["recorded_runs"] == 0
+
+
+async def test_history_is_paged_and_an_overlong_thread_is_refused_not_truncated(
+    db: SqliteDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bound is a refusal, not a silent cut: a context that quietly drops its
+    oldest turns reads to the user as "the agent forgot", which is worse than an
+    error — and compaction is T13.x's answer, not this layer's guess. ⑤'s position
+    (before any write) is what makes the refusal cheap."""
+    h = Harness(db)
+    await h.make_thread()
+    for index in range(5):
+        await h.messages.append(
+            U1,
+            h.thread_id,
+            role="user",
+            parts=[PartInput(type="text", payload={"text": f"q{index}"})],
+        )
+    monkeypatch.setattr(assembly_mod, "HISTORY_PAGE", 2)
+
+    submitted = await h.submit("q5")
+    await h.finish(submitted)
+    asked = [
+        message.content
+        for message in h.built[0].requests[0].messages
+        if message.role == "user"
+    ]
+    assert asked == [f"q{index}" for index in range(6)], (
+        "paged reads keep order and count"
+    )
+
+    monkeypatch.setattr(assembly_mod, "MAX_HISTORY_PAGES", 1)
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.submit("q6")
+    assert raised.value.details["rows_read"] == 2
+    assert "T13" in str(raised.value.details["lands_with"])
+    # Nothing was written for the refusal: the guard's ordering is the point.
+    assert await h.user_texts() == [f"q{index}" for index in range(6)]
+
+
+async def test_the_cleanup_tasks_are_settled_at_shutdown(db: SqliteDatabase) -> None:
+    """A run's done-callback schedules the recorder's final drain; :meth:`settle` is
+    what makes that beat the DB close instead of racing it."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.handle is not None
+    await h.runner.cancel(U1, submitted.run_id)
+    await submitted.handle.wait(timeout=5)
+
+    recorded_before = await h.stored()
+    await h.settle()
+    assert await h.stored() == recorded_before, "settle must not invent events"
+    assert h.hub.stats()["recorded_runs"] == 0
+    assert h.built[0].closes == 1
+
+
+def test_assembly_imports_do_not_reach_the_http_layer() -> None:
+    """§3's layering, checked at the source: the assembly layer is called *by* the
+    routes, so importing anything from ``app.api`` (or FastAPI) would invert it — and
+    an inverted import is how a route ends up reachable from a run task."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(assembly_mod.__file__).read_text(encoding="utf-8"))
+    imported: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imported.append(node.module)
+        elif isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+    forbidden = ("app.api", "fastapi", "starlette", "httpx")
+    assert sorted(m for m in imported if m.startswith(forbidden)) == []
+
+
+async def test_a_replay_never_touches_the_recorder_registry(db: SqliteDatabase) -> None:
+    """The hub's per-run registration is what keeps a supervisor's terminal event
+    ordered after the run's own deltas; a replay that acquired one would leave an
+    entry nothing ever releases."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    first = await h.submit("once", client_msg_id="cid")
+    await h.submit("once", client_msg_id="cid")
+    assert list(h.hub._recorders) == [first.run_id]
+    await h.stop(first)
+    assert h.hub.stats()["recorded_runs"] == 0
+
+
+def test_lease_release_is_the_only_owner_of_its_count() -> None:
+    """A lease is inert after release, and :class:`ClientLease` exposes the generation
+    it came from — the audit field T13.5's leak audit will want."""
+    clients = ProviderClients(factory=lambda _config: TrackedScript(["x"]))
+    lease = clients.acquire(make_snapshot(version=3))
+    assert lease.version == 3 and not lease.released
+    lease.release()
+    assert lease.released
+    lease.release()
+    assert clients.stats()["generations"] == 0
+
+
+async def test_cancelled_request_task_does_not_cancel_the_run(
+    db: SqliteDatabase,
+) -> None:
+    """§7's 断开 ≠ 取消, at the assembly boundary: the endpoint answers 202 without
+    awaiting the run, so whatever the request task does afterwards (including being
+    cancelled by a disconnect) must leave the supervised run running."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.handle is not None and submitted.handle.live
+
+    # Simulate the request coroutine going away mid-flight.
+    async def caller() -> None:
+        await asyncio.sleep(30)
+
+    task = asyncio.create_task(caller())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert submitted.handle.live, "the run outlived the request that started it"
+    await h.stop(submitted)

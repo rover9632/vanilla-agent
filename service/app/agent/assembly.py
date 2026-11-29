@@ -1,0 +1,744 @@
+"""Run assembly (docs/plan.md T5.2a) — the one place a run comes into being.
+
+T4.4's :func:`app.agent.loop.run_turns` is a procedure, T4.5's
+:class:`app.agent.runner.RunManager` owns its task, T5.1's
+:class:`app.agent.sse.EventHub` owns its events and T4.3's
+:class:`app.agent.context.ContextBuilder` owns its request. None of them can
+start: somebody has to decide the *order* in which rows are written, read the
+config generation the run will keep for its whole life, hand out a model client,
+and answer the two questions §7 asks of ``POST /threads/{id}/messages`` — "is this
+a duplicate?" and "may this thread take another run?". That is this module, and it
+is the only caller of :meth:`RunManager.start`.
+
+**Provider clients are held per config generation, by reference count**
+(:class:`ProviderClients`). The alternative — one client for the process, as T4.2's
+handoff note first wrote — makes a rotated ``api_key`` or a changed ``base_url``
+ineffective until a restart, which contradicts §5's whole selling point (edit the
+file, ``kill -HUP``, the change applies) and invariant #6's other half (a run holds
+the snapshot it was born with *and the credentials in it*). Building one client per
+run instead would pay a connection pool and a TLS handshake per message. Reference
+counting is the exact answer with no policy to guess: a generation's client is built
+on first use, shared by every run born on that generation, and closed the moment its
+last run ends — so a reload affects new runs and cannot touch an in-flight one,
+which is ADR-011's "不中断在跑的 run" as a structural property rather than a
+heuristic about how many generations to keep around.
+
+**Order of writes is the contract** (:meth:`RunAssembler.submit`), and each step
+exists because a specific failure is otherwise possible:
+
+1. *thread* — read it before anything else, so a foreign id costs no write and a
+   closed thread is refused before a row exists.
+2. *idempotent replay* — a message with this ``client_msg_id`` already carrying a
+   run is answered with that run and **no writes at all**. This runs before the
+   concurrency guard, or a legitimate retry arriving while its own run is still
+   going would get a 409 instead of its answer.
+3. *one conversation at a time* — a thread with an active run is refused (409).
+   Two runs writing one thread's history is a race with no arbiter: invariant #1 is
+   per-run, and §7's sanctioned way to add input to a live run is ``/steer`` (M8).
+   T13.4's ``max_concurrent_runs`` is a different gate (per-user budget, not
+   per-thread semantics) and does not replace this one.
+4. *context* — resolve the snapshot's model/mode/scalars before writing anything,
+   so a refusal here (model not allowed, mode not allowed) costs no rows.
+6. *run row* — created with exactly the ``model``/``config_version`` step 4
+   resolved, because :func:`app.agent.loop.run_turns` refuses a row that disagrees
+   with its builder's snapshot (``_require_consistent``). Writing them from two
+   sources is how that check gets triggered by ordinary traffic.
+7. *user message* — appended by the caller, with ``run_id`` and ``client_msg_id``.
+   :class:`app.db.messages.MessageRepo` resolves a collision inside its own write
+   transaction (one writer, T2.1), so the read in step 2 is a fast path and the
+   unique index is the arbiter: if ``created`` comes back ``False`` here, two
+   identical submits raced, the other one won, and *this* run row is retired
+   rather than left pending with no message.
+7. *history* — every message row of the thread, paged, rendered through
+   :func:`app.agent.context.render_history`, then the new user message appended. It is
+   read *before* any write (step 5) so a thread this build cannot render is refused
+   without leaving a run row behind, and it is appended rather than re-read because the
+   loop never re-reads history mid-run (invariant #1): what is handed over is exactly
+   what the model will see, including the message step 7 stored.
+8. *start* — then supervision owns the run. Steps 6–8 are this method's only
+   writes, and every refusal path before them leaves the thread exactly as it was. A refusal here is **not** raised to
+   the caller: the row is retired to a recorded failure with an ``error`` event and
+   the response still carries a ``run_id``, so a client that opens the stream sees
+   the reason instead of a 500 with no handle to anything. The exception itself is
+   logged — T4.5's rule, restated: the row is the record, the exception is the
+   evidence.
+
+What is deliberately not here: no budget or quota gating (T13.4 decides before a
+run row exists), no tool or skill injection (T6.1's projection and T9.2's
+``SkillIndex`` are the callers that fill those seams; until then a run has no
+tools), no ``/steer`` and no ``/compact`` (M8 and M13), and no HTTP — the routes
+that call this live in :mod:`app.api` and translate its errors into envelopes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final
+
+from app.agent.context import ContextBuilder, ContextError, ThreadParams, render_history
+from app.agent.loop import INTERNAL_ERROR, LoopDeps, RunOutcome, RunTarget
+from app.agent.model import ModelClient, ModelMessage
+from app.agent.openai_client import OpenAIModelClient
+from app.agent.runner import RunHandle, RunManager, RunSpec
+from app.agent.sse import EventHub
+from app.config.schema import ProviderConfig
+from app.config.snapshot import ConfigSnapshot, ConfigStore
+from app.core import clock as clock_mod
+from app.core.errors import (
+    ConflictError,
+    InvalidRequestError,
+    NotFoundError,
+    UnsupportedFieldError,
+)
+from app.core.logging import get_logger
+from app.core.principal import Principal
+from app.db.messages import Message, MessageRepo, PartInput
+from app.db.runs import Run, RunRepo
+from app.db.threads import Thread, ThreadRepo
+from app.db.usage import UsageRepo
+
+_logger = get_logger("vanilla.agent.assembly")
+
+#: The error code a run row gets when a duplicate ``client_msg_id`` beat it to the
+#: message. Recorded (never left ``pending``) because a row nobody will ever start
+#: is exactly what T4.5's boot sweep exists to clean up — and it is not an
+#: ``internal_error``, which would say "our bug" about a client's double-click.
+DUPLICATE_CLIENT_MSG: Final = "duplicate_client_msg_id"
+
+#: Rows per history page. :meth:`MessageRepo.list`'s default; paging rather than one
+#: unbounded read, because a thread's row count is unbounded by design.
+HISTORY_PAGE: Final = 200
+
+#: Safety bound on history paging. Nothing compacts yet (T13.x), so a thread with
+#: more messages than this is a request this milestone should refuse rather than a
+#: context it should silently truncate.
+MAX_HISTORY_PAGES: Final = 50
+
+#: What the model client factory takes: the snapshot's provider block.
+ClientFactory = Callable[[ProviderConfig], ModelClient]
+
+
+# ---------------------------------------------------------------------------
+# Provider clients, one per config generation
+# ---------------------------------------------------------------------------
+
+
+class ClientLease:
+    """One run's claim on its generation's :class:`ModelClient`.
+
+    Held by the assembler for the run's lifetime and released from the task's
+    done-callback, so the client outlives the run by exactly nothing.
+    :meth:`release` is idempotent on purpose: a run that ends while the process is
+    shutting down can be released twice (once by the callback, once by
+    :meth:`ProviderClients.aclose`) and must not decrement a second generation's
+    count for it.
+    """
+
+    __slots__ = ("_clients", "_released", "_version", "client")
+
+    def __init__(self, clients: ProviderClients, version: int, client: ModelClient):
+        self._clients = clients
+        self._version = version
+        self.client = client
+        self._released = False
+
+    @property
+    def version(self) -> int:
+        """The config generation this client was built from."""
+        return self._version
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._clients._release(self._version, self.client)
+
+
+class ProviderClients:
+    """Reference-counted :class:`ModelClient` instances, one per config generation.
+
+    ``factory`` is injectable so tests (and any future provider) hand it something
+    other than :class:`app.agent.openai_client.OpenAIModelClient` — the default, and
+    the only implementation today. A client without an ``aclose`` coroutine owns
+    nothing to release and is simply dropped; the protocol does not require one, and
+    :class:`app.agent.model.ScriptedModelClient` deliberately has none.
+    """
+
+    def __init__(self, factory: ClientFactory = OpenAIModelClient) -> None:
+        self._factory = factory
+        self._generations: dict[int, _Generation] = {}
+        self._retired: list[ModelClient] = []
+        self._closers: set[asyncio.Task[None]] = set()
+        self._closed = False
+        self._built = 0
+        self._closed_count = 0
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def stats(self) -> dict[str, int]:
+        """Generations alive, clients built, clients closed — the numbers that make
+        "a reload did not strand a client" observable instead of assumed."""
+        return {
+            "generations": len(self._generations),
+            "references": sum(gen.refs for gen in self._generations.values()),
+            "built": self._built,
+            "closed": self._closed_count,
+        }
+
+    def acquire(self, snapshot: ConfigSnapshot) -> ClientLease:
+        """Hand out the client for *snapshot*'s generation, building it if new."""
+        if self._closed:
+            raise RuntimeError(
+                "provider clients are closed; the process is shutting down"
+            )
+        version = snapshot.version
+        gen = self._generations.get(version)
+        if gen is None:
+            gen = _Generation(self._factory(snapshot.settings.provider))
+            self._generations[version] = gen
+            self._built += 1
+        gen.refs += 1
+        return ClientLease(self, version, gen.client)
+
+    def _release(self, version: int, client: ModelClient) -> None:
+        gen = self._generations.get(version)
+        if gen is None or gen.client is not client:
+            return  # already retired; nothing this lease owns
+        gen.refs -= 1
+        if gen.refs > 0:
+            return
+        self._generations.pop(version, None)
+        self._retire(client)
+
+    def _retire(self, client: ModelClient) -> None:
+        """Close a client nobody refers to any more.
+
+        Called from a task's done-callback, where awaiting is not an option, so the
+        close is scheduled as a tracked task (:meth:`aclose` waits for the
+        stragglers) — the same shape :mod:`app.agent.runner` uses for its orphan
+        sweeps, and for the same reason: a shutdown must not race an in-flight
+        release of a connection pool.
+        """
+        self._retired.append(client)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - releases happen on a live loop
+            return
+        task = loop.create_task(self._drain_retired(), name="provider-clients:close")
+        self._closers.add(task)
+        task.add_done_callback(self._closers.discard)
+
+    async def _drain_retired(self) -> None:
+        while self._retired:
+            client = self._retired.pop(0)
+            closer = getattr(client, "aclose", None)
+            if closer is None:
+                self._closed_count += 1
+                continue
+            try:
+                await closer()
+                self._closed_count += 1
+            except Exception as exc:  # deliberately blind: teardown, see the module
+                _logger.warning(
+                    "a model client could not be released",
+                    exc_info=exc,
+                    extra={"error_type": type(exc).__name__},
+                )
+
+    async def settle(self) -> None:
+        """Await the closes that a released lease scheduled.
+
+        Shutdown uses :meth:`aclose`; this is the narrower question a test (or a
+        future health surface) asks: "is everything that should be closed actually
+        closed, right now, with the process still running?" Without it the only way
+        to observe a per-generation close is to tear the whole thing down, which is
+        a different fact.
+        """
+        # A finished task's done-callbacks are scheduled, not run: yield once before
+        # deciding there is nothing to wait for, or a caller can "settle" a closer that
+        # does not exist yet and then write to a database that has since closed.
+        await asyncio.sleep(0)
+        while self._closers:
+            batch = list(self._closers)
+            await asyncio.gather(*batch, return_exceptions=True)
+            self._closers.difference_update(batch)
+        await self._drain_retired()
+
+    async def aclose(self) -> None:
+        """Shutdown: close every generation (including referenced ones — the process
+        is going away, and leaving a connection pool open is how a clean stop turns
+        into a warning from httpx), then await the scheduled closers."""
+        self._closed = True
+        for gen in list(self._generations.values()):
+            self._retired.append(gen.client)
+        self._generations.clear()
+        await self._drain_retired()
+        while self._closers:
+            await asyncio.gather(*list(self._closers), return_exceptions=True)
+
+
+@dataclass
+class _Generation:
+    """One config generation's client and how many runs hold it."""
+
+    client: ModelClient
+    refs: int = 0
+
+
+# ---------------------------------------------------------------------------
+# What a submit produced
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SubmittedRun:
+    """The answer to one ``POST /threads/{id}/messages``.
+
+    ``replayed`` means nothing was started here: either an earlier submit's run was
+    found (the idempotent answer §7 promises) or a concurrent identical submit won
+    the race for this ``client_msg_id`` and this run row was retired. In both cases
+    ``run_id`` is the run the client should stream — the caller cannot tell a retry
+    from a race by the response, which is the point of an idempotency key.
+
+    ``started=False`` with a non-``None`` ``error_code`` means the row exists and is
+    a recorded failure: :meth:`RunManager.start` refused, and the assembler retired
+    the row and published an ``error`` event rather than leaving the client with a
+    ``pending`` run that will never move.
+    """
+
+    run_id: str
+    thread_id: str
+    message_id: str
+    replayed: bool = False
+    started: bool = False
+    error_code: str | None = None
+    #: Present when this process supervises the run. A replay has none, and a route
+    #: must not await it either (§7: the endpoint answers 202 and does not wait, so
+    #: a client disconnect cannot abort the run).
+    handle: RunHandle | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.started
+
+
+# ---------------------------------------------------------------------------
+# The assembler
+# ---------------------------------------------------------------------------
+
+
+class RunAssembler:
+    """Turns one inbound message into a supervised run.
+
+    Holds the process's collaborators (repos, the config store, the hub, the runner,
+    the client generations) and no per-request state, so one instance serves every
+    user. The snapshot is read **once per submit** and everything below it —
+    builder, run row, model client — comes from that one read, which is what makes
+    invariant #6 ("a run holds the snapshot it was born with") true rather than
+    merely intended: a ``SIGHUP`` landing mid-submit cannot give the row one
+    generation's ``config_version`` and the request another's credentials.
+    """
+
+    def __init__(
+        self,
+        store: ConfigStore,
+        *,
+        threads: ThreadRepo,
+        runs: RunRepo,
+        messages: MessageRepo,
+        usage: UsageRepo,
+        hub: EventHub,
+        runner: RunManager,
+        clients: ProviderClients,
+        tools: Sequence[Any] = (),
+        skills: Sequence[Any] = (),
+        clock: clock_mod.Clock | None = None,
+    ) -> None:
+        self._store = store
+        self._threads = threads
+        self._runs = runs
+        self._messages = messages
+        self._usage = usage
+        self._hub = hub
+        self._runner = runner
+        self._clients = clients
+        self._tools = tuple(tools)
+        self._skills = tuple(skills)
+        self._clock = clock
+        #: Cleanup tasks spawned from a run's done-callback (recorder drains).
+        #: Tracked so :meth:`settle` can await them at shutdown instead of letting
+        #: a final flush race the DB close.
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
+
+    # —— the HTTP entry point ——
+
+    async def submit(
+        self,
+        principal: Principal,
+        thread_id: str,
+        *,
+        content: str,
+        client_msg_id: str | None = None,
+        attachments: Sequence[Mapping[str, Any]] = (),
+    ) -> SubmittedRun:
+        """Append the user's message and start a run for it (module docstring: the
+        order is the contract).
+
+        Raises :class:`app.core.errors.NotFoundError` for a foreign or missing
+        thread, :class:`~app.core.errors.ConflictError` for an archived thread or a
+        thread with an active run,
+        :class:`~app.core.errors.InvalidRequestError` for empty content or a model /
+        permission mode the snapshot does not allow, and
+        :class:`~app.core.errors.UnsupportedFieldError` for a non-empty
+        ``attachments`` — §7 keeps the field in the body so T5.3's generated client
+        type has it from day one, and silently dropping a value the client sent
+        would be the more expensive mistake.
+        """
+        if attachments:
+            raise UnsupportedFieldError(
+                "attachments are not accepted yet",
+                details={
+                    "field": "attachments",
+                    "lands_with": "M6 (artifacts + http_fetch)",
+                },
+            )
+        # 1. the thread
+        thread = await self._threads.get(principal, thread_id)
+        if thread is None:
+            raise NotFoundError("thread not found")
+        if thread.status != "open":
+            raise ConflictError("thread is archived")
+        # 2. idempotent replay — before the concurrency guard, so a retry that
+        #    arrives while its own run is still in flight gets its answer back
+        #    instead of a 409 about a run it is the reason for.
+        if client_msg_id:
+            prior = await self._messages.find_by_client_msg_id(
+                principal, thread.id, client_msg_id
+            )
+            if prior is not None and prior.run_id:
+                return SubmittedRun(
+                    run_id=prior.run_id,
+                    thread_id=thread.id,
+                    message_id=prior.id,
+                    replayed=True,
+                )
+        # 3. one conversation at a time
+        active = await self._runs.active_for(principal, thread.id)
+        if active is not None:
+            raise ConflictError(
+                "this thread already has a run in progress",
+                details={
+                    "run_id": active.id,
+                    "status": active.status,
+                    "use_instead": "/threads/{id}/cancel or /threads/{id}/steer (M8)",
+                },
+            )
+        text = content.strip()
+        if not text:
+            raise InvalidRequestError(
+                "message content must not be empty", details={"field": "content"}
+            )
+        # 4. one snapshot for the row, the builder and the credentials
+        snapshot = self._store.current
+        builder = self._context(snapshot, thread)
+        # 5. the conversation so far, paged and refused at its bound *before* any
+        #    write exists: an over-long history is a client-visible condition, and a
+        #    run row created and then retired to explain it would be noise in the
+        #    thread's run list.
+        history = render_history(await self._history(principal, thread.id))
+        lease = self._clients.acquire(snapshot)
+        run: Run | None = None
+        try:
+            # 6. the run row, with the generation it was born on
+            run = await self._runs.create(
+                principal,
+                thread.id,
+                model=builder.params.model,
+                max_turns=builder.params.max_turns,
+                config_version=builder.params.config_version,
+            )
+            # 7. the user message, carrying the run and the idempotency key
+            message, created = await self._messages.append(
+                principal,
+                thread.id,
+                role="user",
+                parts=[PartInput(type="text", payload={"text": content})],
+                run_id=run.id,
+                client_msg_id=client_msg_id,
+            )
+            if not created:
+                # Two identical submits raced and the other one won: the winner's
+                # message owns the winner's run, so this row is retired rather than
+                # left `pending` for the next boot to find. `message.run_id` can be
+                # None only if the winner died between its own steps 6 and 7, and
+                # then this row is the one that will answer — start it anyway.
+                winner = message.run_id
+                if winner is not None:
+                    lease.release()
+                    await self._retire(
+                        principal,
+                        run,
+                        RunOutcome.CANCELLED,
+                        DUPLICATE_CLIENT_MSG,
+                        why="duplicate client_msg_id",
+                    )
+                    return SubmittedRun(
+                        run_id=winner,
+                        thread_id=thread.id,
+                        message_id=message.id,
+                        replayed=True,
+                    )
+            recorder = self._hub.recorder(principal, thread_id=thread.id, run_id=run.id)
+            spec = RunSpec(
+                identity=RunTarget(
+                    principal=principal, thread_id=thread.id, run_id=run.id
+                ),
+                deps=LoopDeps(
+                    runs=self._runs,
+                    messages=self._messages,
+                    usage=self._usage,
+                    context=builder,
+                    model=lease.client,
+                    events=recorder,
+                    clock=self._clock,
+                ),
+                # The rows render to what is already stored, and the message step 6
+                # wrote is appended rather than re-read: one source of truth for the
+                # conversation (the log) plus one explicit addition, so the loop never
+                # needs a second read and the model sees exactly what the user typed.
+                history=(*history.messages, ModelMessage.user(content)),
+            )
+            # 8. hand it to the supervisor
+            try:
+                handle = await self._runner.start(spec)
+            except Exception as exc:  # deliberately blind: see the module docstring
+                _logger.error(
+                    "a run could not be started",
+                    exc_info=exc,
+                    extra={
+                        "run_id": run.id,
+                        "thread_id": thread.id,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                await self._close_out(recorder, lease)
+                await self._retire(
+                    principal,
+                    run,
+                    RunOutcome.FAILED,
+                    INTERNAL_ERROR,
+                    why="start refused",
+                )
+                return SubmittedRun(
+                    run_id=run.id,
+                    thread_id=thread.id,
+                    message_id=message.id,
+                    started=False,
+                    error_code=INTERNAL_ERROR,
+                )
+            self._release_with_run(handle, lease, recorder)
+            return SubmittedRun(
+                run_id=run.id,
+                thread_id=thread.id,
+                message_id=message.id,
+                started=True,
+                handle=handle,
+            )
+        except BaseException:
+            # Anything else (the message append refused, the history read failed, a
+            # DB that died): a row may already exist, and a row that exists without
+            # a task is a lie a later reader trusts. Retire it, release the lease,
+            # and let the original exception propagate — it is the evidence.
+            lease.release()
+            if run is not None:
+                await self._retire(
+                    principal,
+                    run,
+                    RunOutcome.FAILED,
+                    INTERNAL_ERROR,
+                    why="assembly failed",
+                )
+            raise
+
+    # —— pieces ——
+
+    def _context(self, snapshot: ConfigSnapshot, thread: Thread) -> ContextBuilder:
+        """Resolve the thread's parameters against this snapshot.
+
+        :class:`app.agent.context.ContextError` is a ``ValueError`` on purpose (its
+        docstring: ``core.errors`` is a closed HTTP registry), so translating it to
+        an envelope is this layer's job — and it happens here rather than in the
+        route because ``POST /threads`` needs the identical translation for the
+        identical refusal.
+        """
+        try:
+            return ContextBuilder(
+                snapshot,
+                tools=self._tools,
+                skills=self._skills,
+                thread=ThreadParams(
+                    model=thread.model,
+                    temperature=thread.temperature,
+                    permission_mode=thread.permission_mode,
+                ),
+                clock=self._clock,
+            )
+        except ContextError as exc:
+            raise InvalidRequestError(
+                exc.message,
+                details={"context_code": exc.code, **dict(exc.details or {})},
+            ) from exc
+
+    async def _history(self, principal: Principal, thread_id: str) -> list[Message]:
+        """Every message row of the thread, paged forward.
+
+        No window, no truncation, no summarising: context compaction is T13.x, and
+        until it exists the honest behaviour at the bound is to refuse rather than
+        to feed the model a silently incomplete conversation (which reads as the
+        user forgetting what they said).
+        """
+        rows: list[Message] = []
+        after_seq = 0
+        for _ in range(MAX_HISTORY_PAGES):
+            page = await self._messages.list(
+                principal, thread_id, after_seq=after_seq, limit=HISTORY_PAGE
+            )
+            if not page:
+                return rows
+            rows.extend(page)
+            after_seq = page[-1].seq
+            if len(page) < HISTORY_PAGE:
+                return rows
+        raise InvalidRequestError(
+            "thread history is too long for this build",
+            details={
+                "field": "messages",
+                "rows_read": len(rows),
+                "lands_with": "T13.x context compaction",
+            },
+        )
+
+    async def _retire(
+        self,
+        principal: Principal,
+        run: Run,
+        status: RunOutcome,
+        error_code: str,
+        *,
+        why: str,
+    ) -> None:
+        """Record a terminal state for a run this process never started.
+
+        Best-effort, and never allowed to replace the caller's exception: the row
+        being recorded is the point (a ``pending`` row nobody supervises is the
+        failure :mod:`app.agent.runner` exists to prevent), and if even that fails
+        the next boot's reclaim is the backstop. ``why`` goes to the log only — the
+        durable facts are ``error_code`` and the event's ``terminal_by``.
+        """
+        identity = RunTarget(
+            principal=principal, thread_id=run.thread_id, run_id=run.id
+        )
+        try:
+            report = await self._runner.retire(
+                identity, status=status, error_code=error_code
+            )
+            if not report.recorded:
+                _logger.warning(
+                    "a run row could not be recorded as terminal during assembly",
+                    extra={
+                        "run_id": run.id,
+                        "error_code": error_code,
+                        "reason": why,
+                    },
+                )
+        except Exception as exc:  # deliberately blind: see the docstring
+            _logger.warning(
+                "a run row could not be retired during assembly",
+                exc_info=exc,
+                extra={
+                    "run_id": run.id,
+                    "error_type": type(exc).__name__,
+                    "reason": why,
+                },
+            )
+
+    async def _close_out(self, recorder: Any, lease: ClientLease) -> None:
+        """Release the lease and drain the recorder (T5.1's abandoned-run path)."""
+        lease.release()
+        try:
+            await recorder.aclose()
+        except Exception as exc:  # deliberately blind: teardown of a failed submit
+            _logger.warning(
+                "a recorder could not be closed during assembly",
+                exc_info=exc,
+                extra={"error_type": type(exc).__name__},
+            )
+
+    def _release_with_run(
+        self, handle: RunHandle, lease: ClientLease, recorder: Any
+    ) -> None:
+        """Release the client and the recorder when the run's task ends.
+
+        A done-callback, not an await: §7 says the endpoint answers 202 without
+        waiting for the run, so nothing here may extend the request. The callback
+        does not touch the run's outcome (T4.5 owns that) — it only returns the
+        borrowed resources, and a second callback from the runner's own sweep is
+        harmless because both :meth:`ClientLease.release` and
+        :meth:`app.agent.sse.RunRecorder.aclose` are idempotent.
+        """
+
+        def _done(_task: asyncio.Task[Any] | None) -> None:
+            lease.release()
+            close: Callable[[], Awaitable[None]] = recorder.aclose
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:  # pragma: no cover - callbacks run on a live loop
+                return
+            task = loop.create_task(self._safe_aclose(close), name="run-cleanup")
+            self._cleanup_tasks.add(task)
+            task.add_done_callback(self._cleanup_tasks.discard)
+
+        task = handle.task
+        if task is None:  # pragma: no cover - start() always attaches a task
+            _done(None)
+            return
+        task.add_done_callback(_done)
+
+    async def _safe_aclose(self, close: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await close()
+        except Exception as exc:  # deliberately blind: cleanup after a run ended
+            _logger.warning(
+                "a run's recorder could not be closed",
+                exc_info=exc,
+                extra={"error_type": type(exc).__name__},
+            )
+
+    async def settle(self) -> None:
+        """Await the cleanup tasks a finished run spawned (shutdown calls it, so a
+        recorder's final flush is not racing the DB close)."""
+        await asyncio.sleep(0)  # let the run task's done-callbacks create their tasks
+        while self._cleanup_tasks:
+            batch = list(self._cleanup_tasks)
+            await asyncio.gather(*batch, return_exceptions=True)
+            self._cleanup_tasks.difference_update(batch)
+
+
+__all__ = [
+    "DUPLICATE_CLIENT_MSG",
+    "HISTORY_PAGE",
+    "MAX_HISTORY_PAGES",
+    "ClientFactory",
+    "ClientLease",
+    "ProviderClients",
+    "RunAssembler",
+    "SubmittedRun",
+]

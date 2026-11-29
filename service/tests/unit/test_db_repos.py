@@ -454,6 +454,91 @@ async def test_add_part_appends_in_order(repos: Repos) -> None:
     assert fetched.parts[1].id > fetched.parts[0].id
 
 
+async def test_run_active_for_answers_the_per_thread_question(repos: Repos) -> None:
+    """T5.2a's concurrency guard reads through this, so the predicate is the contract:
+    every member of ``RUN_ACTIVE`` counts (``pending`` too — a row whose task has not
+    reached its first write is still a taken slot), terminal does not, another owner's
+    thread is empty rather than an error (§8.2)."""
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    assert await repos.runs.active_for(U1, thread.id) is None
+
+    pending = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=2, config_version=1
+    )
+    seen = await repos.runs.active_for(U1, thread.id)
+    assert seen is not None and seen.id == pending.id
+    assert await repos.runs.active_for(U2, thread.id) is None
+
+    done = await repos.runs.set_status(U1, pending.id, "completed")
+    assert done.status == "completed"
+    assert await repos.runs.active_for(U1, thread.id) is None
+
+    for status in ("running", "awaiting_input"):
+        row = await repos.runs.create(
+            U1,
+            thread.id,
+            model="m",
+            max_turns=2,
+            config_version=1,
+            status="pending",
+        )
+        await repos.runs.set_status(U1, row.id, status)
+        found = await repos.runs.active_for(U1, thread.id)
+        assert found is not None and found.id == row.id, status
+        await repos.runs.set_status(U1, row.id, "cancelled")
+
+    # Two active rows (only T8/M8 can make one today): the newest wins, deterministically,
+    # because `started_at` ties resolve on the UUIDv7 id.
+    older = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=2, config_version=1, status="running"
+    )
+    newer = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=2, config_version=1, status="pending"
+    )
+    assert newer.id > older.id
+    newest = await repos.runs.active_for(U1, thread.id)
+    assert newest is not None and newest.id == newer.id
+
+
+async def test_message_find_by_client_msg_id_is_thread_and_owner_scoped(
+    repos: Repos,
+) -> None:
+    """The idempotency lookup (T5.2a step 2). Per-thread uniqueness is the index's
+    shape, so the same client id on two threads is two submissions — and the row comes
+    back without parts, because the replay answer needs only ``run_id``."""
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    other = await repos.threads.create(U1, model="m", permission_mode="default")
+    assert await repos.messages.find_by_client_msg_id(U1, thread.id, "c-1") is None
+
+    run = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=2, config_version=1
+    )
+    stored, created = await repos.messages.append(
+        U1,
+        thread.id,
+        role="user",
+        parts=[msg_mod.PartInput("text", {"text": "hello"})],
+        run_id=run.id,
+        client_msg_id="c-1",
+    )
+    assert created is True
+    found = await repos.messages.find_by_client_msg_id(U1, thread.id, "c-1")
+    assert found is not None and found.id == stored.id
+    assert (found.run_id, found.role) == (run.id, "user")
+    assert found.parts == (), "the replay path must not pay a part scan"
+
+    # same client id, different thread: no collision, and no cross-talk in the lookup
+    second, created_again = await repos.messages.append(
+        U1, other.id, role="user", client_msg_id="c-1"
+    )
+    assert created_again is True and second.id != stored.id
+    on_other = await repos.messages.find_by_client_msg_id(U1, other.id, "c-1")
+    assert on_other is not None and on_other.id == second.id
+    assert await repos.messages.find_by_client_msg_id(U2, thread.id, "c-1") is None
+    with pytest.raises(ValueError, match="non-empty"):
+        await repos.messages.find_by_client_msg_id(U1, thread.id, "  ")
+
+
 # --- run repo -------------------------------------------------------------------------
 
 
