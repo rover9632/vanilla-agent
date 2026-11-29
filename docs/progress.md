@@ -70,7 +70,15 @@
  **§7 的 REST 面接上**：`POST /threads`（与 run 共用 `build_context` 求值，越界 400）、`GET /threads`（不透明 keyset cursor）、`GET /threads/{id}`（带 `active_run`）、`GET/POST /threads/{id}/messages`（202+run_id、幂等重放、busy 409、attachments 422）、`GET /runs/{id}(/events)`、`POST /runs/{id}/cancel`。
  两处口径由变异自证逼出来：① `already_terminal` **取自行**而非取行 manager 的说法（终态行写在 task 结束之前，落进那扇窗就会答「还在取消」）；② `limit` 的守卫只留 `Query(ge/le)` 一处（路由里再写一份是永远不会触发的死码，变异体删掉它零用例变红即为证据）。
  三片路由 100% 覆盖、`assembly.py` 96%，30 + 4 新用例，`app.openapi()` 有守卫用例，全套 **1301 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2b 行。
-- **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 入口切片提前落地 🔵**（服务可启动、已调通既有 API）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——**T5.1 ✅（M5 开工）**（SSE 流门面，见上一行），下一项 **T5.2 剩余路由**（threads/messages/runs/stream，把 `RunManager.start()` 接上真实调用方）；开放问题见 §13.2。
+- **2026-11-29 r3.38 / T5.2c ✅ ⇒ T5.2 收官（M5 运行时接线完成）**：`app/api/stream.py` + `tests/unit/{conftest,http_app}.py` + 共享 HTTP harness 抽取 ——
+ **§7 的 SSE 路由接上**：`GET /threads/{id}/stream` 直接 `StreamingResponse(hub.stream(...), media_type=SSE_MEDIA_TYPE, headers=dict(SSE_HEADERS))`，
+ 续读位置 `?after=` 压过 `Last-Event-ID`、畸形位置 400（不是"悄悄从 0 重来"）、`heartbeat_s` 留在装配期而非查询参数，
+ 未知 thread / 别人的 thread / run 不在该 thread 一律在 200 之前 404。
+ 测试侧一处必要的新装置：`httpx.ASGITransport` **缓冲整个响应体**，因此无限流既读不到增量也表达不了断连——
+ 改用进程内 ASGI 流客户端（中间件/路由/StreamingResponse/hub 全在路径内，只少了 TCP 分帧），
+ 于是「e2e POST→读流→终态」「挂断→以 `Last-Event-ID` 重连→无缺失（对比 event_log）」「挂断 ≠ 取消」第一次成为可执行断言。
+ `stream.py` 100%、六类变异各自让对应用例红，全套 **1314 passed + 1 deselected(live)**、`make lint`/`config-check` 全绿。验证细节见 §2 T5.2c 行。
+- **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由；服务可起、可注册登录、可建 thread、可发消息起 run、可挂流、可 cancel）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——**T5.1 ✅（M5 开工）**（SSE 流门面，见上一行），下一项 **T5.3**（`scripts/gen_typescript.py`：pydantic JSON Schema → json-schema-to-typescript + `make gen-ts` + 漂移即失败；本里程碑生成的正是 `Event`/`EventType` 与 `/threads`、`/runs` 的视图模型）；开放问题见 §13.2。
 
 
 ## 2. 已完成 TODO 的实现与验证记录
@@ -554,3 +562,38 @@
   `test_agent_runner.py` 的"终态事件耐久"用例改走真 hub（同一接缝，断言未变）。
   全套 **1242 passed + 1 deselected(live)**；`make lint`（ruff / ruff-format / pyright 0 error）、`make test`、
   `config-check`（0 error，2 条既有 warning）全绿；隐私 grep 干净（用例值均为 `sk-…`/`@example.test` 假值）。
+
+- **2026-11-29 T5.2c ✅ —— `app/api/stream.py`：§7 的 SSE 路由与真流测试装置（T5.2 收官）**
+
+  **路由本身刻意薄**：T5.1 的 `hub.stream(...)` 已经产出完整帧、已经自己收尾 run 局流、已经在"连上来时 run 已结束"时读完即止；
+  本片只加 §7 外围的三件事——鉴权后的归属查、续读位置、响应头。三条口径写进模块 docstring：
+  ① **所有拒绝发生在 200 之前**（流是一个永不结束的 200，一旦开始就没法改状态码；未知 thread、别人的 thread、
+  run 不属于该 thread 都答 404，且"同 owner 但 thread 不符"与"不存在"同码，不让状态码泄露别人 run 的存在性 §8.2）；
+  ② **`?after=` 压过 `Last-Event-ID`**（显式意图胜过浏览器自动重放的记忆值，优先级写死而不是留给谁先读）；
+  ③ **`heartbeat_s` 不是查询参数**：能让客户端挑间隔就能放大 ping，它留作装配值（T13.5 若要进 settings 再改）。
+  畸形 `Last-Event-ID` 是 400 而非"从 0 重来"——后者会让追加帧的客户端显示重复正文且无从解释，而这个头只会带本服务器发过的值。
+
+  **一处不得不造的装置**：`httpx.ASGITransport.handle_async_request` 等整个 app 调用返回后才造 Response，
+  所以对一条无限流它**读不到增量、也表达不了断连**——本仓其他 HTTP 测试都靠它（同一个 loop 内跑 SqliteDatabase），
+  但流测试不能。于是自写进程内 ASGI 客户端 `tests/unit/http_app.Stream`：自己造 scope/receive/send，
+  中间件栈、路由、`StreamingResponse`、hub 生成器全在路径内，只少了 TCP 分帧；
+  关键是 `close()` 真的投递 `http.disconnect`，于是 §7 的"断开 ≠ 取消"第一次成为可执行断言而不是推论。
+  配套把三个 API 测试模块的 harness 抽成 `http_app.py`（双具/助手）+ `conftest.py`（fixtures），
+  不再各写一份 app 装配。装置本身也咬过一口：`Stream` 若在断言失败前没 `close()`，
+  app 调用会永远等在 disconnect 上、把 fixture teardown 一起挂死——因此 `LIVE_STREAMS` 注册表 +
+  teardown 先收流再关 DB（这个坑值得记：测试装置的清理路径必须无条件执行）。
+
+  **验收**：`stream.py` 100%。逐条钉住——run 局流自行收尾且帧序等于 `GET /runs/{id}/events`；
+  每帧 `id:` == 信封 `cursor`、`event:` == 信封 `type`（`Last-Event-ID` 有意义的前提）；
+  挂断→以 `Last-Event-ID` 重连→与全量 ui 日志无缺无重（挂断那一刻那段 delta 还攒在 recorder 里，
+  重连从库里赢回来：这正是 T5.1"送唤醒不送事件"买的东西）；挂断后 run 照旧跑到终态；
+  thread 局流空闲发 `: ping`（无 `id:`，不动游标）并接住**后**一个 run 的帧；`?after=` 压过头；四种归属错误都在 200 之前 401/404。
+  六类变异：头压过查询（红）、去掉游标校验（红）、去掉 run/thread 匹配（红）、去掉 thread 查（红）、
+  去掉 SSE 头（红）、`end_at_terminal=False`（**等价变异**：run 局流仍会经"行终态 + recorder 已注销"收尾，
+  两条关闭路径各自充分——记录在案，不假装被唯一路径钉住）。
+  全套 **1314 passed + 1 deselected(live)**；`make lint`（ruff / format / pyright 0 error）、
+  `config-check`（0 error，2 条既有 warning）全绿，隐私 grep 干净。
+  **T5.2 收官**：§7 的用户面 REST + SSE 全部接通。移交 T5.3/T5.4 —— `Event`/`EventType`/
+  `ThreadView`/`RunView`/`RunAccepted`/`CancelRunResponse`/`MessageView` 等模型就是生成物；
+  `SSE_HEADERS`/`retry:`/`: ping` 与"按 `(run_id,seq)` 去重 + aborted 气泡收尾"是前端 `lib/sse.ts`/`lib/reduce.ts` 要照的规格。
+

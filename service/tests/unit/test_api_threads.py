@@ -24,233 +24,24 @@ What the acceptance column asks for, and where it is:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 from fastapi import FastAPI
+from http_app import (
+    API,
+    DEFAULT_MODEL,
+    MAX_PAGE,
+    ProviderFactory,
+    Session,
+    envelope,
+    new_thread,
+    wait_status,
+)
 
-from app.agent.model import ScriptedModelClient, ScriptedTurn, TextDelta
-from app.core.env import REPO_ROOT, EnvSettings
 from app.core.principal import Principal
 from app.db.threads import ThreadRepo
 from app.db.users import UserRepo
-from app.main import create_app
-
-MAX_PAGE = (
-    100  # app.api.threads.MAX_PAGE, restated so the test names the bound it checks
-)
-PW = "a-long-enough-signup-passphrase"
-DEFAULT_MODEL = "deepseek-flash"  # the shipped config's provider.model_name
-API = "/api/v1"
-
-
-# ---------------------------------------------------------------------------
-# the provider double, and a fixture that boots the whole app around it
-# ---------------------------------------------------------------------------
-
-
-class Answers(ScriptedModelClient):
-    """A provider that answers every call, for as many runs as the test needs.
-
-    :class:`app.agent.model.ScriptedModelClient` is script-once by design ("running
-    out of scripts is an error, not a silent stop"), which is right for a loop test
-    and wrong here: one client serves a whole config generation, so a second run on
-    the same generation must find a turn waiting.
-    """
-
-    def __init__(self, factory: ProviderFactory) -> None:
-        super().__init__()
-        self.closes = 0
-        #: Read from the factory rather than captured, so a test can flip `park`
-        #: before the *next* request on an already-built client.
-        self._factory = factory
-        #: Requests the model actually saw — what lets a test assert the run got the
-        #: right context without reaching into the loop.
-        self.seen: list[Any] = []
-
-    def _script(self) -> Any:
-        if self._factory.park:
-            return ScriptedTurn((TextDelta("half an answer"),), hang_after=1)
-        return "the answer"
-
-    async def stream(self, req: Any) -> Any:
-        self.queue(self._script())
-        self.seen.append(req)
-        return await super().stream(req)
-
-    async def aclose(self) -> None:
-        self.closes += 1
-
-
-class ProviderFactory:
-    """The ``client_factory`` seam, as a knob: ``park=True`` makes the next run stall
-    inside the model stream, which is the only deterministic way to hold a run open
-    from outside the supervisor."""
-
-    def __init__(self) -> None:
-        self.park = False
-        self.built: list[Answers] = []
-
-    def __call__(self, _config: Any) -> Answers:
-        client = Answers(self)
-        self.built.append(client)
-        return client
-
-    @property
-    def current(self) -> Answers:
-        assert self.built, "no run has been submitted yet"
-        return self.built[-1]
-
-
-@pytest.fixture
-def provider() -> ProviderFactory:
-    return ProviderFactory()
-
-
-@pytest.fixture
-def env(tmp_path: Path) -> EnvSettings:
-    return EnvSettings(
-        repo_root=REPO_ROOT,
-        data_dir=tmp_path / "data",
-        config_dir=REPO_ROOT / "config",
-        openai_api_key="test-key-not-a-secret",
-        session_cookie_secure=False,
-        config_allow_local=True,
-    )
-
-
-@pytest.fixture
-async def app(
-    env: EnvSettings, provider: ProviderFactory
-) -> AsyncIterator[tuple[FastAPI, Any]]:
-    built = await create_app(
-        env=env,
-        environ={"OPENAI_API_KEY": "test-key-not-a-secret"},
-        client_factory=provider,
-    )
-    runtime = built.state.runtime
-    try:
-        yield built, runtime
-    finally:
-        await runtime.clients.aclose()
-        await runtime.db.close()
-
-
-@pytest.fixture
-async def client(
-    app: tuple[FastAPI, Any],
-) -> AsyncIterator[httpx.AsyncClient]:
-    application, _ = app
-    transport = httpx.ASGITransport(app=application)
-    async with httpx.AsyncClient(
-        transport=transport, base_url="http://testserver"
-    ) as http:
-        yield http
-
-
-class Session:
-    """A registered, logged-in user with the CSRF token attached to every write."""
-
-    def __init__(self, client: httpx.AsyncClient, email: str, token: str) -> None:
-        self.client = client
-        self.email = email
-        self.token = token
-
-    async def get(self, path: str, **params: Any) -> httpx.Response:
-        return await self.client.get(f"{API}{path}", params=params)
-
-    async def post(
-        self, path: str, json: Any = None, *, csrf: bool = True
-    ) -> httpx.Response:
-        headers = {"X-CSRF-Token": self.token} if csrf else {}
-        return await self.client.post(f"{API}{path}", json=json, headers=headers)
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"<Session {self.email}>"
-
-
-async def sign_in(client: httpx.AsyncClient, email: str) -> Session:
-    """Register + login, returning the session with its CSRF token (§8.3: the token is
-    issued by ``GET /auth/me`` and by the login response; this takes the latter)."""
-    registered = await client.post(
-        f"{API}/auth/register", json={"email": email, "password": PW}
-    )
-    assert registered.status_code == 201, registered.text
-    login = await client.post(
-        f"{API}/auth/login", json={"email": email, "password": PW}
-    )
-    assert login.status_code == 200, login.text
-    token = client.cookies["vanilla_csrf"]
-    assert token
-    return Session(client, email, token)
-
-
-@pytest.fixture
-async def user(client: httpx.AsyncClient) -> Session:
-    return await sign_in(client, "ada@example.test")
-
-
-def open_client(app: tuple[FastAPI, Any]) -> httpx.AsyncClient:
-    """A second cookie jar on the same app.
-
-    One :class:`httpx.AsyncClient` holds one set of cookies, so signing a second user
-    in on it would silently replace the first user's session *and* CSRF token — which
-    turns a cross-user test into a CSRF test (a real 403, from the wrong cause). Each
-    identity gets its own client.
-    """
-    built, _ = app
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=built), base_url="http://testserver"
-    )
-
-
-@pytest.fixture
-async def other_user(app: tuple[FastAPI, Any]) -> AsyncIterator[Session]:
-    async with open_client(app) as http:
-        yield await sign_in(http, "bob@example.test")
-
-
-@pytest.fixture
-async def anonymous(app: tuple[FastAPI, Any]) -> AsyncIterator[httpx.AsyncClient]:
-    """A client that has never logged in — the only way to test the session gate."""
-    async with open_client(app) as http:
-        yield http
-
-
-async def new_thread(user: Session, **body: Any) -> str:
-    response = await user.post("/threads", json=body)
-    assert response.status_code == 201, response.text
-    thread_id = response.json()["id"]
-    assert isinstance(thread_id, str)
-    return thread_id
-
-
-async def wait_status(
-    user: Session, run_id: str, wanted: str, *, timeout: float = 5.0
-) -> dict[str, Any]:
-    """Poll the run row until it settles: a run is a background task, so any test that
-    reads its outcome immediately is asserting against a race."""
-    deadline = asyncio.get_running_loop().time() + timeout
-    while True:
-        response = await user.get(f"/runs/{run_id}")
-        assert response.status_code == 200, response.text
-        body = response.json()
-        if body["status"] in {"completed", "failed", "cancelled"}:
-            assert body["status"] == wanted, body
-            return body
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError(f"run stayed {body['status']!r}, wanted {wanted!r}")
-        await asyncio.sleep(0.01)
-
-
-def envelope(response: httpx.Response) -> dict[str, Any]:
-    body = response.json()
-    assert set(body) == {"error"}, body
-    return body["error"]  # type: ignore[no-any-return]
-
 
 # ---------------------------------------------------------------------------
 # POST /threads — the snapshot is the allow-list
@@ -347,11 +138,11 @@ async def test_thread_list_pages_without_gaps_or_duplicates(user: Session) -> No
 
 
 async def test_thread_list_hides_archived_until_asked(
-    user: Session, app: tuple[FastAPI, Any]
+    user: Session, booted: tuple[FastAPI, Any]
 ) -> None:
     """Archiving has no HTTP surface yet, so the row is written the way an ops CLI
     writes it: the thing under test is the list route's filter, not the repo."""
-    _, runtime = app
+    _, runtime = booted
     kept = await new_thread(user, title="open one")
     gone = await new_thread(user, title="archived one")
     row = await UserRepo(runtime.db).get_by_email(user.email)
@@ -696,12 +487,12 @@ async def test_cancel_is_idempotent_and_says_what_it_did(
 
 
 async def test_an_event_row_from_the_future_is_skipped_not_fatal(
-    app: tuple[FastAPI, Any], user: Session
+    booted: tuple[FastAPI, Any], user: Session
 ) -> None:
     """Rows outlive the code that reads them (retention is T13.5), so an event type this
     build never saw must cost one skipped frame and a log line — not a 500 on the whole
     page, and not a caller stranded behind the row it cannot parse."""
-    _, runtime = app
+    _, runtime = booted
     thread_id = await new_thread(user)
     posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "go"})
     run_id = posted.json()["run_id"]
@@ -737,7 +528,7 @@ async def test_an_event_row_from_the_future_is_skipped_not_fatal(
 
 
 async def test_cancel_reports_the_row_even_when_the_manager_says_otherwise(
-    app: tuple[FastAPI, Any], user: Session
+    booted: tuple[FastAPI, Any], user: Session
 ) -> None:
     """The window where the two sources of truth differ, forced rather than raced.
 
@@ -751,7 +542,7 @@ async def test_cancel_reports_the_row_even_when_the_manager_says_otherwise(
     is frozen by design, so swapping the collaborator here is the only way to make the
     manager misreport on purpose.
     """
-    _, runtime = app
+    _, runtime = booted
     thread_id = await new_thread(user)
     posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "x"})
     run_id = posted.json()["run_id"]
@@ -887,13 +678,13 @@ async def test_a_run_outlives_its_request(
 
 
 def test_the_openapi_schema_describes_the_new_surface(
-    app: tuple[FastAPI, Any],
+    booted: tuple[FastAPI, Any],
 ) -> None:
     """T5.3 generates TypeScript from this schema, so a model FastAPI cannot describe
     (an unserialisable field, an ambiguous response model) has to fail here rather than
     in the generator — and since the SSE envelope is the same object the events route
     returns, the envelope's shape is asserted at the same time."""
-    built, _ = app
+    built, _ = booted
     schema = built.openapi()
     paths = schema["paths"]
     for path in (
@@ -929,10 +720,10 @@ def test_the_openapi_schema_describes_the_new_surface(
     assert all("." in name or name in {"usage", "error", "heartbeat"} for name in wire)
 
 
-def test_boot_builds_no_provider_client(app: tuple[FastAPI, Any]) -> None:
+def test_boot_builds_no_provider_client(booted: tuple[FastAPI, Any]) -> None:
     """Construction is lazy, so a deployment boots without the provider being
     reachable (or the key being valid) and fails on the first run instead — which is
     `config-check`'s job to prevent (§8.11), not the boot path's."""
-    _, runtime = app
+    _, runtime = booted
     assert runtime.clients.stats()["built"] == 0
     assert not runtime.clients.closed

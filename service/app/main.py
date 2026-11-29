@@ -63,6 +63,7 @@ from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
 from app.api.messages import build_router as build_messages_router
 from app.api.runs import build_router as build_runs_router
+from app.api.stream import build_router as build_stream_router
 from app.api.threads import build_router as build_threads_router
 from app.auth.csrf import CsrfMiddleware
 from app.auth.deps import SessionAuthMiddleware
@@ -326,6 +327,7 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
     api.include_router(
         build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)
     )
+    api.include_router(build_stream_router(threads, runs, runtime.events))
     app.include_router(api, prefix="/api/v1")
 
     app.add_middleware(CsrfMiddleware, api_prefix="/api/v1")
