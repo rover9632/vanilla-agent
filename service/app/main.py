@@ -55,7 +55,8 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
 
-from app.agent.runner import EventLogBus, RunManager
+from app.agent.runner import RunManager
+from app.agent.sse import EventHub
 from app.api.auth import build_router as build_auth_router
 from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
@@ -111,6 +112,12 @@ class Runtime:
     #: instance the tasks — one process, one registry (ADR-014). Nothing calls
     #: `start()` yet: that is the threads/messages wiring, not this milestone.
     runner: RunManager
+    #: The event fan-out (T5.1): one hub per process, because it *is* the process's
+    #: subscriber list (ADR-014). T5.2 builds each run's recorder from it
+    #: (`LoopDeps.events`) and reads streams from it; `runner` uses it as its
+    #: `RunEventBus`, so a supervisor-stamped terminal state reaches a watching
+    #: client without the runner knowing a client exists.
+    events: EventHub
 
 
 async def build_runtime(
@@ -186,13 +193,18 @@ async def build_runtime(
         audit=_audit_reload,
     )
 
-    # 5. Run supervision (T4.5). Cheap to build — the registry starts empty — but
-    #    it has to exist *before* the lifespan, because boot is the only moment
-    #    that can tell "a run is in flight" from "a run is a corpse" (§3 invariant
-    #    #4). Its event bus is the durable one; T5.1's fan-out replaces it behind
-    #    the same `RunEventBus` seam. `start()` has no caller until T5.2's run
-    #    routes, which is why this instance is built here and not used yet.
-    runner = RunManager(RunRepo(db), events=EventLogBus(EventLogRepo(db)))
+    # 5. Run supervision (T4.5) on the event hub (T5.1). Cheap to build — both
+    #    registries start empty — but they have to exist *before* the lifespan,
+    #    because boot is the only moment that can tell "a run is in flight" from
+    #    "a run is a corpse" (§3 invariant #4). The hub is the runner's
+    #    `RunEventBus` and, from T5.2's routes, each run's recorder and every
+    #    SSE reader: one process, one subscriber list (ADR-014). `start()` still
+    #    has no caller until T5.2's run routes, which is why these are built here
+    #    and not used yet.
+    event_repo = EventLogRepo(db)
+    runs = RunRepo(db)
+    events = EventHub(event_repo, runs=runs)
+    runner = RunManager(runs, events=events)
     return Runtime(
         env=env,
         db=db,
@@ -202,6 +214,7 @@ async def build_runtime(
         registration=registration,
         reloader=reloader,
         runner=runner,
+        events=events,
     )
 
 
@@ -294,6 +307,11 @@ def _lifespan(
         finally:
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
+            # End live SSE streams before the DB goes away: a reader woken after
+            # `db.close()` would fail on a replay read it cannot answer, whereas
+            # closing the hub ends the stream, which a client treats as a
+            # reconnect (and after a restart, that is the truth).
+            await runtime.events.close()
             # TODO(T13.5): `runtime.runner.drain()` before closing the DB once
             # runs are actually started here (T5.2) — the mechanism is landed,
             # the shutdown *policy* (how long to wait, what a drained run means)

@@ -1,6 +1,6 @@
-"""The event vocabulary is wire format (docs/plan.md T4.4, §4 + note 2).
+"""The event vocabulary and envelope are wire format (docs/plan.md T4.4/T5.1, §4).
 
-Two guards, both cheap and both preventing a specific silent failure:
+The enum guards, cheap and each preventing a specific silent failure:
 
 * **value set frozen** — the web reducer and ``make gen-ts`` (T5.3) match on
   :attr:`EventType`'s *value*, so changing one renames a public signal; the
@@ -9,15 +9,22 @@ Two guards, both cheap and both preventing a specific silent failure:
 * **``NAME = "value"`` declaration form** — a bare member list under ``StrEnum``
   produces an enum whose values do not correspond to the wire names, and T5.3's
   JSON-Schema union would come out empty ("看起来能跑"的那个失败)。
+
+and the guards :class:`app.agent.events.Event` needs now that the envelope has
+landed (T5.1): its key list, its JSON shape, and the independence of ``seq`` from
+``cursor`` are what a reducer and ``make gen-ts`` both read, so they are pinned
+here rather than discovered by a client in the field.
 """
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
+from pydantic import ValidationError
 
-from app.agent.events import EventType
+from app.agent.events import Event, EventType
 
 # §4's published list, verbatim. Add a member here only together with the
 # frontend reducer that consumes it and a docs/architecture.md line.
@@ -52,6 +59,10 @@ PUBLISHED: set[str] = {
 
 DOTTED_LOWER = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$")
 
+#: A timestamp with an explicit offset, so `ts` serialization is asserted rather
+#: than left to whatever the machine's local zone happens to be.
+TS = "2026-01-01T00:00:00+00:00"
+
 
 def test_values_are_exactly_the_published_set() -> None:
     assert {event.value for event in EventType} == PUBLISHED
@@ -77,3 +88,84 @@ def test_each_wire_name_resolves(value: str) -> None:
     """The direction a client actually travels: a wire name must map back to a
     member, or the SSE ``event:`` field is untypable."""
     assert EventType(value).value == value
+
+
+# ---------------------------------------------------------------------------
+# The envelope (§4's `Event`, landed with T5.1)
+# ---------------------------------------------------------------------------
+
+#: §4's field list, in declaration order: T5.3 generates TypeScript from it, and
+#: the SSE ``data:`` object a client reads has exactly these keys.
+ENVELOPE_FIELDS: list[str] = [
+    "v",
+    "seq",
+    "cursor",
+    "ts",
+    "thread_id",
+    "run_id",
+    "source_run_id",
+    "type",
+    "payload",
+]
+
+
+def make_event(**overrides: object) -> Event:
+    body: dict[str, object] = {
+        "seq": 1,
+        "cursor": 42,
+        "ts": TS,
+        "thread_id": "0196b0aa-0000-7000-8000-000000000001",
+        "run_id": "0196b0aa-0000-7000-8000-000000000002",
+        "type": EventType.TEXT_DELTA,
+        "payload": {"text": "hi"},
+    }
+    body.update(overrides)
+    return Event(**body)  # type: ignore[arg-type]
+
+
+def test_envelope_keys_are_the_published_set_in_order() -> None:
+    assert list(Event.model_fields) == ENVELOPE_FIELDS
+
+
+def test_json_shape_is_stable_for_a_reducer() -> None:
+    """The wire object a client parses: versioned, enum-as-value, and the key set
+    never depends on which fields happen to be set (``source_run_id`` is null, not
+    absent — T5.4's reducer reads one shape, not two)."""
+    body = json.loads(make_event().model_dump_json())
+    assert set(body) == set(ENVELOPE_FIELDS)
+    assert body["v"] == 1
+    assert body["type"] == "text.delta"
+    assert body["source_run_id"] is None
+    assert body["ts"].startswith("2026-01-01T00:00:00")
+
+
+def test_coordinates_are_positive_and_the_two_axes_are_independent() -> None:
+    """§3 invariant #2, as a type: ``seq`` is run-local and ``cursor`` is the
+    global rowid, so a client deduplicates on ``(run_id, seq)`` and resumes on
+    ``cursor``. Two events with the same ``seq`` are normal; the same ``cursor``
+    twice would be a different (impossible) fact."""
+    with pytest.raises(ValidationError, match="greater than or equal to 1"):
+        make_event(seq=0)
+    with pytest.raises(ValidationError, match="greater than or equal to 1"):
+        make_event(cursor=0)
+    a = make_event(run_id="r1", seq=1, cursor=7)
+    b = make_event(run_id="r2", seq=1, cursor=8)
+    assert a != b and a.seq == b.seq
+
+
+def test_the_envelope_is_frozen_and_closed() -> None:
+    """Frozen because a frame that mutates after encoding is a frame the client and
+    the log disagree about. Closed because an unknown key means a producer and this
+    model drifted apart, and silence here would ship it."""
+    event = make_event()
+    with pytest.raises(ValidationError):
+        event.payload = {}  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        make_event(visible_to_admins=True)  # type: ignore[call-arg]
+
+
+def test_a_wire_name_from_the_future_does_not_decode() -> None:
+    """The skip-and-log path lives in :mod:`app.agent.sse`; the envelope itself is
+    strict, so that path is the only way an unknown type can be tolerated."""
+    with pytest.raises(ValidationError):
+        make_event(type="some.future.event")

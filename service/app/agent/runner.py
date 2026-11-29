@@ -64,17 +64,22 @@ What is deliberately **not** here
   which is the user's verb for something they did not do. A stream that trickles
   forever is the known gap and belongs to T13.5's stability pass.
 * **No interrupt resumption.** ``awaiting_input`` → resolve → continue is M8.
-* **No SSE fan-out** (T5.1) **and no HTTP assembly** (T5.2). The per-run
+* **No SSE fan-out** (:mod:`app.agent.sse`'s ``EventHub`` publishes what this
+  layer stamps) **and no HTTP assembly** (T5.2). The per-run
   :class:`RunSpec` — the realization of the ``RunContext`` the config layer
   anticipated, holding one snapshot's ``ContextBuilder`` — is built by the caller
   that created the run row and handed it over.
 * **No bubble closing.** When the supervisor records a state the loop never
   reported, an assistant message may have been left ``message.started`` with no
   completion. The supervisor cannot know (it has no view of the loop's turn state)
-  and must not guess by reading the event tail — ordering facts are T5.1's to
-  decide, not to reconstruct. The rule is stated where it is consumed: **a
+  and must not guess by reading the event tail — ordering facts belong to the
+  layer that produced the sequence (:mod:`app.agent.sse`), not to whoever is
+  reporting a death. The rule is therefore stated where it is consumed: **a
   terminal run event with no matching ``message.completed`` means the open bubble
-  was aborted** (handoff to T5.1's reducer).
+  was aborted**, applied by the reducer (T5.4's :file:`lib/reduce.ts`). What T5.1
+  guarantees instead of implementing is the precondition that makes the rule sound:
+  on both the live and the replay path that terminal event arrives, in log order,
+  exactly once.
 """
 
 from __future__ import annotations
@@ -98,7 +103,6 @@ from app.agent.model import ModelMessage
 from app.core.errors import ConflictError, NotFoundError
 from app.core.logging import get_logger
 from app.core.principal import Principal
-from app.db.event_log import EventInput, EventLogRepo
 from app.db.runs import RUN_ACTIVE, RUN_TERMINAL, Run, RunRepo
 
 _logger = get_logger("vanilla.agent.runner")
@@ -336,9 +340,10 @@ class RunEventBus(Protocol):
     no identifiers because it *is* the run, while the supervisor stands outside
     every run and must name the one it reports. An implementation owns
     ``seq``/``cursor`` assignment and redaction exactly as that sink does
-    (invariant #2), and T5.1's ``EventHub`` can replace :class:`EventLogBus` here
-    without touching this module — which is the reason for a protocol rather than
-    a repository parameter.
+    (invariant #2). :meth:`app.agent.sse.EventHub.emit` is that implementation —
+    durable in ``event_log`` and pushed to whoever is watching the thread, which is
+    why this is a protocol rather than a repository parameter: the supervisor's
+    publish point did not have to change when the fan-out arrived.
     """
 
     async def emit(
@@ -351,42 +356,6 @@ class RunEventBus(Protocol):
         payload: Mapping[str, Any],
         visibility: str = "ui",
     ) -> None: ...
-
-
-class EventLogBus:
-    """The durable implementation: append to ``event_log`` and stop there.
-
-    Until T5.1's fan-out exists this is the whole story — the event is readable
-    by replay and by ``GET /runs/{id}/events``, just not pushed to a live
-    subscriber. Redaction is the repository's contract (§8.6: it happens before
-    append), and payloads reaching this class are already operator-safe text.
-    """
-
-    __slots__ = ("_events",)
-
-    def __init__(self, events: EventLogRepo) -> None:
-        self._events = events
-
-    async def emit(
-        self,
-        *,
-        principal: Principal,
-        run_id: str,
-        thread_id: str,
-        event_type: EventType,
-        payload: Mapping[str, Any],
-        visibility: str = "ui",
-    ) -> None:
-        await self._events.append(
-            principal,
-            EventInput(
-                run_id=run_id,
-                thread_id=thread_id,
-                event_type=str(event_type.value),
-                payload=dict(payload),
-                visibility=visibility,
-            ),
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -515,7 +484,8 @@ class RunManager:
     ) -> None:
         """``events`` defaults to *no* terminal-event publishing — the row is the
         record, and a harness that only asserts rows should not need a bus.
-        Production passes :class:`EventLogBus` (or T5.1's hub)."""
+        Production passes :class:`app.agent.sse.EventHub`, which is also the
+        fan-out: the same call reaches a client watching the thread."""
         self._runs = runs
         self._events = events
         self._live: dict[str, RunHandle] = {}
@@ -1102,7 +1072,6 @@ __all__ = [
     "CancelOutcome",
     "CancelToken",
     "DrainReport",
-    "EventLogBus",
     "ReclaimReport",
     "ReclaimedRun",
     "RunEventBus",

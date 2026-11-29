@@ -18,18 +18,24 @@ rules are binding:
   pins that every member's value is a dotted lowercase name and that the set of
   values equals §4's published list.
 
-Scope of this file is deliberately one enum: the :class:`Event` *envelope*
-(``v``/``seq``/``cursor``/``ts``/ids/``payload``/``visibility``) arrives with
-T5.1, because its consumers are the SSE encoder and the ``event_log`` writer and
-both need ``Last-Event-ID`` replay semantics decided in the same review. T4.4
-produces events through an injected sink (:mod:`app.agent.loop`) that takes
-``(EventType, payload)`` — the sink assigns ``seq``/``cursor``, so the loop never
-invents ordering facts it does not own (invariant #2).
+The :class:`Event` envelope arrives here too (§4's home for it) rather than in
+:mod:`app.agent.sse`, because it has two producers with one contract: the
+``event_log`` writer and the SSE encoder, and both must agree that ``cursor`` is
+``event_log.id`` and ``seq`` is run-local (invariant #2). This module stays
+import-free of ``app.db`` all the same — the conversions between a stored row and
+an envelope live in :mod:`app.agent.sse`, which is the only place that owns both
+sides. T4.4's loop produces events through an injected sink
+(:mod:`app.agent.loop`) that takes ``(EventType, payload)``: the sink assigns
+``seq``/``cursor``, so the loop never invents ordering facts it does not own.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class EventType(StrEnum):
@@ -82,3 +88,44 @@ class EventType(StrEnum):
     # —— 带外 ——
     ERROR = "error"
     HEARTBEAT = "heartbeat"
+
+
+class Event(BaseModel):
+    """The one envelope every externally visible run fact travels in (§4).
+
+    Wire contract, field by field — a client parses these names, so they are as
+    frozen as :attr:`EventType`'s values:
+
+    * ``cursor`` — ``event_log.id``, globally monotonic, and *the only* thing a
+      client needs to remember to resume (SSE ``id:``, §7's ``Last-Event-ID``);
+    * ``seq`` — run-local, monotonic per run, and what makes a reducer able to
+      deduplicate without knowing anything about other runs on the thread
+      (§12's SSE risk row: dedup on ``(run_id, seq)``);
+    * ``v`` — the envelope version, a literal today and the field a future
+      incompatible change must bump instead of breaking every old client;
+    * ``source_run_id`` — set only when a subagent's event is forwarded into its
+      parent's stream (T10.3); ``None`` means "this run itself".
+
+    **No ``visibility`` field, deliberately.** ``event_log.visibility`` decides
+    which *stream* an event may appear on; a frame that reached a client has
+    already passed that gate, so carrying the answer would invite the client to
+    re-gate a fact it was never supposed to see (§8.2's direction of trust). The
+    key set is otherwise always complete — ``source_run_id: null`` rather than an
+    absent key — because a stable shape is worth more to a reducer than a few
+    bytes, and T5.3's generated types describe one object, not two.
+
+    Pydantic rather than a dataclass because this is the object T5.3 turns into
+    TypeScript: the JSON Schema *is* the deliverable.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    v: Literal[1] = 1
+    seq: int = Field(ge=1)
+    cursor: int = Field(ge=1)
+    ts: datetime
+    thread_id: str
+    run_id: str
+    source_run_id: str | None = None
+    type: EventType
+    payload: dict[str, Any] = Field(default_factory=dict)

@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**30 / 81 TODO 完成**（r3.33）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 收官**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）；**T4.5 ✅ ⇒ M4 收官**（`agent/runner.py`：RunManager 进程内 task 监督 + cancel 两张脸 + 崩溃兜底"行是记录" + 开机回收三个 active 态；新增 `RunRepo.reclaim_active`（全仓唯一无 principal 的库写）；回收已挂 `app/main.py` lifespan 的调用点，`start()` 的调用方待 T5.2）。下一项：**M5** T5.1（`agent/sse.py`：EventHub/SSE/`Last-Event-ID` 重放；接手 T4.5 两条 —— 实现 `RunEventBus`、reducer 的"终态无配对 message.completed ⇒ aborted"规则），随后 T5.2 剩余路由把 `RunManager.start()` 接上真实调用方。
+> 当前进度：**31 / 81 TODO 完成**（r3.34）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 收官**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）；**T4.5 ✅ ⇒ M4 收官**（`agent/runner.py`：RunManager 进程内 task 监督 + cancel 两张脸 + 崩溃兜底"行是记录" + 开机回收三个 active 态；新增 `RunRepo.reclaim_active`（全仓唯一无 principal 的库写）；回收已挂 `app/main.py` lifespan 的调用点，`start()` 的调用方待 T5.2）。**T5.1 ✅**（`agent/sse.py`：`EventHub` 只送唤醒、帧一律来自 `event_log` 读 ⇒ live ⊆ durable 结构性成立、慢客户端无从阻塞写者；`RunRecorder` 落 `loop.EventSink`（delta 批量、shape 事件即时落库）；`Event` 信封落 `agent/events.py`；接手 T4.5 两条 —— hub 顶上 `RunEventBus` 接缝（删 `EventLogBus`，`main.py` 已改接），aborted 气泡规则**留在 reducer**（本层保证两条投递路径的顺序事实 + 测试内参考 fold 钉死），`main.py` lifespan 关停先 `events.close()` 再关 DB）。下一项：**T5.2 剩余路由**（threads/messages/runs/stream，把 `RunManager.start()` 与 `hub.stream()` 接上真实调用方）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -161,15 +161,16 @@ class ConfigStore:  # 持有当前 snapshot；swap() 先构建+校验新快照�
 #   permissions.yaml 里的 policy 段（那是运维声明的硬约束，不存在"运行时管理员"能改它）。
 # 同名冲突（skill slug / tool name / mcp server name / hook matcher）→ error，不允许静默覆盖。
 
-# app/agent/events.py —— 事件信封（所有对外流式都用它）
+# app/agent/events.py —— 事件信封（所有对外流式都用它；T5.1 落地，§7 的帧即它的 JSON）
 class Event(BaseModel):
     v: Literal[1]
     seq: int                 # run 内单调
     cursor: int              # event_log.id = SSE Last-Event-ID
     ts: datetime
-    thread_id: UUID
-    run_id: UUID
-    source_run_id: UUID | None   # subagent 事件转发时指向子 run
+    thread_id: str          # id 一律用 TEXT 正典形式（`db/_common.as_entity_id` 归一
+    run_id: str             #   UUID|str → str）；早期草图的 UUID 类型会让每次转换都要解析，
+                            #   而 TS 侧两种写法都是 string —— T5.1 按存储形式定
+    source_run_id: str | None   # subagent 事件转发时指向子 run
     type: EventType
     payload: dict
 
@@ -337,11 +338,38 @@ class RunManager:
 #     status IN RUN_ACTIVE，被抢先终态的行既不改也不返回），本进程在跑的 run 按 id 排除。
 #     这是全仓唯一没有 principal 的库写（先例 `AuditRepo.record(principal=None)`），
 #     因此**不可从 `app/api/**` 到达**（守卫用例）；事件按各行**自己的 user** 追加。
-# 终态事件由注入的 `RunEventBus`（协议，run-addressable；`EventLogBus` 是耐久实现，
-#   T5.1 的 EventHub 换在同一接缝）发出，只在**本层真的写了行**时发 —— 重复的
-#   run.failed 是矛盾不是确认。supervisor 不知道有没有开着的 message 气泡，也不去
-#   猜（读事件尾巴是把 T5.1 的顺序事实放错层）：规则归 reducer ——
+# 终态事件由注入的 `RunEventBus`（协议，run-addressable；实现是 `agent/sse.py` 的
+#   `EventHub`，T5.1 顶掉了原先只落库的 `EventLogBus`——协议不变 ⇒ 本模块的发布点
+#   一行未改）发出，只在**本层真的写了行**时发 —— 重复的 run.failed 是矛盾不是确认。
+#   supervisor 不知道有没有开着的 message 气泡，也不去猜（读事件尾巴是把顺序事实放错
+#   层）：规则归 reducer（T5.4 `web/lib/reduce.ts`）——
 #   **终态 run 事件若没有配对的 message.completed，那个气泡就是 aborted**。
+#   T5.1 交付的是让这条规则站得住的前提，而不是规则本身：见下一条。
+
+# app/agent/sse.py —— T5.1 落地的流门面（ADR-002 的读侧）
+# EventHub = thread 级 fan-out + `RunEventBus` + 读侧；RunRecorder = 一条 run 的
+#   `loop.EventSink`（同一条写路径，两处接缝）；编码层 = §7 的 `id:`/`event:`/`data:`。
+# 五条口径（实现已钉死）：
+#   · **hub 送的是唤醒，不是事件**：写者提交后 signal，读者按自己的 cursor 从
+#     `event_log` 读 ⇒ 每一帧都先是一行已提交的库记录（live ⊆ durable 是结构事实），
+#     慢客户端没有 per-client 缓冲因而无从丢弃、无从阻塞（T5.1"不阻塞 run"的诚实版本），
+#     而 live 与 replay 是同一个循环 —— "流上与重放必须一致"不是一句要记得守的话。
+#   · **delta 批量，shape 事件立刻落库**：`text/thinking/args` delta 走 T2.3 的批量，
+#     其余（message.*、tool_call.*、终态）一律当场 flush —— 否则断线重连可能拿到
+#     `run.cancelled` 排在其取消的那段文本之前，进程死了还会把缓冲里的正文丢在原地。
+#   · **supervisor 写的终态经由该 run 的 recorder 落库**（若 recorder 还在）：让 run
+#     自己攒下的 delta 先写、终态最后写；recorder 不在（开机回收）就走一次性 recorder ⇒
+#     **两个写面是同一条装配**（同一处 redaction / 时钟 / 批量 / 释放规则），外部发布的事件
+#     不会与 loop 自己写的事件长成两种形状。补气泡的是看见全部事件的那一层，不是报丧的那一层。
+#   · **流的结束条件取自生产者的事件序，不取自计时器**：`run.finished` 即止；
+#     failed/cancelled 之后 §7 的 `error` 才是最后一帧（两个生产者都这么发），
+#     在终态帧就掐断会把原因从线上切掉；连接建立时 run 已终态 ⇒ 读完即止，不空挂。
+#     但**「行已终态」单独是太早的证据**（两个生产者都先落行再发帧，loop 是刻意为之：客户端
+#     见帧回读 `GET /runs/{id}` 必须看到一致的行）⇒ 判据是本层的 recorder 注册表：writer 活着
+#     就在册，写过终态即注销。
+#   · **`EventHub.close()` 先 flush 在册 recorder 再关流**（尽力而为，失败只记日志）：关流是最后
+#     一个保证还能写库的时刻，缓冲里那段答复丢了就再也重放不出来。关停顺序见 §11 —— drain 策略
+#     归 T13.5，故今天被 shutdown 打断的 run 仍是下次开机的回收对象，区别是它的记录不再缺尾。
 
 # app/tools/base.py
 @dataclass(frozen=True)
@@ -506,10 +534,11 @@ config/                              # 随项目提交，服务只读
 SSE 细节：
 
 - **cursor = `event_log.id`**；连接时读 `Last-Event-ID` 或 `?after=` → 先重放缺口，再进入 live fan-out（每 thread 一个 `EventHub`，多订阅者）。
-- 15s `: ping` 心跳；服务端不因客户端断开而中止 run（断开 ≠ 取消，取消走 `/cancel`）。
+- 15s `: ping` 心跳（注释帧：心跳不是事实，故没有 `id:`，也不入库；§4 的 `heartbeat` 事件类型留给真正需要耐久的心跳事实）；服务端不因客户端断开而中止 run（断开 ≠ 取消，取消走 `/cancel`）。
+- **fan-out 只传唤醒，帧一律来自 `event_log` 读取**（T5.1 定下：hub 不持有 per-client 队列）⇒ 在线送达的每一条都可重放，慢客户端既不丢帧也无法阻塞 run；`retry:` 帧与下面那两条响应头由 `agent/sse.py` 以常量提供（`SSE_HEADERS`）。
 - run 生命周期与流解耦：`POST messages` 立刻返回，允许后台跑、刷新后重新挂上流 —— 这也是 HITL 长等待的前提。
 - 幂等：`client_msg_id` 唯一约束，重复提交返回同一 `run_id`。
-- 响应头 `Cache-Control: no-cache`、`X-Accel-Buffering: no`（反代关闭缓冲）。
+- 响应头 `Cache-Control: no-cache`、`X-Accel-Buffering: no`（反代关闭缓冲）——与 `retry:` 帧一起由 `agent/sse.py` 提供常量（`SSE_HEADERS`），路由只负责挂上。
 
 ---
 
@@ -602,7 +631,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T5.1 | `agent/sse.py`：EventHub（thread 级 fan-out）、SSE 编码、心跳、`Last-Event-ID` 重放、慢客户端丢弃策略（不阻塞 run）。**接手 T4.5 的两条**：① EventHub 实现 `RunEventBus`（run-addressable，协议已在 `runner.py`）替换 `EventLogBus`，supervisor 的终态事件从此同时落库并推给在线订阅者；② reducer 规则 —— **终态 run 事件若没有配对的 `message.completed`，那个气泡按 `aborted` 收尾**（supervisor 兜底/回收路径无法知道有没有开着的 message，也不去猜） | 集成：断线→重连→无缺失（对比 `event_log`）；**supervisor-only 终态**（模型前的接线错、崩溃、开机回收）在重放与 live 两路上都能闭合气泡 | ⬜ |
+| T5.1 | `agent/sse.py`：EventHub（thread 级 fan-out）、SSE 编码、心跳、`Last-Event-ID` 重放、慢客户端丢弃策略（不阻塞 run）。**落地形态**：hub 传**唤醒**而非事件（帧一律从 `event_log` 读，live ⊆ durable 成结构事实；于是“丢弃策略”不存在 per-client 队列可丢，写者物理上无法等待读者）；`RunRecorder` = `loop.EventSink`（delta 批量、shape 事件即时 flush）；`Event` 信封落 `agent/events.py`（§4）；编码层给 `id:`/`event:`/`data:` + `retry:` + `: ping` + `SSE_HEADERS`（HTTP 路由仍归 T5.2）。**接手 T4.5 的两条**：① EventHub 顶上 `RunEventBus` 接缝并**删除 `EventLogBus`**（`main.py` 改接；`start()`/`reclaim_dangling()` 的终态事件从此既落库又推给在线订阅者）；② reducer 规则 —— **终态 run 事件若没有配对的 `message.completed`，那个气泡按 `aborted` 收尾**：按开工前确认**仍归 reducer**（T5.4 `web/lib/reduce.ts` 是实现处），本层交付它的前提（两条路径顺序一致、终态帧恰送达一次）并以测试内参考 fold 钉死 | 集成：断线→重连→无缺失（对比 `event_log`）；**supervisor-only 终态**（模型前的接线错、崩溃、开机回收）在重放与 live 两路上都能闭合气泡 | ✅ |
 | T5.2 | API：`/threads`、`/threads/{id}/messages`(202+run_id)、`/threads/{id}/stream`、`/runs/{id}(/events)`、`/runs/{id}/cancel`、`client_msg_id` 幂等。**入口装配部分（`app/main.py` lifespan + 服务构建 + session/CSRF 中间件 + 把已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上）已于 2026-11-26 提前落地**（让服务能起、能调既有 API）；剩余 threads/runs/messages/stream 路由 + `client_msg_id` 幂等待 M4 循环就绪后接线 | e2e：POST→读流→终态；重复 `client_msg_id` 同一 run。**入口切片已验**：`create_app` 装配 + `test_main_app.py`（healthz 200 / register 201 / login 200 带 session+csrf cookie / me 200 / capabilities 200 脱敏 / 无 token logout 403 / 无 session me 401 / lifespan 启停关 DB）+ 真 uvicorn 冒烟 | 🔵 入口已落地 |
 | T5.3 | TS 类型生成：`scripts/gen_typescript.py`（pydantic JSON Schema → json-schema-to-typescript）+ `make gen-ts` + 漂移即失败 | `make gen-ts && git diff --exit-code` | ⬜ |
 | T5.4 | `web/` 脚手架：Next.js(App Router)+TS+Tailwind、`lib/api.ts`(CSRF/session)、登录页、`lib/sse.ts` 自解帧、`lib/reduce.ts`(事件→UI state，按 `(run_id,seq)` 去重)、聊天面板流式渲染 | `npm run build`；reducer 有 vitest；浏览器登录+流式对话可用 | ⬜ |
@@ -760,7 +789,7 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
 | **`none` 默认档的功能代价** | agent 不能 `pip install`/`npm i`/`git clone`；镜像缺的工具就是缺的；用户会看到"莫名其妙装不上依赖"的失败 | 工具链预烘焙进 `sandbox/image/Dockerfile`（T6.3）+ `docs/sandbox.md` 说明"加依赖 = 改 Dockerfile + `make sandbox-build`"；bash/命令失败时把 `ENETUNREACH`/`EAI_AGAIN` 翻译成"沙箱无网络，如需网络请改配置"的可读提示（T6.6）；网络模式是配置项不是运行时协商，切换要留审计 |
 | 事件溯源数据膨胀 | DB 变大、重放变慢 | `visibility=internal` 分离、delta 批量落库（T2.3）、retention 裁剪（T13.5） |
 | in-process run 监督与多 worker 冲突 | run 丢失/重复 | v1 强制单进程（启动时检测 `--workers>1` 即拒绝），ADR-014 |
-| SSE 断线重放语义错乱 | UI 丢字/重复字 | cursor 全局单调 + 前端按 `(run_id,seq)` 去重 + `Last-Event-ID` 严格重放测试（T5.1） |
+| SSE 断线重放语义错乱 | UI 丢字/重复字 | cursor 全局单调 + 前端按 `(run_id,seq)` 去重 + `Last-Event-ID` 严格重放测试**（T5.1 已落：帧只来自 `event_log`，断线→重连对比全量行、两路 fold 一致均有用例）** |
 | 权限"自批"漏洞 | 提权 | 无 `always` 档、run 内不写规则文件、resolve 必须带用户身份、session grant 只在内存 + `audit_log`（T7.4/T8.2） |
 | MCP/插件引入任意代码执行 | 服务权限泄漏 | trust 来自 `plugins.yaml`（需评审）+ command hook 无 shell + 脚本可写性校验 + 资源标签审计（T12.4/T12.5） |
 | **mcp SDK 的依赖与导入面较大**（本仓库 37→61 包；client 入口会连带载入整个 `mcp.server` 代码树） | 传递依赖（含 `cryptography`，带原生绑定、历史 CVE 需跟踪）纳入长期审计；进程里存在我们不执行的 server 代码，误用面变大 | 影响可接受，**不设 import 级守卫**（该约束不可执行，见 ADR-007）。口径改为：不实现自己的 MCP server；`cryptography` 不作直接依赖；升级 mcp 前先看 `uv pip tree` 的增量与 `pyjwt[crypto]` 是否仍被 client 拉入 |

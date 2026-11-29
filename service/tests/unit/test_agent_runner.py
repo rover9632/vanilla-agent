@@ -61,7 +61,6 @@ from app.agent.runner import (
     PROCESS_RESTARTED,
     CancelOutcome,
     CancelToken,
-    EventLogBus,
     ReclaimReport,
     RunEventBus,
     RunHandle,
@@ -71,6 +70,7 @@ from app.agent.runner import (
     TerminalBy,
     _as_outcome,
 )
+from app.agent.sse import EventHub
 from app.config.schema import (
     HookConfig,
     MCPConfig,
@@ -373,7 +373,7 @@ class Harness:
         #: The recording bus, for the assertions.
         self.bus = recorder
         #: What the manager is actually wired with — the recorder, or a durable
-        #: :class:`app.agent.runner.EventLogBus` when a test wants the row stream.
+        #: :class:`app.agent.sse.EventHub` when a test wants the real row stream.
         self.wired: RunEventBus = bus if bus is not None else recorder
         self.manager = RunManager(self.runs, events=self.wired)
         self._cancel = cancel
@@ -818,9 +818,10 @@ async def test_supervisor_stamps_a_row_the_loop_never_recorded(
 
 
 async def test_supervisor_terminal_events_are_durable(tmp_path: Path) -> None:
-    """The real ``event_log`` behind :class:`app.agent.runner.EventLogBus`: a
-    client that replays must be able to see that the run ended (invariant #2),
-    including the ``error`` signal §7 promises a client that watches only it."""
+    """The real ``event_log`` behind :class:`app.agent.sse.EventHub` (T5.1 took
+    over the bus seam T4.5 defined): a client that replays must be able to see that
+    the run ended (invariant #2), including the ``error`` signal §7 promises a client
+    that watches only it."""
     path = tmp_path / "vanilla.db"
     migrate_database(path)
     conn = open_connection(path)
@@ -837,7 +838,7 @@ async def test_supervisor_terminal_events_are_durable(tmp_path: Path) -> None:
         conn.close()
     database = SqliteDatabase.open(path)
     try:
-        bus = EventLogBus(EventLogRepo(database))
+        bus = EventHub(EventLogRepo(database))
         h = Harness(database, ["fine"], snapshot=make_snapshot(model="other"), bus=bus)
         await h.make_run(model="m")
         handle = await h.manager.start(h.spec())

@@ -60,7 +60,8 @@
   **接缝的形状**：`RunSpec`（identity + LoopDeps + history）由建 run 行的调用方装配 ⇒ 本层永不读配置（它就是配置层当初预留的 `RunContext`）；`deps.cancel` 被**组合而非替换**（token → 调用方探针 → 缺省读 `run.cancel_requested`），所以绕过 manager 直接写位的调用方仍会在下个边界被看到；终态事件走注入的 `RunEventBus`（run-addressable，与 loop 的 `EventSink` 不同形），`EventLogBus` 是耐久实现、T5.1 的 EventHub 换在同一接缝。
   **全仓唯一没有 principal 的库写**是 `reclaim_active`（先例 `AuditRepo.record(principal=None)`）：一条事务的 compare-and-set（`UPDATE … WHERE status IN RUN_ACTIVE`，被抢先终态的行既不改也不返回），本进程在跑的 run 按 id 排除；事件按各行**自己的 user** 追加；有用例扫 `app/api/**` 钉死它不可从 HTTP 到达。
   42 用例、`runner.py` 与 `db/runs.py` **100%**、全套 **1201 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。**M4 收官**；验证细节见 §2 T4.5 行。
-- **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 入口切片提前落地 🔵**（服务可启动、已调通既有 API）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——下一项 **T5.1**（`agent/sse.py`：EventHub/SSE/`Last-Event-ID` 重放，并接手 supervisor 的两条：实现 `RunEventBus`、reducer 的 aborted 气泡规则），随后 T5.2 剩余路由（threads/messages/runs/stream，把 `RunManager.start()` 接上真实调用方）；开放问题见 §13.2。
+- **2026-11-29 r3.34 / T5.1 ✅**：`app/agent/sse.py` + `agent/events.py` 的 `Event` 信封 + `runner.py` 删 `EventLogBus` + `main.py` 改接 hub —— **SSE 是 `event_log` 的视图**：`EventHub` 只传**唤醒**，帧一律由读者按自己的 cursor 从库里读 ⇒ 在线送达的每一帧都先是一行已提交的记录（live ⊆ durable 是结构事实而非纪律），慢客户端没有 per-client 队列可丢、写者物理上无法等待读者，而 live 与 replay 走同一个循环（"流上与重放必须一致"不再是两条要分别守的承诺）。四条实现口径（delta 批量 / shape 事件即时 flush、supervisor 终态经该 run 的 recorder 落库以保证排在自家 delta 之后、流结束条件取自生产者事件序而非计时器、§8.6 redaction 单点在 append 前）见 §4。接手 T4.5 两条：① hub 顶上 `RunEventBus` 接缝并删除只落库的 `EventLogBus`（协议未动 ⇒ runner 发布点零改动，`main.py`/lifespan 改接）；② aborted 气泡规则**按开工前确认仍归 reducer**（T5.4 `web/lib/reduce.ts`），本层交付其前提并用测试内参考 fold 钉住两路一致。36 用例、`sse.py` 99%（唯一未覆盖行是一处防御分支）、八条变异自证各自让对应用例失败、全套 **1242 passed + 1 deselected(live)**、`make lint`（ruff/format/pyright 0 error）/`config-check`（0 error，2 条既有 warning）全绿、隐私 grep 干净。验证细节见 §2 T5.1 行。
+- **待办**：**M2 完成**；**M3 收官**（T3.1–T3.5 ✅）；**T5.2 入口切片提前落地 🔵**（服务可启动、已调通既有 API）；**M4 收官**：T4.1 ✅（模型接缝 + 离线可测的 scripted client）、T4.2 ✅（openai chunk → `ModelEvent` 归一化，录制 fixture 经真 SDK 解析路径）、T4.3 ✅（ContextBuilder 从快照装配 `ModelRequest`，含历史渲染与 untrusted 包裹）、T4.4 ✅（`agent/loop.py` 主循环 + 状态机定稿 6 态无 `cancelling` + `EventType` 词汇表）、T4.5 ✅（`agent/runner.py` 进程内监督 + 崩溃落 `RUN_FAILED` + 开机回收悬挂 run，回收已挂 lifespan 调用点）——**T5.1 ✅（M5 开工）**（SSE 流门面，见上一行），下一项 **T5.2 剩余路由**（threads/messages/runs/stream，把 `RunManager.start()` 接上真实调用方）；开放问题见 §13.2。
 
 
 ## 2. 已完成 TODO 的实现与验证记录
@@ -361,3 +362,85 @@
 - **评估后不做的事（决定，免得日后重翻）**：曾考虑取消 `config_environ`、把展开源做成 `EnvSettings` 的一个属性从 `load_env()` 单点取出。**不做**，两条理由：① `${env:}` 的名字集不是部署变量白名单（`mcp.yaml`/`hooks.yaml` 里是部署者自选的 `${env:SECRET_*}`），装进白名单对象就是把两件事焊在一起；② `python -m app.config check` 必须能在**完全没有凭据**的机器上审计配置树（T1.6 用 `CHECK_PLACEHOLDER`、缺 key 仍 exit 0），而带校验的 `load_env` 做不到 —— 硬走它要么让 `make lint` 在新克隆上失败，要么让"已校验"的对象里装着占位 key。分工就此定：`load_env` 是部署变量的**校验视图**，`config_environ` 是 `${env:}` 的**展开源**，优先级规则只有一条（实测确认 pydantic-settings 亦先查环境再读 dotenv，用例 `test_config_environ_lets_the_process_environment_win` 钉住本侧）。另记一条实测结论以免误判：`load_env(dotenv_path=...)` 本身工作正常（显式路径与 `None` 都按预期），它的"看起来没生效"来自 `lru_cache(maxsize=1)` 的**按参数记忆**语义 —— 同一组参数重复调返回同一实例、看不到之后的环境变动，这是 T0.2 定的进程单例（`test_load_env_is_a_process_singleton` 钉住），不是缺陷。
 
 - **验证**：新增 5 用例（dotenv-only 可见 / 进程优先 / 无 `.env` 文件不报错 / 显式关闭 / 三者同源）；`tests/unit/test_env.py` 55 用例全过；全套 **984 passed, 1 skipped**；`make lint`（ruff / ruff-format / pyright 0 error）、`make test`、`config-check`（0 error，2 条既有 warning）全绿；隐私 grep 干净（用例值均为 `sk-dotenv-only`/`sk-stale` 之类假值）。**未跑**：真实 provider 调用仍未执行（需人工 `make test-live`）。
+
+### M5 SSE 运行时 + 前端骨架
+
+- **2026-11-29 T5.1 ✅ —— `app/agent/sse.py`：EventHub / RunRecorder / SSE 编码（`event_log` 的读侧）**
+
+  **两条范围开工前由用户选定**（不是实现中途改口）：**(a) aborted 气泡规则留在 reducer** ——
+  plan 原文写"归 reducer"而验收列写"重放与 live 两路都能闭合气泡"，二者对"谁实现"欠定；
+  选定按字面归 reducer（T5.4 `web/lib/reduce.ts`），本层交付使该规则站得住的**前提**：终态帧在两条路上按库序送达一次，
+  并在测试里放一份参考 fold 把规则写成可执行的规格（服务端若替客户端补一行，`event_log` 就不再是那条流的全部真相）。
+  **(b) 删除 `EventLogBus`** —— plan 的措辞是"替换"；留着等于留两条写终态事件的路径（`RunEventBus` 协议本身不动）。
+
+  **核心决定：hub 送的是唤醒，不是事件。** 写者提交后 `signal`，读者拿自己的 cursor 从 `event_log` 读下一批。
+  四条后果写进模块 docstring：① **live ⊆ durable 成为结构事实**（一帧不可能先于它的行存在），"断线→重连→无缺失"
+  因此是对唯一副本的比较，而不是对两份真相的对账；② **一条投递路径**：新连接、重连、在线跟随是同一个循环，
+  顺序 bug 同时是三个场景的 bug —— 比"三份都别写错"便宜；③ **没有丢弃策略可配，因为没有 per-client 缓冲**：
+  `asyncio.Event.set()` 不阻塞、不会溢出、不丢数据，落后再多的读者下一次多读几行即可（T5.1 要求的"不阻塞 run"
+  由此是构造性质而非策略；内存上界是 `limit`（每次读的行数），不是会静默扔掉用户答复的队列）；
+  ④ fan-out 成本按 flush 而非按事件（delta 批量 ⇒ token 风暴按批量节奏唤醒）。
+  代价如实记下：一个落后读者每次唤醒付一次 `SELECT`（读池，T2.1），N 个订阅者 ⇒ N 次读；
+  M5 的每用户一两页不构成问题，若将来出现"百订阅者同 thread"再在同一 seam 换共享读。
+
+  **写侧四条口径**：
+  · **delta 批量，shape 事件立刻落库** —— `text/thinking/args` delta 走 T2.3 的 `每 N 个或 200ms`，
+    其余（`message.*`/`tool_call.*`/终态）一律当场 flush。理由不是延迟而是**顺序与不搁浅**：
+    否则一个重连中的客户端可能拿到 `run.cancelled` 排在它取消掉的那段文本**之前**，而进程带着缓冲死去会把正文丢在原地。
+  · **supervisor 写的终态经该 run 的 `RunRecorder` 落库**（recorder 还在时）：`run.failed` 与该 run 攒下的 delta
+    进同一次 `append_batched`，于是"自己的 delta 在前、终态在后"是写序而非读序。这正是 T4.5 拒绝做的事
+    （supervisor 不读事件尾巴去猜），因为顺序事实的拥有者是产出序列的那一层。
+  · **recorder 见到终态事件即自我注销**（写失败也注销，`finally`）：不留注册表泄漏；T5.2 的弃跑路径用 `aclose()`
+    （先 flush 再注销），否则缓冲区就是客户端答复上的一个洞。
+  · **`EventInput.ts` 由 recorder 盖**（走 `app.core.clock`）：在线帧与重放行必须逐字节相同，且 FakeClock 才能排序断言。
+  写失败**故意向 loop 传播**（真相流写不下去就是运行不完整），而 `notify` 不可能失败。
+
+  **§8.6 redaction 只有一个点**：`redact_payload` 走叶子（`redact_secrets` 与日志/audit 同一套模式），在 append 之前。
+  因为读侧就是库，"写前脱敏"顺带就是"线上脱敏"—— 若把内存里的 payload 直接推给订阅者，泄的正是库小心没存的东西。
+  结构化遍历而非"序列化→正则→再解析"：payload 是客户端要渲染的文档，对 JSON 文本跑正则会误伤模型口述里**长得像**密钥的内容，
+  却不会漏掉任何真正的秘密。JSON 表达不了的值强制降级为文本（bytes 解码而非 base64 —— 工具二进制输出的 base64 正是 §8.6 不想上流的东西，
+  该发的是 artifact 引用），理由是"调用方的方便"不该在终态行已写完之后把一个 run 变成失败。
+
+  **流的结束条件取自生产者的事件序，不取自计时器**：`run.finished` 即止；failed/cancelled 之后 §7 的 `error` 才是最后一帧
+  （`loop._finish` 与 `RunManager._publish_terminal` 两个生产者都这么发），在终态帧就掐断会把原因从线上切掉。
+  连接建立时 run 已终态 ⇒ 读空即止（否则刷新过一次页面的客户端挂着一个永远不会有人写的连接）。
+  唯一能留连接打开的情形是"`error` 行没写进去"，而那同时是一个记录已经坏了的 run —— 用计时器掩盖它更糟。
+
+  **其余落在同一处**：`: ping` 是注释帧，**不是事件**（没有 cursor，也不入库；§4 的 `heartbeat` 类型留给真正需要耐久的心跳）；
+  `Event` 信封住 `agent/events.py`（§4 的归属），但 `events.py` 仍不 import `app.db` —— 行的转换在 `sse.py`，
+  它是唯一同时看得见两侧的地方；一行读不懂（未知 `type`、坏 `ts`）⇒ **跳过并记 cursor 日志**而非终止所有客户端的流
+  （行比代码长寿，retention 是 T13.5 的）；`SSE_HEADERS`/`retry:` 帧随编码器提供，§7 的响应头契约因此与格式同处，T5.2 不会漏；
+  `subscribe` 在已关闭的 hub 上给出一个"生来就过期"的订阅（读者的流自己结束，而不是挂在没人再 notify 的 hub 上）；
+  `hub.close()` 挂在 lifespan teardown，**先于** `db.close()`（DB 关了还去读缺的正是无法回答的读）。
+  本模块无 HTTP（FastAPI 不进这个文件 ⇒ 重放用例不需要服务器），无跨进程 fan-out（ADR-014；读侧已经写成"从库读"，
+  真要跨进程只需把唤醒换成轮询 `MAX(id)`）。
+
+  **验证**（`tests/unit/test_agent_sse.py`，36 用例；真 SQLite + 真 loop + 真 supervisor，无 FastAPI/无 monkeypatch）：
+  验收列逐条 —— 断线→重连→无缺失（把 loop 停在一次 emit 内、断开读者、以最后 cursor 重连，
+  并集与 `event_log` 的 ui 行**逐项相等**且无重无缺）；live 与 replay 逐事件相等（cursor/seq/payload 全等）；
+  supervisor-only 终态的**开机回收**与**崩溃兜底**两种形状在两条路上 fold 出同一个 `aborted` 气泡；
+  从不读的消费者不能阻止 run 完成（且它事后再读一条不少）。其余：`Last-Event-ID` 起点、`?run_id=` 视图
+  （迟到者走完整库序但过滤掉别人的行）、thread/owner 隔离（§8.2 空读非 oracle）、internal 可见性分叉、
+  两 run 同 thread 的 cursor 单调 + `(run_id,seq)` 唯一 + 每 run `seq` 无洞、页面小于库仍全量交付、
+  帧格式与 `data:` 不可伪造边界、心跳无 id 且零行、run 结束后流自行结束、已终态不空挂、hub 关闭结束在线流、
+  误用守卫（空 id / `heartbeat_s<=0` / `limit<1`）、`RunEventBus` 与 `EventSink` 两个协议接缝的签名对齐断言
+  （参数名与默认值都算 —— loop 用关键字调用）。
+  `sse.py` **99%**（唯一未覆盖行是 `_release_subscription` 的防御分支：注册表被清空后仍去注销，当前不变量下不可达）；
+  评审后回写 §4/§7 的三条口径（不是风格问题，是契约）：**写面只有一个** —— 外部发布走一次性
+  `RunRecorder`，否则 supervisor 路径上的 redaction / 时钟 / 批量 / 释放规则会与 loop 路径各自漂移；
+  **「run 行已终态」不足以判定流该结束** —— 判据是本层的 recorder 注册表（writer 活着就在册，写过终态即注销）；
+  **`EventHub.close()` 先 flush 在册 recorder 再关流** —— 那是最后一次保证能写库的时刻。
+  连带清掉两处因本次改动而变陈旧的叙述：`docs/architecture.md` 仍把 `EventLogBus` 写成现行实现、
+  `app/main.py` 的装配注释仍说 fan-out「将来」换进同一接缝。
+  八条变异自证：**断开 recorder 路由** → 搁浅/乱序用例红、**去掉写侧 redaction** → 秘密上 wire 用例红、
+  **在终态帧掐流** → 四条 §7/error 相关用例红、**从不按边界 flush** → 三条红、
+  **丢弃 `EventBatcher.append` 的 count-trigger 返回值**（边界事件恰好把批次写满时行落库了却不唤醒读者，
+  在线客户端要等下一次心跳才发现答复已经耐久 —— 用例把 `heartbeat_s` 故意调到极大，唤醒是唯一可能的来源）、
+  **`close()` 不清缓冲**、**仅凭 run 行判定流该结束**（两个生产者都是先落行再发帧 ⇒ 恰好在那个窗口连上的流
+  一帧终态都没收到就结束）、**`retry:` 帧先于参数校验**（配置错的间隔变成「一个帧然后沉默」的 200，
+  客户端会当成断连无限重连）→ 各让对应用例红。
+  配套：`test_agent_events.py` 增 5 条信封守卫（键集与顺序、JSON 稳定形状含 `source_run_id: null`、
+  `seq`/`cursor` 两轴独立、frozen + extra=forbid、未来 wire name 不静默解码）；
+  `test_agent_runner.py` 的"终态事件耐久"用例改走真 hub（同一接缝，断言未变）。
+  全套 **1242 passed + 1 deselected(live)**；`make lint`（ruff / ruff-format / pyright 0 error）、`make test`、
+  `config-check`（0 error，2 条既有 warning）全绿；隐私 grep 干净（用例值均为 `sk-…`/`@example.test` 假值）。
