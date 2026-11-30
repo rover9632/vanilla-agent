@@ -45,7 +45,7 @@ export default function LoginPage() {
       // redirect, but it is what makes `/` see an authenticated session without a second
       // round trip of its own if the user comes back here.
       void refresh();
-      router.replace("/chat");
+      router.replace("/chat/new");
     } catch (cause) {
       setError(message(cause));
       setBusy(false);
@@ -105,8 +105,11 @@ export default function LoginPage() {
       ) : null}
 
       <p className="text-xs text-stone-500">
-        Accounts are created by the operator or through registration when it is
-        open.
+        No account yet?{" "}
+        <a href="/register" className="text-sky-700 hover:underline">
+          register
+        </a>{" "}
+        — or ask the operator to create one.
       </p>
     </main>
   );

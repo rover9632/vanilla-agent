@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * The chat panel's state machine (docs/plan.md T5.4's "聊天面板流式渲染").
+ * The chat panel's state machine (T5.4's streaming panel, reshaped by T5.5's routing).
  *
  * This is where the three layers meet, and the interesting part is what happens at their
  * seams:
@@ -16,10 +16,19 @@
  *   run row *before* it emits the terminal event, precisely so a client that reacts to the
  *   event by reading the API sees a consistent pair. Refetching earlier can miss the last
  *   assistant row; refetching on a timer is a race with a nicer name.
- * - **Reload reattaches.** §7's run lifecycle is decoupled from the request, so a page
- *   that comes back with `active_run` set opens the stream at `after=0` and replays the
- *   run's durable rows through the same reducer that watched it live. The reducer's
- *   `(run_id, seq)` dedupe is what makes that replay idempotent.
+ * - **The URL is the thread.** T5.5 moved thread identity from `sessionStorage` to the
+ *   route: `/chat/<id>` *is* the open thread, so reload reattaches without a stash and the
+ *   sidebar can link. But Next may keep one component instance mounted when only the
+ *   dynamic segment's *value`* changes (`/chat/A → /chat/B`), so this hook cannot assume
+ *   `threadId` is constant: the panel state carries the thread id it belongs to, reads go
+ *   through `view` (a mismatch renders `blank(threadId)` — which *is* the "loading the new
+ *   thread" state, not a pile of effect resets), and every async write carries an epoch
+ *   stamp that the boot effect invalidates on switch. A route change thus needs no
+ *   reset-effect; the old thread's late arrivals are simply not the current view.
+ * - **After a first send creates the thread, the panel replaces `/chat/new → /chat/<id>`.**
+ *   Whether that remounts or reuses this instance, the next read is `getThread` with
+ *   `active_run`, which re-attaches at `after=0` and replays durable frames through the
+ *   same reducer — the path T5.4 already accepted for manual reloads, dedupe and all.
  *
  * Nothing here knows the service's address: `lib/api.ts` speaks `/api/v1/...` and the
  * proxy in `next.config.ts` carries it, which is what keeps the session cookie first-party.
@@ -36,11 +45,18 @@ import {
   newClientMsgId,
   postMessage,
 } from "@/lib/api";
+import { describe } from "@/lib/describe";
 import { emptyChat, isRunOver, reduce, runs } from "@/lib/reduce";
 import type { ChatUiState, RunUi } from "@/lib/reduce";
 import { openEventStream } from "@/lib/sse";
 import type { EventStreamHandle, StreamStatus } from "@/lib/sse";
-import type { MessageView, ThreadView } from "@/types/generated/api";
+import { firstUserText, seedDerivedTitle } from "@/lib/titles";
+import { notifyThreadsChanged } from "@/lib/useThreads";
+import type {
+  MessageView,
+  ThreadDetail,
+  ThreadView,
+} from "@/types/generated/api";
 
 /** `app/api/messages.py`'s `MAX_PAGE` (500) mirrored deliberately: asking for more than the
  *  server's ceiling is a 422, and asking for its default (50) would turn an ordinary thread
@@ -51,14 +67,9 @@ const HISTORY_PAGE = 500;
  *  in practice. It exists so a pathological thread cannot turn mounting the panel into an
  *  unbounded request loop. Reaching it is *reported* (`historyTruncated`), never presented as
  *  "the whole conversation" — and because §7 pages forward only, a capped walk holds the
- *  oldest rows, which is what the banner then says. Anchored/backward history paging is
- *  T5.5's thread work. */
+ *  oldest rows, which is what the banner then says. Anchored/backward history paging stays
+ *  out of scope (the panel shows a prefix and says so, same as T5.4). */
 const HISTORY_PAGES = 20;
-
-/** Where the panel keeps its thread across a reload. sessionStorage, not localStorage:
- *  a thread is not a credential, and "this tab is looking at this conversation" should die
- *  with the tab rather than be shared with a second window showing a different user. */
-const THREAD_KEY = "vanilla.thread";
 
 export type PanelStatus =
   | "loading"
@@ -69,8 +80,16 @@ export type PanelStatus =
   | "cancelling"
   | "offline";
 
-export interface ChatPanel {
-  thread: ThreadView | null;
+interface PanelData {
+  /** The thread these fields belong to. Reads compare it against the route. */
+  key: string | null;
+  /** The opened thread, or null: none yet (bare `/chat/new`) / not finished loading /
+   *  gone (`missing`). */
+  thread: ThreadDetail | null;
+  /** The route names a thread and the load has not answered yet. */
+  loading: boolean;
+  /** The route named a thread and the service 404'd it: a dead link, said as such. */
+  missing: boolean;
   /** Persisted rows (history), ascending by `seq`. */
   messages: MessageView[];
   /** True when `HISTORY_PAGES` was exhausted: what is on screen is a prefix, not the
@@ -78,41 +97,80 @@ export interface ChatPanel {
    *  look like "the conversation started here". */
   historyTruncated: boolean;
   /** The live fold, for what history does not contain yet. */
-  liveRuns: RunUi[];
-  status: PanelStatus;
+  chat: ChatUiState;
   /** Stream transport state, kept separate from `status`: §7's 断开 ≠ 取消 means a dropped
    *  stream is not a stopped run, and the panel must be able to say exactly that. */
   stream: StreamStatus | "idle";
   error: string | null;
+}
+
+function blank(threadId: string | null): PanelData {
+  return {
+    key: threadId,
+    thread: null,
+    loading: threadId !== null,
+    missing: false,
+    messages: [],
+    historyTruncated: false,
+    chat: emptyChat(),
+    stream: "idle",
+    error: null,
+  };
+}
+
+export interface ChatPanel {
+  thread: ThreadDetail | null;
+  loading: boolean;
+  missing: boolean;
+  messages: MessageView[];
+  historyTruncated: boolean;
+  liveRuns: RunUi[];
+  status: PanelStatus;
+  stream: StreamStatus | "idle";
+  error: string | null;
   send: (content: string) => Promise<void>;
   stop: () => Promise<void>;
+  /** Re-read thread + history and re-attach if a run is still live — the button behind
+   *  the "stream stopped before the run finished" strip. Catch-up is an API fact
+   *  (`event_log`), not a page-lifecycle fact, so it runs in place of a reload. */
+  retry: () => Promise<void>;
   reset: () => void;
 }
 
-function readStoredThread(): string | null {
-  if (typeof window === "undefined") return null;
-  return window.sessionStorage.getItem(THREAD_KEY);
+/** `POST /threads` answers a `ThreadView`; the panel's state is the detail shape.
+ *  A brand-new thread provably has no active run (nothing was ever submitted on it),
+ *  so the widening is honest rather than an `as` on a nullable field. */
+function asDetail(thread: ThreadView): ThreadDetail {
+  return { ...thread, active_run: null };
 }
 
-function writeStoredThread(threadId: string | null): void {
-  if (typeof window === "undefined") return;
-  if (threadId === null) window.sessionStorage.removeItem(THREAD_KEY);
-  else window.sessionStorage.setItem(THREAD_KEY, threadId);
-}
-
-export function useChat(enabled: boolean): ChatPanel {
-  const [thread, setThread] = useState<ThreadView | null>(null);
-  const [messages, setMessages] = useState<MessageView[]>([]);
-  const [historyTruncated, setHistoryTruncated] = useState(false);
-  const [chat, setChat] = useState<ChatUiState>(emptyChat);
-  const [stream, setStream] = useState<StreamStatus | "idle">("idle");
+export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
+  const [panel, setPanel] = useState<PanelData>(() => blank(threadId));
   const [sending, setSending] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const handle = useRef<EventStreamHandle | null>(null);
-  /** Runs whose terminal frame already triggered the history refetch. Declared above its
-   *  readers so neither the effect nor `reset` reaches for something defined later. */
-  const settledRef = useRef<Set<string>>(new Set());
+  /** Runs whose terminal frame already triggered the history refetch. Re-stamped when a
+   *  load lands for a new key (below), because "already refetched" is thread trivia. */
+  const settledRef = useRef<{ key: string | null; runs: Set<string> }>({
+    key: threadId,
+    runs: new Set(),
+  });
+  /** Load/stream generation, bumped on boot-effect re-runs and resets: an async write
+   *  from the previous thread cannot land on the next one's view. */
+  const epoch = useRef(0);
+
+  // The render-side key check: a panel still holding thread A's data reads as
+  // `blank(B)` the moment the route names B — no effect writes needed to get there.
+  const view = panel.key === threadId ? panel : blank(threadId);
+
+  const patch = useCallback(
+    (part: Partial<PanelData>): void => {
+      setPanel((current) =>
+        current.key === threadId ? { ...current, ...part } : current,
+      );
+    },
+    [threadId],
+  );
 
   /**
    * Load the whole persisted transcript.
@@ -121,16 +179,19 @@ export function useChat(enabled: boolean): ChatPanel {
    * again from here"), so one page is the *oldest* rows — showing that and letting a live run
    * append below it would silently drop the recent conversation, which is the part the user
    * is looking for. Hence: walk the pages. `HISTORY_PAGES` caps the walk so a pathological
-   * thread cannot make mounting the panel an unbounded request loop; hitting the cap is
+   * thread cannot make mounting the panel into an unbounded request loop; hitting the cap is
    * reported in state rather than passed off as the whole history.
+   *
+   * The walk doubles as the current thread's title seed: the first row of the first page is
+   * the first user message (`lib/titles.ts` rule 1 — display-only, never sent back).
    */
   const refreshMessages = useCallback(
-    async (threadId: string): Promise<void> => {
+    async (id: string, mine: number): Promise<void> => {
       const collected: MessageView[] = [];
       let after = 0;
       let complete = false;
       for (let page = 0; page < HISTORY_PAGES; page += 1) {
-        const result = await listMessages(threadId, {
+        const result = await listMessages(id, {
           after_seq: after,
           limit: HISTORY_PAGE,
         });
@@ -141,70 +202,109 @@ export function useChat(enabled: boolean): ChatPanel {
         }
         after = result.next_after_seq;
       }
-      setMessages(collected);
-      setHistoryTruncated(!complete);
+      // Staleness gate is the epoch, not the key: on bare `/chat/new` the panel legitimately
+      // holds a created thread whose id differs from its (null) key while the route
+      // catches up, and every real switch bumps the epoch (boot cleanup / reset).
+      if (mine !== epoch.current) return;
+      setPanel((current) => ({
+        ...current,
+        messages: collected,
+        historyTruncated: !complete,
+      }));
+      seedDerivedTitle(id, firstUserText(collected));
     },
     [],
   );
 
   /** Open (or re-open) the stream for one run. Idempotent by the reducer's dedupe, so
    *  calling this twice for the same run is allowed and costs a replay. */
-  const attach = useCallback((threadId: string, runId: string) => {
+  const attach = useCallback((id: string, runId: string): void => {
     handle.current?.close();
+    const mine = epoch.current;
+    const alive = () => mine === epoch.current;
     const next = openEventStream({
-      threadId,
+      threadId: id,
       runId,
       after: 0,
       onEvent: (event) => {
-        setChat((state) => reduce(state, event));
+        if (!alive()) return;
+        setPanel((current) => ({
+          ...current,
+          chat: reduce(current.chat, event),
+        }));
       },
       onStatus: (status) => {
-        setStream(status);
+        if (!alive()) return;
+        setPanel((current) => ({ ...current, stream: status }));
       },
       onProtocolIssue: (issue) => {
         // A frame that is not an envelope is a contract break, and the only place it
         // can be surfaced is here — the row is durable, so a reconnect will not fix it.
-        setError(`unrecognised event on the stream (${issue.reason})`);
+        if (!alive()) return;
+        setPanel((current) => ({
+          ...current,
+          error: `unrecognised event on the stream (${issue.reason})`,
+        }));
       },
     });
     handle.current = next;
   }, []);
 
-  // Boot: restore the thread, load its history, and reattach to whatever is still running.
-  useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    const threadId = readStoredThread();
+  /** The boot read, shared with `retry` (which asks the same question later). */
+  const loadThread = useCallback(async (): Promise<void> => {
     if (threadId === null) return;
-    (async () => {
-      try {
-        const detail = await getThread(threadId);
-        if (cancelled) return;
-        setThread(detail);
-        await refreshMessages(detail.id);
-        if (cancelled) return;
-        // `active_run` is the row-level truth (§7's detail response carries it exactly so
-        // a client does not have to guess from a stream it has not opened yet).
-        if (detail.active_run !== null) attach(detail.id, detail.active_run.id);
-      } catch (cause) {
-        if (cancelled) return;
-        if (cause instanceof ApiFailure && cause.unauthenticated) return;
-        // A thread that no longer exists (deleted, or another browser profile) is not an
-        // error state worth keeping: forget it and start clean.
-        if (cause instanceof ApiFailure && cause.status === 404) {
-          writeStoredThread(null);
-          return;
-        }
-        setError(describe(cause));
+    const mine = (epoch.current += 1);
+    try {
+      const detail = await getThread(threadId);
+      if (mine !== epoch.current) return;
+      settledRef.current = { key: threadId, runs: new Set() };
+      // Full-object write, not a patch: this is where the key flips, so everything
+      // that belonged to a previous `threadId` must visibly end here.
+      setPanel(() => ({
+        ...blank(threadId),
+        thread: detail,
+        loading: false,
+      }));
+      await refreshMessages(detail.id, mine);
+      if (mine !== epoch.current) return;
+      // `active_run` is the row-level truth (§7's detail response carries it exactly so
+      // a client does not have to guess from a stream it has not opened yet).
+      if (detail.active_run !== null) attach(detail.id, detail.active_run.id);
+    } catch (cause) {
+      if (mine !== epoch.current) return;
+      if (cause instanceof ApiFailure && cause.unauthenticated) return;
+      if (cause instanceof ApiFailure && cause.status === 404) {
+        // A thread that does not exist (deleted, or someone else's id in the URL) is
+        // not a transient error: the address is dead, and the panel says so with a way
+        // back rather than retrying forever.
+        setPanel(() => ({
+          ...blank(threadId),
+          missing: true,
+          loading: false,
+        }));
+        return;
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [enabled, attach, refreshMessages]);
+      setPanel(() => ({
+        ...blank(threadId),
+        error: describe(cause),
+        loading: false,
+      }));
+    }
+  }, [attach, refreshMessages, threadId]);
 
-  // Teardown: the stream is the panel's, not the run's (§7's 断开 ≠ 取消). Closing the
-  // reader is a disconnect; the run keeps going and is reattached on the next mount.
+  // Boot / thread switch. The cleanup is the switch's real teardown: the epoch bump
+  // hides any stream still open for the previous thread, and closing the handle stops
+  // its frames at the source (§7's 断开 ≠ 取消 — the run keeps going server-side).
+  useEffect(() => {
+    if (enabled && threadId !== null) void loadThread();
+    return () => {
+      epoch.current += 1;
+      handle.current?.close();
+      handle.current = null;
+    };
+  }, [enabled, loadThread, threadId]);
+
+  // Unmount teardown, same rule as the switch.
   useEffect(
     () => () => {
       handle.current?.close();
@@ -216,128 +316,149 @@ export function useChat(enabled: boolean): ChatPanel {
   const send = useCallback(
     async (content: string): Promise<void> => {
       const text = content.trim();
-      if (text === "" || sending) return;
+      if (text === "" || sending || view.loading) return;
+      const mine = epoch.current;
       setSending(true);
-      setError(null);
+      patch({ error: null });
       try {
-        let active = thread;
-        if (active === null) {
-          active = await createThread({});
-          writeStoredThread(active.id);
-          setThread(active);
+        const activeId = view.thread?.id ?? threadId;
+        if (activeId === null) {
+          // Bare `/chat`: the thread is created by its first message. The route change
+          // is the panel's reaction to `thread` becoming non-null (see ChatPanel) —
+          // nothing here navigates, so this hook stays drivable without a router.
+          const created = asDetail(await createThread({}));
+          if (mine !== epoch.current) return;
+          setPanel((current) => ({ ...current, thread: created }));
+          notifyThreadsChanged();
+          await postAndAttach(created.id, text);
+        } else {
+          await postAndAttach(activeId, text);
         }
-        // `client_msg_id` (§7's idempotency): a double submit or a reload mid-request
-        // returns the same run_id instead of starting a second run.
-        const accepted = await postMessage(active.id, {
-          content: text,
-          client_msg_id: newClientMsgId(),
-        });
-        await refreshMessages(active.id);
-        attach(active.id, accepted.run_id);
       } catch (cause) {
         if (cause instanceof ApiFailure && cause.unauthenticated) {
-          setError("your session expired — sign in again");
+          patch({ error: "your session expired — sign in again" });
         } else if (cause instanceof ApiFailure && cause.status === 409) {
           // One active run per thread (§7): the panel surfaces it rather than queueing,
           // because "your message was not sent" must never look like "it is being thought
           // about".
-          setError(cause.message);
+          patch({ error: cause.message });
         } else {
-          setError(describe(cause));
+          patch({ error: describe(cause) });
         }
       } finally {
         setSending(false);
       }
+
+      async function postAndAttach(id: string, body: string): Promise<void> {
+        // `client_msg_id` (§7's idempotency): a double submit or a reload mid-request
+        // returns the same run_id instead of starting a second run.
+        const accepted = await postMessage(id, {
+          content: body,
+          client_msg_id: newClientMsgId(),
+        });
+        await refreshMessages(id, mine);
+        if (mine !== epoch.current) return;
+        attach(id, accepted.run_id);
+        notifyThreadsChanged();
+      }
     },
-    [attach, refreshMessages, sending, thread],
+    [
+      attach,
+      patch,
+      refreshMessages,
+      sending,
+      threadId,
+      view.loading,
+      view.thread,
+    ],
   );
 
   const stop = useCallback(async (): Promise<void> => {
-    const open = runs(chat).find((run) => !isRunOver(run));
+    const open = runs(view.chat).find((run) => !isRunOver(run));
     if (open === undefined) return;
     setCancelling(true);
-    setError(null);
+    patch({ error: null });
     try {
       // 幂等 (§7): the response separates the row's facts from what this call did, and
       // the run ends through the stream either way — this call does not close anything.
       await cancelRun(open.runId);
     } catch (cause) {
-      setError(describe(cause));
+      patch({ error: describe(cause) });
     } finally {
       setCancelling(false);
     }
-  }, [chat]);
+  }, [patch, view.chat]);
+
+  const retry = useCallback(async (): Promise<void> => {
+    if (!enabled || threadId === null) return;
+    patch({ error: null });
+    // Same read as boot, in place of a page reload. `loadThread` bumps the epoch, so
+    // the stream it closes cannot be resurrected by a late frame.
+    await loadThread();
+  }, [enabled, loadThread, patch, threadId]);
 
   const reset = useCallback((): void => {
+    epoch.current += 1;
     handle.current?.close();
     handle.current = null;
-    writeStoredThread(null);
-    setThread(null);
-    setMessages([]);
-    setHistoryTruncated(false);
-    // The "already refetched on terminal" memo is per-thread bookkeeping: leaving it
-    // populated would make the next thread's first finished run look already handled.
-    settledRef.current = new Set();
-    setChat(emptyChat());
-    setStream("idle");
-    setError(null);
-  }, []);
+    setPanel(blank(threadId));
+    setSending(false);
+    setCancelling(false);
+  }, [threadId]);
 
   // Terminal frame seen → refetch history, so the persisted rows (with their parts and
   // message ids) replace the streamed ones. Ordered after `refreshMessages`' set, and the
   // dedupe by message id makes the two renders agree regardless of which lands first.
   useEffect(() => {
-    if (thread === null) return;
-    const finished = runs(chat).filter(
-      (run) => isRunOver(run) && !settledRef.current.has(run.runId),
+    if (view.thread === null) return;
+    const finished = runs(view.chat).filter(
+      (run) => isRunOver(run) && !settledRef.current.runs.has(run.runId),
     );
     if (finished.length === 0) return;
-    for (const run of finished) settledRef.current.add(run.runId);
-    void refreshMessages(thread.id).catch((cause) => setError(describe(cause)));
-  }, [chat, thread, refreshMessages]);
+    for (const run of finished) settledRef.current.runs.add(run.runId);
+    // The refetch is the effect's external-system read; the state write waits for it.
+    // The sidebar cares too (a settled run moves the thread row), hence the notify.
+    refreshMessages(view.thread.id, epoch.current).then(
+      () => notifyThreadsChanged(),
+      (cause: unknown) => patch({ error: describe(cause) }),
+    );
+  }, [patch, refreshMessages, view.chat, view.thread]);
 
-  const open = runs(chat).some((run) => !isRunOver(run));
+  const openRuns = runs(view.chat).some((run) => !isRunOver(run));
   const status: PanelStatus = !enabled
     ? "loading"
-    : stream === "reconnecting"
-      ? "reconnecting"
-      : stream === "failed"
-        ? "offline"
-        : sending
-          ? "sending"
-          : cancelling
-            ? "cancelling"
-            : open
-              ? "streaming"
-              : "ready";
+    : view.loading
+      ? "loading"
+      : view.stream === "reconnecting"
+        ? "reconnecting"
+        : view.stream === "failed"
+          ? "offline"
+          : sending
+            ? "sending"
+            : cancelling
+              ? "cancelling"
+              : openRuns
+                ? "streaming"
+                : "ready";
 
   // Memoised rather than computed inline: the panel's `rows` memo keys on this value, and a
   // fresh array identity every render would throw that memo away for no reason. `chat` is a
   // new object exactly when an event landed, which is the only time this can change.
-  const liveRuns = useMemo(() => runs(chat), [chat]);
+  const liveRuns = useMemo(() => runs(view.chat), [view.chat]);
 
   return {
-    thread,
-    messages,
-    historyTruncated,
+    thread: view.thread,
+    loading: view.loading,
+    missing: view.missing,
+    messages: view.messages,
+    historyTruncated: view.historyTruncated,
     liveRuns,
     status,
-    stream,
-    error,
+    stream: view.stream,
+    error: view.error,
     send,
     stop,
+    retry,
     reset,
   };
-}
-
-/** The one place the panel turns a failure into a sentence. Codes are kept out of the
- *  copy except where the code *is* the explanation (`internal_error`). */
-function describe(cause: unknown): string {
-  if (cause instanceof ApiFailure) {
-    if (cause.code === "network_error") return "cannot reach the service";
-    if (cause.code === "malformed_response")
-      return "the service returned an unexpected body";
-    return cause.message;
-  }
-  return cause instanceof Error ? cause.message : "unknown error";
 }

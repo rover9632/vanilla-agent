@@ -1,3 +1,4 @@
+import { Markdown } from "@/components/Markdown";
 import type { BubbleUi, RunUi } from "@/lib/reduce";
 import type { MessagePartView, MessageView } from "@/types/generated/api";
 
@@ -12,9 +13,11 @@ import type { MessagePartView, MessageView } from "@/types/generated/api";
  * watching when it was written. Normalizing here makes the *stream* the interesting case and
  * history the boring one, which is the direction the design wants.
  *
- * No markdown, no syntax highlighting: that is T5.5's `markdown + 代码块渲染`. Plain
- * `whitespace-pre-wrap` is the honest interim, and it is the reason this file has no
- * `dangerouslySetInnerHTML` anywhere in it.
+ * Assistant text renders through `Markdown` (T5.5), user text does not: the model is the
+ * markdown author of this conversation, and echoing a user's paste back through a parser
+ * can promote their `# comment` line to a heading. There is still no
+ * `dangerouslySetInnerHTML` in this file, and now no route to it — `react-markdown` drops
+ * raw HTML unless `rehype-raw` is added, which it deliberately is not.
  */
 
 export interface RenderedTool {
@@ -197,12 +200,21 @@ export function MessageRow({ message }: { message: RenderedMessage }) {
         </ul>
       ) : null}
 
-      <p className="whitespace-pre-wrap text-sm leading-relaxed">
-        {message.text}
-        {message.streaming ? (
-          <span className="ml-0.5 animate-pulse">▍</span>
-        ) : null}
-      </p>
+      {message.role === "assistant" ? (
+        <div>
+          <Markdown text={message.text} />
+          {message.streaming ? (
+            <span className="animate-pulse text-stone-400">▍</span>
+          ) : null}
+        </div>
+      ) : (
+        <p className="whitespace-pre-wrap text-sm leading-relaxed">
+          {message.text}
+          {message.streaming ? (
+            <span className="ml-0.5 animate-pulse">▍</span>
+          ) : null}
+        </p>
+      )}
     </article>
   );
 }

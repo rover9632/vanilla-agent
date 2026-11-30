@@ -24,7 +24,7 @@ export default function RootPage() {
   const router = useRouter();
 
   useEffect(() => {
-    if (state === "authenticated") router.replace("/chat");
+    if (state === "authenticated") router.replace("/chat/new");
     if (state === "anonymous") router.replace("/login");
   }, [state, router]);
 

@@ -28,3 +28,67 @@ body {
 ::selection {
   @apply bg-sky-200 text-stone-900;
 }
+
+/*
+ * Markdown typography for `components/Markdown.tsx` (T5.5). Scoped to `.md` and written
+ * as plain element rules rather than pulling in `@tailwindcss/typography`: the plugin's
+ * house style (lists with markers tuned for prose, headings sized for articles) fights a
+ * chat transcript, and `react-markdown`'s default element set is small enough to style
+ * directly. Code blocks are excluded — `CodeBlock` owns its own chrome, and these rules
+ * must not double-border it.
+ */
+.md :where(p) {
+  margin: 0.35em 0;
+}
+.md :where(p:first-child) {
+  margin-top: 0;
+}
+.md :where(p:last-child) {
+  margin-bottom: 0;
+}
+.md :where(h1, h2, h3, h4, h5, h6) {
+  @apply mt-4 mb-1 font-semibold text-stone-900;
+  font-size: 1em;
+}
+.md :where(h1) {
+  font-size: 1.15em;
+}
+.md :where(h2) {
+  font-size: 1.08em;
+}
+.md :where(ul) {
+  @apply my-2 list-disc pl-5;
+}
+.md :where(ol) {
+  @apply my-2 list-decimal pl-5;
+}
+.md :where(li) {
+  margin: 0.15em 0;
+}
+.md :where(li > p) {
+  margin: 0;
+}
+.md :where(a) {
+  @apply text-sky-700 underline;
+}
+.md :where(blockquote) {
+  @apply my-2 border-l-2 border-stone-300 pl-3 text-stone-600;
+}
+.md :where(hr) {
+  @apply my-3 border-stone-200;
+}
+.md :where(:not(pre) > code) {
+  @apply rounded bg-stone-100 px-1 py-px font-mono text-[0.85em];
+}
+.md :where(pre) code {
+  @apply bg-transparent p-0;
+}
+.md :where(table) {
+  @apply my-2 border-collapse text-[13px];
+}
+.md :where(th, td) {
+  @apply border border-stone-200 px-2 py-1 text-left;
+}
+.md :where(th) {
+  @apply bg-stone-100 font-semibold;
+}

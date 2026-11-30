@@ -18,8 +18,18 @@ import type { NextConfig } from "next";
 const API_ORIGIN = process.env.VANILLA_API_ORIGIN ?? "http://127.0.0.1:8000";
 
 const nextConfig: NextConfig = {
-  cacheComponents: true,
-  partialPrefetching: true,
+  // `cacheComponents` / `partialPrefetching` (Next 16 experimental, both shipped ON by
+  // create-next-app at T5.5's scaffold) are turned OFF here. The browser smoke found the
+  // PPR behavior incompatible with this app's one client-fetched, param-driven route
+  // (`/chat/[threadId]`): on a same-route param change the server re-runs `await params`
+  // and renders the new tree into a hidden container while the old one lingers — so a
+  // thread switch left a `display:none` duplicate `ChatPanel` mounted (a second live
+  // `useChat`), and a "new thread" navigation issued during a run's terminal-frame update
+  // sometimes never fired its RSC request (5/5 in a headless repro). Neither experiment
+  // (`usePathname` removal, `partialPrefetching` off) cleared it; disabling
+  // `cacheComponents` does. The cost is zero for THIS app: nothing uses `use cache`, all
+  // data is client-fetched from `/api/v1`, so PPR offered no benefit to trade against the
+  // navigation fragility. Revisit if a future milestone adds server-rendered content.
   // Next 16 dev refuses to serve its client resources to an origin it does not own, and
   // `http://127.0.0.1:3000` is not the same origin as the server's `localhost` bind. The
   // failure is silent and total: the page renders (server HTML), then stays inert, because
