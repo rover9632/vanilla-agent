@@ -100,7 +100,7 @@ async def test_the_stream_follows_a_run_from_start_to_terminal(
         assert body["v"] == 1 and "source_run_id" in body
 
     assert stream.headers["content-type"].startswith("text/event-stream")
-    assert stream.headers["cache-control"] == "no-cache"
+    assert stream.headers["cache-control"] == "no-cache, no-transform"
     assert stream.headers["x-accel-buffering"] == "no", "反代不得缓冲 (§7)"
 
     # The stream was hung up on mid-flight; the run it was watching is untouched by

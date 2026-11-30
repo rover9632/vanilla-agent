@@ -1,0 +1,506 @@
+/**
+ * The service's HTTP face (§7's table, docs/plan.md T5.4).
+ *
+ * Everything here is transport: build the request, carry the two cookies, turn a
+ * non-2xx into one typed failure, hand back the generated response type. No UI
+ * state, no event knowledge — `lib/sse.ts` owns the stream and `lib/reduce.ts`
+ * owns what the stream means.
+ *
+ * Two facts decide the shape of this file:
+ *
+ * 1. **Same-origin, always.** Requests go to `/api/v1/...` against *this* app and
+ *    `next.config.ts`'s rewrite proxies them to the service. The session cookie is
+ *    `SameSite=Lax` (§8.1), so a cross-origin base URL here would not fail loudly —
+ *    it would arrive unauthenticated and every route would answer 401. There is
+ *    deliberately no `baseUrl` option to get wrong.
+ * 2. **The response types are generated, not hand-written** (T5.3): every return
+ *    type below is imported from `@/types/generated/api`, and `make lint`'s
+ *    `gen-ts-check` fails if that file no longer matches the server's pydantic
+ *    models. So a renamed field is a codegen diff, not a runtime `undefined`.
+ */
+
+import type {
+  ApiError,
+  ApiErrorCode,
+  ApiErrorEnvelope,
+  CancelRunResponse,
+  CapabilitiesResponse,
+  CreateThreadBody,
+  LoginBody,
+  LoginResponse,
+  LogoutResponse,
+  MCPServerStatus,
+  MeResponse,
+  MessagePage,
+  PasswordChangeBody,
+  PasswordChangeResponse,
+  PostMessageBody,
+  RegisterBody,
+  RegisterResponse,
+  RunAccepted,
+  RunEventsPage,
+  RunView,
+  ThreadDetail,
+  ThreadListResponse,
+  ThreadView,
+} from "@/types/generated/api";
+
+/** §7's version prefix. The proxy rule in `next.config.ts` is keyed to this. */
+export const API_PREFIX = "/api/v1";
+
+/**
+ * Mirror of `CSRF_COOKIE_NAME` / `CSRF_HEADER_NAME` in `app/auth/csrf.py`, and of
+ * `X-Request-ID` in `app/core/logging.py`. Not generated: they are cookie and
+ * header names, not fields of any wire model, so T5.3 has nothing to derive them
+ * from. That makes this the one place where a server-side rename can go unnoticed
+ * — the failure is never silent, though: the gate answers 403
+ * `permission_denied` on every non-safe request, which is a loud first page load.
+ */
+export const CSRF_COOKIE_NAME = "vanilla_csrf";
+export const CSRF_HEADER_NAME = "X-CSRF-Token";
+export const REQUEST_ID_HEADER_NAME = "X-Request-ID";
+
+/**
+ * Methods that need no CSRF token (`core.csrf.SAFE_METHODS` — the same list the
+ * gate uses, so the client never sends a token the server would ignore).
+ */
+const SAFE_METHODS: ReadonlySet<string> = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * A failure code is the server's `ApiErrorCode`, or one of three client-side
+ * labels for "there was no envelope to read":
+ *
+ * - `network_error`: fetch itself rejected (service down, proxy dead, offline).
+ *   `status` is 0 because no response exists.
+ * - `http_error`: a real status with a body that is not §7's envelope — Starlette's
+ *   own `{"detail": ...}` for an unmatched route or method (the generated types
+ *   document exactly this case), or an HTML error page from a proxy.
+ * - `malformed_response`: a 2xx whose body is not JSON, or not the shape the
+ *   generated type claims. That is a contract break, and reporting it as one beats
+ *   returning `undefined` and letting a renderer throw somewhere else.
+ */
+export type FailureCode =
+  ApiErrorCode | "network_error" | "http_error" | "malformed_response";
+
+export class ApiFailure extends Error {
+  readonly status: number;
+  readonly code: FailureCode;
+  /** Envelope `request_id`, falling back to the `X-Request-ID` header: the id a
+   *  log line is keyed by (§7's error envelope carries it for exactly this). */
+  readonly requestId: string | null;
+  readonly details: Record<string, unknown>;
+  /** True when the server spoke §7's envelope language. False means the message
+   *  is whatever we could scrape, so a UI should not present it as authoritative. */
+  readonly fromEnvelope: boolean;
+
+  constructor(init: {
+    message: string;
+    status: number;
+    code: FailureCode;
+    requestId?: string | null;
+    details?: Record<string, unknown>;
+    fromEnvelope?: boolean;
+    cause?: unknown;
+  }) {
+    super(init.message, { cause: init.cause });
+    this.name = "ApiFailure";
+    this.status = init.status;
+    this.code = init.code;
+    this.requestId = init.requestId ?? null;
+    this.details = init.details ?? {};
+    this.fromEnvelope = init.fromEnvelope ?? false;
+  }
+
+  /**
+   * The one thing every page needs to know about a failure: this session is not
+   * usable, so send the user to /login rather than showing a message.
+   *
+   * Status *and* code, because both sides of that pair are load-bearing. A 401
+   * from the session gate and an `unauthenticated` code from `/auth/me`'s
+   * "session resolved but the user is gone" are the same user-visible event; a
+   * 403 `permission_denied` from the CSRF gate is *not* (the session is fine, the
+   * token is missing) and must not bounce a logged-in user back to the login page.
+   */
+  get unauthenticated(): boolean {
+    return this.status === 401 || this.code === "unauthenticated";
+  }
+}
+
+/** §7's envelope, narrowed from `unknown`. Never trusts a field's type. */
+function asEnvelope(value: unknown): ApiError | null {
+  if (typeof value !== "object" || value === null) return null;
+  const error = (value as Partial<ApiErrorEnvelope>).error;
+  if (typeof error !== "object" || error === null) return null;
+  if (typeof error.code !== "string" || typeof error.message !== "string") {
+    return null;
+  }
+  return error as ApiError;
+}
+
+/** `details` is `Record<string, unknown>` server-side; keep it as-is but never `null`. */
+function asDetails(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * The double-submit token out of a raw `Cookie:`-shaped string (§8.3).
+ *
+ * Split from `csrfToken` so it is testable without a DOM: the interesting cases
+ * are cookie parsing details (an empty value, a `=` inside a base64url token, a
+ * cookie whose *name* merely starts with ours), not document access.
+ *
+ * An empty value means "cleared", which is what `logout` sets — reported as `null`
+ * so a caller does not send an empty header the gate would reject as a mismatch.
+ */
+export function csrfTokenFromCookie(cookieHeader: string): string | null {
+  for (const pair of cookieHeader.split(";")) {
+    const eq = pair.indexOf("=");
+    if (eq < 0) continue;
+    if (pair.slice(0, eq).trim() !== CSRF_COOKIE_NAME) continue;
+    const value = pair.slice(eq + 1).trim();
+    if (value === "") return null;
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      // A token we set is always URL-safe, so a stray `%` is a foreign cookie
+      // jammed into the jar (or a truncation). Refuse it rather than guess: the
+      // server's compare is exact, so sending a mangled value is a 403 anyway and
+      // a 403 with a clear "no token" state is easier to diagnose.
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * The same token from `document.cookie`. `null` means "this browser has never been
+ * issued one", which is legal for the two CSRF-exempt calls and nothing else.
+ *
+ * Not HttpOnly by design (§8.3's mechanism is that the page *can* read this cookie
+ * and cannot read the session bearer), so `document.cookie` is the only way to get
+ * it — and the reason a cross-origin base URL would break here rather than at the
+ * session cookie.
+ */
+export function csrfToken(): string | null {
+  return typeof document === "undefined"
+    ? null
+    : csrfTokenFromCookie(document.cookie);
+}
+
+export type QueryValue = string | number | boolean | null | undefined;
+export type Query = Record<string, QueryValue>;
+
+/** `undefined`/`null` are "do not send this parameter", not "send an empty one":
+ *  the server's own defaults (`after_seq=0`, `limit=50`) are what an absent
+ *  parameter means, and `?after_seq=` would be a 422. */
+export function withQuery(path: string, query?: Query): string {
+  if (query === undefined) return path;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === null || value === undefined) continue;
+    params.set(key, String(value));
+  }
+  const qs = params.toString();
+  return qs === "" ? path : `${path}?${qs}`;
+}
+
+export type FetchLike = (
+  input: string,
+  init?: RequestInit,
+) => Promise<Response>;
+
+/** `fetch` rejects with an `AbortError` when its signal fires (a `DOMException` in browsers,
+ *  sometimes a plain Error with the same name elsewhere). That is the caller stopping a
+ *  request, not a service problem, and it must stay distinguishable from one. */
+function isAbort(cause: unknown): boolean {
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    (cause as { name?: string }).name === "AbortError"
+  );
+}
+
+function asError(cause: unknown): Error {
+  return cause instanceof Error ? cause : new Error(String(cause));
+}
+
+export interface RequestOptions {
+  method?: string;
+  /** JSON body. Sent only when defined — a body-less POST is a legal §7 call. */
+  body?: unknown;
+  query?: Query;
+  signal?: AbortSignal;
+  /** Injection seam for tests (the same reason `build_runtime` takes a
+   *  `client_factory`): nothing in this module needs a live server. */
+  fetchImpl?: FetchLike;
+}
+
+/**
+ * One request, one parsed body, or one `ApiFailure`.
+ *
+ * `path` is API-relative (`/auth/me`); the prefix is added here so no caller can
+ * forget it, and so the proxy rule has exactly one spelling to match.
+ */
+export async function requestJson<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<T> {
+  const method = options.method ?? "GET";
+  const doFetch = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const url = `${API_PREFIX}${path.startsWith("/") ? path : `/${path}`}`;
+  const headers: Record<string, string> = { Accept: "application/json" };
+
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (!SAFE_METHODS.has(method.toUpperCase())) {
+    const token = csrfToken();
+    if (token !== null) headers[CSRF_HEADER_NAME] = token;
+  }
+
+  let response: Response;
+  try {
+    response = await doFetch(withQuery(url, options.query), {
+      method,
+      headers,
+      body:
+        options.body === undefined ? undefined : JSON.stringify(options.body),
+      // Explicit rather than relying on the default: the whole auth model is
+      // cookie-borne, and "same-origin" is the value that keeps it that way if
+      // someone later points this at an absolute URL.
+      credentials: "same-origin",
+      signal: options.signal,
+    });
+  } catch (cause) {
+    // An abort is the caller's own doing (`signal` fired), not an outage. Rewrapping it as
+    // "cannot reach the service" would turn a component unmount into a red banner, so it
+    // propagates unchanged and callers that care can test for `AbortError`.
+    if (options.signal?.aborted || isAbort(cause)) throw asError(cause);
+    throw new ApiFailure({
+      message: "cannot reach the service",
+      status: 0,
+      code: "network_error",
+      cause,
+    });
+  }
+
+  const requestId = response.headers.get(REQUEST_ID_HEADER_NAME);
+  const text = await response.text();
+  let parsed: unknown = null;
+  let jsonOk = false;
+  if (text !== "") {
+    try {
+      parsed = JSON.parse(text);
+      jsonOk = true;
+    } catch {
+      jsonOk = false;
+    }
+  }
+
+  if (!response.ok) {
+    const envelope = jsonOk ? asEnvelope(parsed) : null;
+    if (envelope !== null) {
+      throw new ApiFailure({
+        message: envelope.message,
+        status: response.status,
+        code: envelope.code,
+        requestId: envelope.request_id ?? requestId,
+        details: asDetails(envelope.details),
+        fromEnvelope: true,
+      });
+    }
+    // Starlette's `{"detail": ...}` (unmatched route/method) and any non-JSON body
+    // land here. `detail` is scraped because it is at least the server's words;
+    // `fromEnvelope: false` says the UI may not treat them as a coded reason.
+    const detail =
+      jsonOk && typeof (parsed as { detail?: unknown })?.detail === "string"
+        ? (parsed as { detail: string }).detail
+        : `${method} ${url} failed with ${response.status}`;
+    throw new ApiFailure({
+      message: detail,
+      status: response.status,
+      code: "http_error",
+      requestId,
+    });
+  }
+
+  if (!jsonOk) {
+    throw new ApiFailure({
+      message: "the service returned a body that is not JSON",
+      status: response.status,
+      code: "malformed_response",
+      requestId,
+    });
+  }
+  return parsed as T;
+}
+
+/** An idempotency key for §7's `client_msg_id`: resubmitting the same text after a
+ *  reload returns the same `run_id` instead of starting a second run. */
+export function newClientMsgId(): string {
+  return globalThis.crypto.randomUUID();
+}
+
+// —— /auth/* ————————————————————————————————————————————————————————————————
+
+export function getMe(options?: RequestOptions): Promise<MeResponse> {
+  return requestJson<MeResponse>("/auth/me", { ...options, method: "GET" });
+}
+
+/** Exempt from the CSRF gate (§8.3), and the point where the token is minted. */
+export function login(
+  body: LoginBody,
+  options?: RequestOptions,
+): Promise<LoginResponse> {
+  return requestJson<LoginResponse>("/auth/login", {
+    ...options,
+    method: "POST",
+    body,
+  });
+}
+
+/** Open registration (§8.11), also CSRF-exempt. 201 and deliberately no session. */
+export function register(
+  body: RegisterBody,
+  options?: RequestOptions,
+): Promise<RegisterResponse> {
+  return requestJson<RegisterResponse>("/auth/register", {
+    ...options,
+    method: "POST",
+    body,
+  });
+}
+
+export function logout(options?: RequestOptions): Promise<LogoutResponse> {
+  return requestJson<LogoutResponse>("/auth/logout", {
+    ...options,
+    method: "POST",
+  });
+}
+
+export function changePassword(
+  body: PasswordChangeBody,
+  options?: RequestOptions,
+): Promise<PasswordChangeResponse> {
+  return requestJson<PasswordChangeResponse>("/auth/password", {
+    ...options,
+    method: "POST",
+    body,
+  });
+}
+
+// —— threads / messages —————————————————————————————————————————————————————
+
+export function createThread(
+  body: CreateThreadBody = {},
+  options?: RequestOptions,
+): Promise<ThreadView> {
+  return requestJson<ThreadView>("/threads", {
+    ...options,
+    method: "POST",
+    body,
+  });
+}
+
+export function listThreads(
+  query?: Query,
+  options?: RequestOptions,
+): Promise<ThreadListResponse> {
+  return requestJson<ThreadListResponse>("/threads", { ...options, query });
+}
+
+export function getThread(
+  threadId: string,
+  query?: Query,
+  options?: RequestOptions,
+): Promise<ThreadDetail> {
+  return requestJson<ThreadDetail>(`/threads/${encodeURIComponent(threadId)}`, {
+    ...options,
+    query,
+  });
+}
+
+export function listMessages(
+  threadId: string,
+  query?: Query,
+  options?: RequestOptions,
+): Promise<MessagePage> {
+  return requestJson<MessagePage>(
+    `/threads/${encodeURIComponent(threadId)}/messages`,
+    { ...options, query },
+  );
+}
+
+/** 202 + the run, not the answer: §7's run lifecycle is decoupled from the
+ *  request, which is what lets a reload reattach to a live run. */
+export function postMessage(
+  threadId: string,
+  body: PostMessageBody,
+  options?: RequestOptions,
+): Promise<RunAccepted> {
+  return requestJson<RunAccepted>(
+    `/threads/${encodeURIComponent(threadId)}/messages`,
+    {
+      ...options,
+      method: "POST",
+      body,
+    },
+  );
+}
+
+// —— runs ———————————————————————————————————————————————————————————————————
+
+export function getRun(
+  runId: string,
+  options?: RequestOptions,
+): Promise<RunView> {
+  return requestJson<RunView>(`/runs/${encodeURIComponent(runId)}`, options);
+}
+
+/** Run-local paging by `seq` (the thread stream pages by `cursor`) — §7. */
+export function getRunEvents(
+  runId: string,
+  query?: Query,
+  options?: RequestOptions,
+): Promise<RunEventsPage> {
+  return requestJson<RunEventsPage>(
+    `/runs/${encodeURIComponent(runId)}/events`,
+    {
+      ...options,
+      query,
+    },
+  );
+}
+
+/** Idempotent by contract (§7): repeated calls are all 200, and the response separates the
+ *  row's facts (`status`/`cancel_requested`/`already_terminal`) from what *this* call did
+ *  (`requested`/`interrupted`) — a terminal row is written before its task ends, so the two
+ *  can legitimately disagree. */
+export function cancelRun(
+  runId: string,
+  options?: RequestOptions,
+): Promise<CancelRunResponse> {
+  return requestJson<CancelRunResponse>(
+    `/runs/${encodeURIComponent(runId)}/cancel`,
+    { ...options, method: "POST" },
+  );
+}
+
+// —— capability / diagnostics ————————————————————————————————————————————————
+
+/** §7's user-facing capability view: names and descriptions only — no config source hashes,
+ *  no MCP command lines, no hook matchers. T5.5 renders this and must not reconstruct what
+ *  the service deliberately omits. */
+export function getCapabilities(
+  options?: RequestOptions,
+): Promise<CapabilitiesResponse> {
+  return requestJson<CapabilitiesResponse>("/capabilities", options);
+}
+
+export function getMcpStatus(
+  options?: RequestOptions,
+): Promise<MCPServerStatus[]> {
+  return requestJson<MCPServerStatus[]>("/mcp/status", options);
+}

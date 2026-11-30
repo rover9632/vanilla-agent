@@ -58,5 +58,17 @@ When a fact genuinely requires an environment-dependent number, state it as a de
 
 ## Project status
 
-The repo is a scaffold: `service/pyproject.toml` and an empty `service/tests/`. The README defines the goal: a lightweight, **framework-free** AI agent (no LangChain-style agent framework — direct provider SDK calls behind a small FastAPI service).
+Read it from the files rather than from a summary here — this section deliberately states no
+progress, because progress is exactly what a paragraph in a guidance file goes stale at:
+
+- `docs/plan.md` §9 is the milestone/TODO table with acceptance criteria and checkmarks; its
+  header carries the current count and the "next item" line.
+- `docs/progress.md` holds implementation and verification records for the active milestone;
+  finished milestones are frozen in `docs/progress-history.md`.
+- `docs/architecture.md` is the layering + invariants (§3) + ADR index.
+
+The goal is unchanged: a lightweight, **framework-free** AI agent (no LangChain-style agent
+framework — direct provider SDK calls behind a small FastAPI service). Layout: `config/`
+(versioned assembly files, ADR-015), `service/` (FastAPI + agent runtime + tests), `web/`
+(Next.js frontend), `scripts/` (codegen and operator CLIs), `data/` (untracked runtime state).
 

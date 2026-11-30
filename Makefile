@@ -11,8 +11,13 @@
 #                     一次性准备：`npm ci --prefix scripts/codegen`（缺依赖时
 #                     gen-ts / gen-ts-check 会指名这条命令而不是静默跳过）。
 #     sandbox-build   由 T6.3 提供（sandbox/image/Dockerfile），此前报错退出。
-#     dev             API 进程在 app/main.py（T5.2）出现后自动启用，
-#                     前端进程在 web/package.json（T5.4）出现后自动启用。
+#     web-*           由 T5.4 提供：web-install / web-lint / web-test / web-build
+#                     （+ `web-check` 串三者）。刻意**不**并进 `lint`：Python 侧的
+#                     门槛消费者不该因为没跑过 `npm ci` 而变红，M13 再定是否串起来。
+#                     缺依赖时报错指名 `make web-install`，与 gen-ts 同口径。
+#     dev             两个进程都已启用（app/main.py = T5.2、web/package.json = T5.4）。
+#                     `make dev FAKE_PROVIDER=1` 用脚本化 provider 起 API ——
+#                     前端联调不花钱、不碰网络（scripts/dev_fake_provider.py）。
 
 UV ?= uv
 
@@ -20,17 +25,23 @@ UV ?= uv
 # 由 settings.sandbox.image_tag 重新校验（docs/plan.md §11）。
 SANDBOX_IMAGE ?= vanilla-agent/sandbox:latest
 
-.PHONY: help lint format test test-live dev config-check sandbox-build gen-ts gen-ts-check
+.PHONY: help lint format test test-live dev config-check sandbox-build gen-ts gen-ts-check \
+         web-install web-lint web-test web-build web-check
 
 help:
 	@echo "lint           ruff check + ruff format --check + pyright + config-check + gen-ts-check"
 	@echo "test           pytest -q -m 'not live'（容忍'尚无测试'的退出码 5；tests/ 非空后以真实结果判定）"
 	@echo "test-live      附带真实 provider 调用（需 VANILLA_RUN_LIVE=1 与 OPENAI_API_KEY，会产生花费）"
-	@echo "dev            运行已就绪的进程：uvicorn :8000 与 next dev :3000（守卫见上）"
+	@echo "dev            运行已就绪的进程：uvicorn :8000 与 next dev :3000（FAKE_PROVIDER=1 用脚本化 provider）"
 	@echo "config-check   配置校验 + 密钥扫描（T1.6；未落地时 SKIP）"
 	@echo "sandbox-build  构建沙箱镜像（T6.3；未落地时如实报错）"
 	@echo "gen-ts         线格式模型 -> web/src/types/generated/api.ts（T5.3；会改写该文件）"
 	@echo "gen-ts-check   同上但只比较不写；有漂移即失败（lint 已串它）"
+	@echo "web-install    npm ci --prefix web（T5.4；web-* 其余目标的前置）"
+	@echo "web-lint       eslint + tsc --noEmit（web-check 的一部分）"
+	@echo "web-test       vitest run —— reducer / sse 解帧 / api（docs/plan.md §10）"
+	@echo "web-build      next build（生产构建冒烟）"
+	@echo "web-check      web-lint + web-test + web-build"
 
 lint:
 	cd service && $(UV) run ruff check .
@@ -78,17 +89,56 @@ sandbox-build:
 	@test -f sandbox/image/Dockerfile || { echo "sandbox-build: sandbox/image/Dockerfile 尚不存在（由 T6.3 提供）" >&2; exit 1; }
 	docker build -t $(SANDBOX_IMAGE) sandbox/image
 
+# —— web/（T5.4）——
+#
+# 前端门槛单独成目标，不并进 `lint`：`make lint` 的既有消费者（编辑器、CI 的
+# Python 阶段）不该因为没跑过 `npm ci` 而变红。等 M13 硬化时再决定是否串起来。
+# 缺依赖时报错指名 `make web-install`，与 gen-ts-check 对 scripts/codegen 的口径
+# 一致 —— 静默跳过等于取消这条护栏。
+WEB_DEPS := web/node_modules/.bin/next
+
+web-install:
+	cd web && npm ci
+
+web-lint:
+	@test -x $(WEB_DEPS) || { echo "web-lint: web/ 依赖未安装 —— 先跑 'make web-install'（docs/plan.md T5.4）" >&2; exit 1; }
+	cd web && npm run lint
+	cd web && npm run typecheck
+	@# 与 ruff format --check 同姿态：只比较，不改工作区。生成的 api.ts 也在检查范围内
+	@# （scripts/gen_typescript.py 用同版本 prettier 收尾，T5.3），跳过它等于让两个
+	@# 格式化器悄悄分叉。
+	cd web && npm run format:check
+
+web-test:
+	@test -x $(WEB_DEPS) || { echo "web-test: web/ 依赖未安装 —— 先跑 'make web-install'（docs/plan.md T5.4）" >&2; exit 1; }
+	cd web && npm run test
+
+web-build:
+	@test -x $(WEB_DEPS) || { echo "web-build: web/ 依赖未安装 —— 先跑 'make web-install'（docs/plan.md T5.4）" >&2; exit 1; }
+	cd web && npm run build
+
+web-check: web-lint web-test web-build
+
 dev:
 	@pids=""; \
 	if (cd service && $(UV) run python -c "import app.main") >/dev/null 2>&1; then \
-		echo "dev: api -> uvicorn app.main:app --reload :8000"; \
-		(cd service && $(UV) run uvicorn app.main:app --reload --port 8000) & pids="$$pids $$!"; \
+		if [ "$(FAKE_PROVIDER)" = "1" ]; then \
+			echo "dev: api -> scripted provider :8000（不调 provider、不花钱；见 scripts/dev_fake_provider.py）"; \
+			(cd service && $(UV) run python ../scripts/dev_fake_provider.py) & pids="$$pids $$!"; \
+		else \
+			echo "dev: api -> uvicorn app.main:app --reload :8000"; \
+			(cd service && $(UV) run uvicorn app.main:app --reload --port 8000) & pids="$$pids $$!"; \
+		fi; \
 	else \
 		echo "dev: API 入口 app/main.py 尚不存在（由 T5.2 提供），跳过该进程"; \
 	fi; \
 	if [ -f web/package.json ]; then \
-		echo "dev: web -> next dev :3000"; \
-		(cd web && npm run dev) & pids="$$pids $$!"; \
+		if [ -x $(WEB_DEPS) ]; then \
+			echo "dev: web -> next dev :3000"; \
+			(cd web && npm run dev) & pids="$$pids $$!"; \
+		else \
+			echo "dev: web/package.json 已存在但依赖未安装 —— 跑 'make web-install'"; \
+		fi; \
 	else \
 		echo "dev: web/ 脚手架尚不存在（由 T5.4 提供），跳过该进程"; \
 	fi; \

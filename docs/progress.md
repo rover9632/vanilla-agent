@@ -35,7 +35,8 @@
 
 - **2026-11-29 r3.40 / T5.3 ✅ —— TS 类型生成落地（M5 的"前后端不再手抄"这条线接通）**：`scripts/gen_typescript.py` + `scripts/codegen/{package.json,package-lock.json,compile.mjs}` + 入库产物 `web/src/types/generated/api.ts`（296 行 / 33 个导出类型）+ `tests/unit/test_typescript_codegen.py`（13 例）+ `test_repo_hygiene.py` 四处断言 + `Makefile` 的 `gen-ts-check` 串进 `lint`。三条范围决定开工前由用户选定（错误信封纳入、payload 维持 `unknown`、单文件产物），见 §2「T5.3」行。全套 **1339 passed + 1 skipped(live)**、`make lint`（ruff / format / pyright 0 error / `config-check` / 新的 `gen-ts-check`）全绿；`make gen-ts` 两次运行字节一致，人为脏化产物与伪造信封必出键两条变异各自让对应用例红。
 
-- **当前状态（2026-11-29）**：**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）；**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮；服务可起、可注册登录、可建 thread、可发消息起 run、可挂流、可 cancel）；**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T5.4**（`web/` 脚手架：Next.js(App Router)+TS+Tailwind、`lib/api.ts`(CSRF/session)、登录页、`lib/sse.ts` 自解帧、`lib/reduce.ts` 事件→UI state —— 消费的正是 `web/src/types/generated/api.ts`）；开放问题见 `plan.md` §13.2。
+- **2026-11-30 r3.41 / T5.4 ✅**：`web/` 脚手架（Next.js App Router + TS strict + Tailwind v4，`create-next-app --empty` 生成后收敛）+ `lib/{api,sse,reduce}.ts` + `/login` + `/chat` 流式面板 + `scripts/dev_fake_provider.py` + `make web-*` 四目标。**前端不引 CORS**：浏览器→服务走 `next.config.ts` 的 rewrite 同源反代（`SameSite=Lax` 下跨源 fetch 压根不带 session cookie，§8.1），dev 一条 rewrite、部署一条反代（T13.6），形状相同。`reduce.ts` 落地 T4.5/T5.1 交下来的规则（终态帧无配对 `message.completed` ⇒ 该气泡 aborted）+ per-run 高水位去重 + 晚加入的流用 implicit 气泡续写；`sse.ts` 只发 `?after=` 不发 `Last-Event-ID`，并把 `retry:` 当连接态而非事件（规范下它压根不 dispatch）。72 vitest 用例、12 条变异自证全被杀、`tsc --noEmit` strict 0 error、eslint（react-hooks v6）0 error、`next build` 三路由静态预渲染、headless Chromium 在 dev 与生产构建各 15/15；**真浏览器另逼出两处修复**：`SSE_HEADERS` 加 `no-transform`（反代一压缩就一缓冲，curl 测不出）、`web/next.config.ts` 加 `allowedDevOrigins`（Next 16 dev 拒绝给 127.0.0.1 发客户端资源 ⇒ 页面渲染但永不 hydrate）；Python 全套不破、`make lint` 全绿；浏览器路径经 headless chromium 实跑登录→流式对话→刷新重挂→取消。验证细节见 §2 T5.4 行。
+- **当前状态（2026-11-30）**：**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）；**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）；**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮；服务可起、可注册登录、可建 thread、可发消息起 run、可挂流、可 cancel）；**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T5.5**（thread 列表/切换/标题、markdown + 代码块渲染、错误态与重连提示、`/capabilities` 侧栏、注册页）；开放问题见 `plan.md` §13.2。
 
 ## 2. 已完成 TODO 的实现与验证记录（M5）
 
@@ -354,3 +355,96 @@
   想要具名 `RunStatus` 的正确做法是在 `app/api/runs.py` 声明一个 `Literal` 别名给 `RunView.status` 用，
   而不是让生成器给匿名 union 起名（那是发明生产端没有的名字）；`EventType`/`ApiErrorCode` 是类型 union 而非
   runtime 常量，reducer 若要穷尽校验需自带 `const` 表 —— 或者届时让生产端导出真正的枚举再重新生成。
+
+- **2026-11-30 T5.4 ✅ —— `web/`：Next.js 骨架 + `lib/{api,sse,reduce}.ts` + 登录页 + 流式面板**
+
+  **任务要求**：`web/` 脚手架（Next.js App Router + TS + Tailwind）、`lib/api.ts`（CSRF/session）、登录页、
+  `lib/sse.ts` 自解帧、`lib/reduce.ts` 事件→UI state（按 `(run_id,seq)` 去重）、聊天面板流式渲染。
+  验收：`npm run build`；reducer 有 vitest；浏览器登录 + 流式对话可用。
+
+  **四条开工前决定（用户选定）**：① **脚手架由 `create-next-app --empty` 生成再收敛** —— 配置形状（Next 16 用
+  `@tailwindcss/turbopack` 的 turbopack rule 而非 postcss、`cacheComponents`、eslint flat config）由工具对当前版本负责，
+  示例页与样板全删；只保留自有文件。② **浏览器→服务走同源 rewrite 反代，不给服务加 CORS** ——
+  session cookie 是 `SameSite=Lax`（§8.1），:3000 直连 :8000 的 `fetch` **根本不带 cookie**，症状是"登录后仍然 401"；
+  而错误的修法是 CORS + `SameSite=None`，那会削弱 §8.3 的 CSRF 姿态去迁就开发方便。dev 一条 rewrite、
+  部署一条反代（T13.6），形状一致，`lib/api.ts` 因此**没有** baseUrl 可写错。③ **整片一次做完**（不再像 T5.2 切 a/b/c）。
+  ④ **前端门槛独立成 `make web-*`，不并进 `lint`** —— `make lint` 的消费者（编辑器、CI 的 Python 阶段）不该因为
+  没跑过 `npm ci` 而变红；是否串起来留给 M13。缺依赖时指名 `make web-install`，与 gen-ts 的"不静默跳过"同口径。
+
+  **三层各管一件事**：
+  - `api.ts` 只讲传输。`FetchLike` 注入缝（与 `build_runtime(client_factory=…)` 同理由：无服务可测）；
+    §7 信封与"没有信封"的三种场合合成一个 `ApiFailure`：`network_error`（status 0）、`http_error`
+    （Starlette 自己的 `{"detail": …}`，生成类型的头注就写了这一对）、`malformed_response`（200 但不是 JSON ——
+    报出来比返回 `undefined` 让渲染器在别处炸诚实）。`unauthenticated` 同时看 status 与 code：**401 与 `unauthenticated`
+    是同一个用户可见事件，而 403 `permission_denied`（CSRF 门）不是** —— 把已登录者踢回登录页会丢他的草稿。
+    CSRF 值只在 cookie 存在时回显 ⇒ §8.3 的 login/register 豁免不是一段特例分支，而是同一条规则的自然结果。
+  - `sse.ts` 分两层，因为它们各自坏法不同：`SseDecoder` 是纯状态机（跨 chunk 的 CRLF、一行三帧、多行 `data:`、
+    冒号后只剥一个空格、NUL 的 `id` 按规范忽略、未知字段忽略），`openEventStream` 是 reconnect 策略。四条口径：
+    **(a)** 只发 `?after=`，从不发 `Last-Event-ID` ⇒ §7"显式意图压过浏览器记住的"变成**空话**而不是依赖；
+    **(b)** `retry:` 是**连接态不是事件** —— `sse.py` 把它写成独立一帧且不带 `data:`，按规范不 dispatch，
+    所以解帧器必须额外暴露 `retryMs`，否则服务器的重连建议永远读不到（这条是被测试逼出来的）；
+    **(c)** 读不懂的帧**照旧推进 cursor** 并只报一次 `onProtocolIssue`：那一行是耐久的、重放永远同样读不懂，
+    不推进就是每次重连重新撞上同一帧的自我 DoS；**(d)** 结束判据取事件序不取计时器（终态 + run 绑定 ⇒ 止），
+    外加 3×心跳的静默看门狗 —— 被反代掐掉的半死 socket 不会自己报错，没有它就是无限"正在输入"。
+  - `reduce.ts` 是纯 fold（无网络、无时钟、不改旧对象），三条规则各对应一处别处补不了的账：
+    per-run 高水位去重（单写者 ⇒ `seq` 单调，于是 `(run_id,seq)` 去重是 O(1) 而不是一个只增不减的已见集合）、
+    **终态帧后仍 open 的气泡一律 aborted**（T4.5/T5.1 明确交下来的：supervisor-only 终态没有配对的
+    `message.completed`，不在这里补就永远挂着）、晚加入的流以 implicit 气泡续写（`?after=` 落在
+    `message.started` 之上是正常态不是异常）。`usage` 取**替换**不取累加（§4 的绝对总量）；
+    未知事件类型**计数不丢**（M6+ 的词汇今天就会出现在同一条流上，旧客户端不该因此白屏）。
+
+  **面板的两条接缝**：transcript = 历史 ∪ 活 fold，按 **message id** 去重（`message.completed`  payload 带的就是行 id，
+  "已在屏上"因此是精确问题而不是计时运气）；重读历史只在**终态帧之后** —— §4 先落 run/message 行再发终态事件，
+  早读会漏最后一行，按计时器轮询只是把同一个竞态改了个名字。刷新重挂走 `GET /threads/{id}` 的 `active_run`
+  （§7 特意带这个字段就是为了让客户端不必猜）。
+
+  **一处 dev 侧的连带决定**：`scripts/dev_fake_provider.py` 用 `client_factory` 缝起**真 app + `ScriptedModelClient`**
+  （`make dev FAKE_PROVIDER=1`）：lifespan / 中间件 / loop / `event_log` / SSE 全是生产那一套，只有模型是脚本。
+  `${env:OPENAI_API_KEY}` 在进 config 之前被固定占位符覆盖 ⇒ 这条路径不可能花钱；
+  `session_cookie_secure` 默认关 —— 否则 http 下浏览器永不回传 cookie，症状又是"登录成功之后一路 401"，
+  与 ② 是同一个坑的两种表现。Playwright 只在一次性脚本里用（`§10` 把冒烟自动化留给 M13 决定），不进仓库依赖。
+
+  **门槛（`make web-check`，全部实测）**：`eslint`（Next 16 flat config + react-hooks v6 规则集，
+  `--max-warnings 0`）0 error / `tsc --noEmit` strict 0 error / `prettier --check` 全绿（生成的
+  `api.ts` 也在范围内且 `--write` 后 `unchanged` —— T5.3 那句"产物已是 prettier-clean"第一次被另一端验证）/
+  `vitest run` **72 例** / `next build` 三路由静态预渲染。**Python 侧 1350 passed + 1 deselected(live)**
+  （只动了 hygiene：把 T5.4 的入库面 `web/{package.json,package-lock.json,next.config.ts,…}` 与被忽略面
+  `web/coverage/`、`web/.env.local` 各钉一侧）、`make lint` 全绿、`gen-ts-check` 无漂移（本片没改线格式模型）。
+  **prettier 落在 web/ 自己的 devDependencies 里并与 `scripts/codegen` 同版本（3.10.1）** —— 两端版本一不同步，
+  `gen-ts-check` 就会因格式化差异报漂移，那条信号的价值恰在于"只有线格式变化才让它红"。
+
+  **变异自证 12 条全被杀**（每条只改一处、跑完即从备份还原该文件）：dedupe 守卫（3 例红）、aborted 收尾（3）、
+  implicit 气泡（4）、`usage` 取替换（1）、未知事件类型计数（1）、`?after=` 续读位（3）、`retry:` 作为连接态（2）、
+  CRLF 作为一体消耗（1 —— 正是这条逼出一个新用例：把 chunk 边界放在 `\r` 与 `\n` **之间**，
+  原有一条放在其后，因而对这个变异不敏感）、空 `data` 不 dispatch（10）、403 ≠ 未认证（1）、
+  安全方法不带 CSRF 头（2）、abort 不当成断线（1）。
+  口径：**变异报"存活"先当作对被测代码的指控，再当作工具的故障** —— 确认补丁确实落进文件（锚点命中、
+  改动可见）之后才回去加用例；CRLF 那条就是这么从"假存活"变成"真缺一条把 chunk 边界放在 CR 与 LF 之间
+  的用例"的。
+
+  **HTTP 级实测**（`make dev FAKE_PROVIDER=1`，全部经 :3000 反代而不是直连 :8000 —— 直连测不到那条 rewrite）：
+  register 201 → login 200 带 `vanilla_session`+`vanilla_csrf` 双 cookie → me 200 → `POST /threads` 201 →
+  `POST /messages` 202+run_id（带 `X-CSRF-Token`）→ SSE 帧逐条到达（相对服务器写入滞后 13–255ms，
+  每 5 帧一次台阶 = T5.1 的 delta 批量节律）；`POST /runs/{id}/cancel` 200 后流上依次是
+  `message.completed`→`run.cancelled`→`error`（§4 的序），`seq` 1–21 而 **seq 2 缺席**（`run.status` 是
+  internal 可见性，不进 ui 流）；`Last-Event-ID: 84` 从 **85** 起、`?after=90` 压过该头、畸形头 **400**
+  （不是"悄悄从 0 重来"）；`/runs/{id}/events?after_seq=18` 按 run 内 seq 分页并带 `run_status`。
+  **但这组数字当时不足以证明"流没被缓冲"** —— 见下。
+
+  **真浏览器跑出来的两条修复**（headless Chromium，Playwright 只在 /tmp 的一次性脚本里用：§10 把
+  自动化浏览器冒烟留给 M13 决定，不进仓库依赖）。验收线是"浏览器登录 + 流式对话可用"，
+  15 项检查在 **dev(:3000) 与生产构建(:3001) 各 15/15 通过**：冷浏览器 `/`→`/login`、表单登录到 `/chat`、
+  双 cookie 且 **session bearer 在 `document.cookie` 里不可见而 CSRF 值可见**（§8.3 的不对称）、
+  回答**分帧上屏**（同一次回答采到 9 个不同长度 + 流式光标 `▍` 出现过）、组装出的文本与 provider 产出逐字相等、
+  第二轮追加而非替换、**run 进行中刷新后经 `active_run` 重挂并把回答补完（3 条答案齐）**、cancel 关掉气泡并给出理由
+  （屏上出现 `interrupted (cancelled)`）、sign-out 后 `/auth/me` 401、全程 0 个 pageerror。
+  两条都是**只有浏览器才会暴露、curl 永远看不见**的故障，各自改一处：
+
+  1. **`SSE_HEADERS` 加 `no-transform`**（`app/agent/sse.py`，两条既有断言同步改）——浏览器一律带
+     `Accept-Encoding: gzip`，反代一旦压缩就必须缓冲，SSE 静默退化成"run 结束才一次送达"；curl 不带
+     `Accept-Encoding` 因而全绿，这正是上面那组滞后数字的盲区。加了 `no-transform` 之后同一条浏览器
+     fetch 立刻变成 chunk#1 @340ms、此后每 ~300ms 一批（= 批量节律），dev 与生产构建同一行为。
+  2. **`allowedDevOrigins: ["localhost", "127.0.0.1"]`**（`web/next.config.ts`）——Next 16 dev 拒绝为
+     非自有源提供客户端资源，而 `127.0.0.1` 与 dev server 绑定的 `localhost` 不同源：页面照常渲染（服务端
+     HTML）却**永不 hydrate**，所有交互静默失效（探针：生产 `defaultPrevented=true`/有 React fiber，
+     dev 两者皆 false），唯一线索是一条被拒的 HMR socket。

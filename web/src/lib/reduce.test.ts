@@ -1,0 +1,484 @@
+/**
+ * Reducer tests (docs/plan.md T5.4's "reducer 有 vitest").
+ *
+ * The three rules in `reduce.ts`'s header are each pinned here, plus the payload
+ * narrowing the UI depends on. The cases are written as *event sequences*, because
+ * that is what the fold is: a stream in, a transcript out.
+ */
+
+import { beforeEach, describe, expect, it } from "vitest";
+
+import {
+  emptyChat,
+  isActiveStatus,
+  reduce,
+  reduceAll,
+  runText,
+  runs,
+} from "@/lib/reduce";
+import type { ChatUiState } from "@/lib/reduce";
+import { makeEvent, resetClocks } from "@/lib/testing";
+import type { Event } from "@/types/generated/api";
+
+function fold(...events: Event[]): ChatUiState {
+  return reduceAll(emptyChat(), events);
+}
+
+beforeEach(() => {
+  resetClocks();
+});
+
+describe("streaming an answer", () => {
+  it("accumulates deltas into the open bubble and closes it on message.completed", () => {
+    const state = fold(
+      makeEvent({
+        type: "run.started",
+        payload: { model: "gpt-x", repair: [] },
+      }),
+      makeEvent({
+        type: "message.started",
+        payload: { turn: 0, model: "gpt-x" },
+      }),
+      makeEvent({ type: "text.delta", payload: { text: "Hel" } }),
+      makeEvent({ type: "text.delta", payload: { text: "lo" } }),
+      makeEvent({
+        type: "message.completed",
+        payload: { message_id: "m1", turn: 0, stop: "end_turn", chars: 5 },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(runText(run)).toBe("Hello");
+    expect(run.bubbles).toHaveLength(1);
+    expect(run.bubbles[0].status).toBe("completed");
+    expect(run.bubbles[0].messageId).toBe("m1");
+    expect(run.bubbles[0].stopReason).toBe("end_turn");
+    expect(run.bubbles[0].implicit).toBe(false);
+    // `run.started` is the only frame that says "running" on the ui stream (run.status
+    // is internal-visibility, §7), and no terminal frame has arrived yet.
+    expect(run.status).toBe("running");
+    expect(run.terminal).toBeNull();
+  });
+
+  it("keeps thinking text beside the answer, never inside it", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "thinking.delta", payload: { text: "hm" } }),
+      makeEvent({ type: "text.delta", payload: { text: "yes" } }),
+      makeEvent({ type: "thinking.delta", payload: { text: "…" } }),
+    );
+    const bubble = runs(state)[0].bubbles[0];
+    expect(bubble.text).toBe("yes");
+    expect(bubble.thinking).toBe("hm…");
+  });
+
+  it("opens a second bubble for a second turn of the same run", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "text.delta", payload: { text: "first" } }),
+      makeEvent({
+        type: "message.completed",
+        payload: { message_id: "m1", turn: 0 },
+      }),
+      makeEvent({ type: "message.started", payload: { turn: 1 } }),
+      makeEvent({ type: "text.delta", payload: { text: "second" } }),
+      makeEvent({
+        type: "message.completed",
+        payload: { message_id: "m2", turn: 1 },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.bubbles.map((b) => b.text)).toEqual(["first", "second"]);
+    expect(run.bubbles.map((b) => b.messageId)).toEqual(["m1", "m2"]);
+  });
+});
+
+describe("replay and resume", () => {
+  it("ignores a frame whose (run_id, seq) was already applied", () => {
+    const started = makeEvent({
+      type: "message.started",
+      payload: { turn: 0 },
+      seq: 1,
+      cursor: 10,
+    });
+    const delta = makeEvent({
+      type: "text.delta",
+      payload: { text: "abc" },
+      seq: 2,
+      cursor: 11,
+    });
+    const once = fold(started, delta);
+    // Re-delivering the same row is a no-op down to object identity, so React skips it.
+    const twice = reduce(reduce(once, started), delta);
+    expect(twice).toBe(once);
+    expect(runText(runs(once)[0])).toBe("abc");
+  });
+
+  it("replays a whole prefix without doubling any character", () => {
+    const events = [
+      makeEvent({
+        type: "run.started",
+        payload: { model: "gpt-x", repair: [] },
+      }),
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "message.completed",
+        payload: { message_id: "m1", stop: "end_turn" },
+      }),
+      makeEvent({
+        type: "run.finished",
+        payload: { status: "completed", turns: 1 },
+      }),
+    ];
+    const once = fold(...events);
+    const twice = fold(...events, ...events);
+    expect(runText(runs(twice)[0])).toBe(runText(runs(once)[0]));
+    expect(runs(twice)[0].bubbles).toHaveLength(1);
+    expect(twice.cursor).toBe(once.cursor);
+  });
+
+  it("still renders text when the stream was joined after message.started", () => {
+    // A reload resumes with ?after= above the frame that opened the bubble (rule 3): the
+    // characters must land somewhere, and "somewhere" is an implicit bubble.
+    const state = fold(
+      makeEvent({
+        type: "text.delta",
+        payload: { text: "tail of the " },
+        seq: 4,
+        cursor: 44,
+      }),
+      makeEvent({
+        type: "text.delta",
+        payload: { text: "answer" },
+        seq: 5,
+        cursor: 45,
+      }),
+    );
+    const run = runs(state)[0];
+    expect(runText(run)).toBe("tail of the answer");
+    expect(run.bubbles[0].implicit).toBe(true);
+    expect(run.bubbles[0].turn).toBeNull();
+    expect(run.status).toBe("unknown");
+    // Joining late is not a gap: frames before the resume point were chosen, not lost.
+    expect(run.gap).toBe(false);
+  });
+
+  it("flags a hole between frames of a run it saw start", () => {
+    const state = fold(
+      makeEvent({
+        type: "run.started",
+        payload: { model: "m" },
+        seq: 1,
+        cursor: 1,
+      }),
+      makeEvent({
+        type: "message.started",
+        payload: { turn: 0 },
+        seq: 2,
+        cursor: 2,
+      }),
+      makeEvent({
+        type: "text.delta",
+        payload: { text: "x" },
+        seq: 5,
+        cursor: 5,
+      }),
+    );
+    expect(runs(state)[0].gap).toBe(true);
+  });
+});
+
+describe("the aborted-bubble rule (§4, handed here by T4.5/T5.1)", () => {
+  it("closes an open bubble as aborted when the run fails without message.completed", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "m" } }),
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "text.delta", payload: { text: "partial" } }),
+      makeEvent({
+        type: "run.failed",
+        payload: {
+          status: "failed",
+          turns: 1,
+          messages: 0,
+          total_tokens: 9,
+          chars: 7,
+          notes: [],
+          error_code: "provider_error",
+        },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.terminal?.status).toBe("failed");
+    expect(run.bubbles[0].status).toBe("aborted");
+    expect(run.bubbles[0].abortedReason).toBe("provider_error");
+    // The streamed characters stay visible: a half answer is still what the user saw.
+    expect(runText(run)).toBe("partial");
+  });
+
+  it("closes an implicit bubble too — the supervisor's terminal frame has no pair", () => {
+    // `reclaim_dangling` writes the row and publishes the event with no loop anywhere
+    // behind it, so nothing can emit message.completed (T5.1's supervisor-only case).
+    const state = fold(
+      makeEvent({
+        type: "text.delta",
+        payload: { text: "orphan" },
+        seq: 3,
+        cursor: 30,
+      }),
+      makeEvent({
+        type: "run.cancelled",
+        payload: { status: "cancelled", turns: 0, notes: [] },
+        seq: 9,
+        cursor: 39,
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.bubbles).toHaveLength(1);
+    expect(run.bubbles[0].status).toBe("aborted");
+    expect(run.bubbles[0].abortedReason).toBe("cancelled");
+  });
+
+  it("leaves a completed bubble completed when the pair did arrive", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "text.delta", payload: { text: "done" } }),
+      makeEvent({ type: "message.completed", payload: { message_id: "m1" } }),
+      makeEvent({
+        type: "run.finished",
+        payload: { status: "completed", turns: 1 },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.bubbles[0].status).toBe("completed");
+    expect(run.bubbles[0].abortedReason).toBeNull();
+    expect(isActiveStatus(run.terminal?.status ?? "")).toBe(false);
+  });
+
+  it("honours the loop's own aborted close, which carries a reason and no message id", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "message.completed",
+        payload: { status: "aborted", turn: 1, reason: "cancelled" },
+      }),
+      makeEvent({ type: "run.cancelled", payload: { status: "cancelled" } }),
+    );
+    const bubble = runs(state)[0].bubbles[0];
+    expect(bubble.status).toBe("aborted");
+    expect(bubble.messageId).toBeNull();
+    expect(bubble.abortedReason).toBe("cancelled");
+  });
+});
+
+describe("tool calls (§4's tool_call vocabulary)", () => {
+  it("assembles args by index as text and closes the card on completion", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "tool_call.started",
+        payload: { index: 0, call_id: "call_a", name: "read_file" },
+      }),
+      makeEvent({
+        type: "tool_call.args_delta",
+        payload: { index: 0, delta: '{"path":' },
+      }),
+      makeEvent({
+        type: "tool_call.args_delta",
+        payload: { index: 0, delta: '"a"}' },
+      }),
+      makeEvent({
+        type: "tool_call.completed",
+        payload: { call_id: "call_a", name: "read_file", chars: 120 },
+      }),
+    );
+    const card = runs(state)[0].bubbles[0].toolCalls[0];
+    expect(card.args).toBe('{"path":"a"}');
+    expect(card.status).toBe("completed");
+    expect(card.resultChars).toBe(120);
+  });
+
+  it("marks a failed call failed without inventing a result", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "tool_call.started",
+        payload: { index: 0, call_id: "call_a", name: "bash" },
+      }),
+      makeEvent({
+        type: "tool_call.failed",
+        payload: { call_id: "call_a", name: "bash", chars: 42 },
+      }),
+    );
+    const card = runs(state)[0].bubbles[0].toolCalls[0];
+    expect(card.status).toBe("failed");
+    expect(card.resultChars).toBe(42);
+  });
+
+  it("keeps a card it only saw args for, with the name unknown", () => {
+    // Resume above the announcement frame: better a card with a blank name than text
+    // thrown away.
+    const state = fold(
+      makeEvent({
+        type: "tool_call.args_delta",
+        payload: { index: 0, delta: "{}" },
+        seq: 7,
+        cursor: 70,
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.bubbles[0].implicit).toBe(true);
+    expect(run.bubbles[0].toolCalls[0].name).toBeNull();
+    expect(run.bubbles[0].toolCalls[0].args).toBe("{}");
+  });
+});
+
+describe("run facts", () => {
+  it("treats usage as a replacement, not an accumulation", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "m" } }),
+      makeEvent({
+        type: "usage",
+        payload: {
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          total_tokens: 120,
+        },
+      }),
+      makeEvent({
+        type: "usage",
+        payload: {
+          input_tokens: 140,
+          output_tokens: 60,
+          cache_read_tokens: 10,
+          cache_write_tokens: 5,
+          total_tokens: 215,
+        },
+      }),
+    );
+    // §4: UsageDelta is "absolute totals for this request", so the last frame is the
+    // latest word. Summing them would show the user a bill the provider never sent.
+    expect(runs(state)[0].usage).toEqual({
+      inputTokens: 140,
+      outputTokens: 60,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 5,
+      totalTokens: 215,
+    });
+  });
+
+  it("carries the error signal that follows a failed terminal frame", () => {
+    const state = fold(
+      makeEvent({
+        type: "run.failed",
+        payload: { status: "failed", error_code: "max_turns_exceeded" },
+      }),
+      makeEvent({
+        type: "error",
+        payload: {
+          code: "max_turns_exceeded",
+          message: "turn budget exhausted",
+          turns: 4,
+        },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(run.error).toEqual({
+      code: "max_turns_exceeded",
+      message: "turn budget exhausted",
+    });
+    expect(run.terminal?.errorCode).toBe("max_turns_exceeded");
+  });
+
+  it("uses the event type when a terminal frame's status field is foreign", () => {
+    const state = fold(
+      makeEvent({ type: "run.cancelled", payload: { status: "cancelling" } }),
+    );
+    // §4 froze six statuses and no `cancelling`; a payload that names another one is a
+    // producer bug, and the event type is the better witness.
+    expect(runs(state)[0].status).toBe("cancelled");
+  });
+
+  it("applies the internal run.status frame when a caller reads it from /runs", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "m" } }),
+      makeEvent({ type: "run.status", payload: { status: "awaiting_input" } }),
+    );
+    expect(runs(state)[0].status).toBe("awaiting_input");
+    expect(isActiveStatus("awaiting_input")).toBe(true);
+  });
+
+  it("records event types this build does not model instead of dropping them", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "text.delta", payload: { text: "hi" } }),
+      // M7/M8 vocabulary: a client built before those milestones must still show the
+      // answer, and must not pretend the frame never happened.
+      makeEvent({
+        type: "permission.requested",
+        payload: { interrupt_id: "i1" },
+      }),
+      makeEvent({
+        type: "permission.requested",
+        payload: { interrupt_id: "i2" },
+      }),
+      makeEvent({ type: "run.finished", payload: { status: "completed" } }),
+    );
+    const run = runs(state)[0];
+    expect(runText(run)).toBe("hi");
+    expect(run.ignored["permission.requested"]).toBe(2);
+  });
+
+  it("ignores a durable heartbeat frame", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "text.delta", payload: { text: "hi" } }),
+      makeEvent({ type: "heartbeat", payload: {} }),
+    );
+    expect(runText(runs(state)[0])).toBe("hi");
+    expect(runs(state)[0].bubbles[0].status).toBe("open");
+  });
+});
+
+describe("several runs on one thread stream", () => {
+  it("keeps each run's text separate and the first-seen order", () => {
+    const state = fold(
+      makeEvent({
+        runId: "run-a",
+        type: "message.started",
+        payload: { turn: 0 },
+      }),
+      makeEvent({
+        runId: "run-b",
+        type: "message.started",
+        payload: { turn: 0 },
+      }),
+      makeEvent({ runId: "run-a", type: "text.delta", payload: { text: "A" } }),
+      makeEvent({ runId: "run-b", type: "text.delta", payload: { text: "B" } }),
+      makeEvent({ runId: "run-a", type: "text.delta", payload: { text: "!" } }),
+    );
+    expect(runs(state).map((r) => r.runId)).toEqual(["run-a", "run-b"]);
+    expect(runs(state).map(runText)).toEqual(["A!", "B"]);
+  });
+
+  it("dedupes per run, so one run's high-water mark cannot hide another's", () => {
+    const shared = makeEvent({
+      runId: "run-a",
+      type: "text.delta",
+      payload: { text: "A" },
+      seq: 3,
+      cursor: 3,
+    });
+    const other = makeEvent({
+      runId: "run-b",
+      type: "text.delta",
+      payload: { text: "B" },
+      // Lower seq than run-a's, higher cursor: seq is run-local (§4), so this is a new
+      // frame for run-b and must not be swallowed by run-a's mark.
+      seq: 1,
+      cursor: 4,
+    });
+    const state = fold(shared, other, shared);
+    expect(runs(state).map(runText)).toEqual(["A", "B"]);
+  });
+});

@@ -121,9 +121,17 @@ DEFAULT_BATCH_POLICY: Final = BatchPolicy()
 #: §7's response headers, in one place so the SSE contract lives with the encoder
 #: and T5.2's route cannot forget them. ``Content-Type`` goes to
 #: ``StreamingResponse(media_type=SSE_MEDIA_TYPE)``, not in here.
+#:
+#: ``no-transform`` is not decoration, it is load-bearing (found by T5.4's browser
+#: run): an intermediary that gzip-compresses a stream buffers it, and a browser
+#: *always* offers ``Accept-Encoding: gzip`` — so without this directive a proxy in
+#: front of the service silently turns a live stream into one blob delivered at the
+#: end of the run. ``curl`` shows no symptom because it offers no encoding, which is
+#: exactly why this class of breakage needs a real browser to catch.
+#: ``X-Accel-Buffering: no`` is nginx's equivalent switch.
 SSE_HEADERS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "Cache-Control": "no-cache",
+        "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
     }
 )

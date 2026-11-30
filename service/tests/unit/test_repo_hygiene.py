@@ -82,6 +82,9 @@ IGNORED_PATHS = [
     "service/.pytest_cache/CACHEDIR.TAG",
     # web scaffold output (§13-D…/T5.4)
     "web/node_modules/react/package.json",
+    # vitest --coverage output, and any dotenv the frontend dev server grows.
+    "web/coverage/index.html",
+    "web/.env.local",
     # T5.3 codegen toolchain: the install dir is junk, the lockfile and the
     # generated api.ts are the tracked halves (see NOT_IGNORED_PATHS).
     "scripts/codegen/node_modules/prettier/package.json",
@@ -121,6 +124,17 @@ NOT_IGNORED_PATHS = [
     "scripts/codegen/compile.mjs",
     "scripts/gen_typescript.py",
     "web/src/types/generated/api.ts",
+    # T5.4: the scaffold itself is the publishable half — a checkout must be able
+    # to `make web-install && make web-check` without anyone regenerating config.
+    "web/package.json",
+    "web/package-lock.json",
+    "web/next.config.ts",
+    "web/tsconfig.json",
+    "web/eslint.config.mjs",
+    "web/vitest.config.mts",
+    "web/src/lib/reduce.ts",
+    "web/src/app/chat/page.tsx",
+    "scripts/dev_fake_provider.py",
 ]
 
 
@@ -197,6 +211,7 @@ def test_gitignore_covers_the_full_runtime_surface() -> None:
         ".venv/",
         "web/node_modules/",
         "web/.next/",
+        "web/coverage/",
         "scripts/codegen/node_modules/",
         ".coverage",
         "htmlcov/",

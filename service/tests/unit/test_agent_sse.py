@@ -1270,7 +1270,14 @@ async def test_a_run_streams_frames_a_client_can_parse_without_the_python_model(
         "payload",
     }
     assert body["source_run_id"] is None and body["v"] == 1
-    assert SSE_HEADERS == {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    # `no-transform` is what stops an intermediary from gzip-compressing the stream:
+    # browsers always offer Accept-Encoding, compression buffers, and a buffered SSE
+    # body delivers the whole run at once. Losing it is a silent frontend regression,
+    # so the exact header set is pinned here rather than left to review.
+    assert SSE_HEADERS == {
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+    }
 
 
 def test_the_encoder_frames_are_their_own_boundaries() -> None:

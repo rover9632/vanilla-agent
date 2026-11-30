@@ -151,7 +151,7 @@ class Event(BaseModel):
 ### 6.3 SSE 机制
 
 - `GET /threads/{id}/stream?run_id=`：`event:` / `id: <cursor>` / `data: <Event JSON>`；连接时按 `Last-Event-ID`（或 `?after=`）先重放缺口再进入 live fan-out（每 thread 一个 EventHub，多订阅者）。
-- 15s `: ping` 心跳；`Cache-Control: no-cache`、`X-Accel-Buffering: no`。
+- 15s `: ping` 心跳；`Cache-Control: no-cache, no-transform`（禁 transform：中间层一压缩就一缓冲，流式静默失效）、`X-Accel-Buffering: no`。
 - **断开 ≠ 取消**：客户端断线不中止 run；取消必须显式走 `POST /runs/{id}/cancel`（幂等）。慢客户端的丢弃策略不得反压阻塞 run。
 - `POST messages` 立即返回 202 + `run_id`（`client_msg_id` 幂等）：run 生命周期与流解耦，这是 HITL 长等待与断线重挂的前提。
 - 前端按 `(run_id, seq)` 去重（cursor 重放语义的对称要求）。

@@ -1,0 +1,12 @@
+# Build/tool output — formatting these is meaningless and they are regenerated anyway.
+.next/
+out/
+coverage/
+node_modules/
+next-env.d.ts
+package-lock.json
+tsconfig.tsbuildinfo
+
+# Not ignored, and deliberately so: `src/types/generated/api.ts` is checked here because
+# scripts/gen_typescript.py formats its output with the same prettier version (T5.3). A
+# gate that skips the generated file would let the two formatters disagree silently.

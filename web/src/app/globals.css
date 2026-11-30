@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+/*
+ * Tailwind v4's only required line is the import above (the Turbopack rule in
+ * `next.config.ts` is what makes it compile). The block below is the small amount of
+ * document-level styling that does not belong to any component: the canvas colour, and
+ * the scrollbar/selection details that make a streaming transcript readable while it is
+ * still growing.
+ *
+ * Deliberately *not* here: design tokens. A chat UI that grows tool cards (T6.8), an
+ * approval dialog (T8.5) and a trace panel (T10.4) will need them, and inventing an
+ * `@theme` scale from the streaming panel alone is how you end up with two names for one
+ * grey. Utilities reference the default palette until that day.
+ */
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  @apply bg-stone-50 text-stone-900 antialiased;
+}
+
+::selection {
+  @apply bg-sky-200 text-stone-900;
+}

@@ -1,0 +1,275 @@
+/**
+ * Transport tests for `lib/api.ts` (docs/plan.md §7's error envelope, §8.3's CSRF).
+ *
+ * The interesting behaviour here is all in the failure paths: a UI that cannot tell a
+ * 401 from a 403 from an unreachable service is a UI that logs people out when the
+ * server restarts.
+ */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  API_PREFIX,
+  ApiFailure,
+  CSRF_HEADER_NAME,
+  cancelRun,
+  csrfTokenFromCookie,
+  getMe,
+  getThread,
+  listMessages,
+  login,
+  postMessage,
+  requestJson,
+  withQuery,
+} from "@/lib/api";
+import { fakeFetch, fakeHtmlResponse, fakeJsonResponse } from "@/lib/testing";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("csrfTokenFromCookie", () => {
+  it("reads the double-submit token", () => {
+    expect(csrfTokenFromCookie("vanilla_csrf=abc123")).toBe("abc123");
+    expect(csrfTokenFromCookie("other=1; vanilla_csrf=abc123; another=2")).toBe(
+      "abc123",
+    );
+  });
+
+  it("reports a cleared cookie as no token", () => {
+    // `logout` blanks it (§8.3); sending the empty value back would be a mismatch the
+    // server has to reject anyway, and a 403 with a token is harder to read than one
+    // without.
+    expect(csrfTokenFromCookie("vanilla_csrf=")).toBeNull();
+    expect(csrfTokenFromCookie("vanilla_session=x")).toBeNull();
+    expect(csrfTokenFromCookie("")).toBeNull();
+  });
+
+  it("does not match a cookie whose name merely starts with ours", () => {
+    expect(csrfTokenFromCookie("vanilla_csrf_x=nope; vanilla_csrf=yes")).toBe(
+      "yes",
+    );
+    expect(csrfTokenFromCookie("vanilla_csrf_x=nope")).toBeNull();
+  });
+
+  it("percent-decodes and refuses a mangled value", () => {
+    expect(csrfTokenFromCookie("vanilla_csrf=a%3Db")).toBe("a=b");
+    expect(csrfTokenFromCookie("vanilla_csrf=100%zz")).toBeNull();
+  });
+});
+
+describe("withQuery", () => {
+  it("omits null and undefined instead of sending empty parameters", () => {
+    // `?after_seq=` would be a 422 where an absent key means "the server's default".
+    expect(
+      withQuery("/threads/t/messages", { after_seq: null, limit: undefined }),
+    ).toBe("/threads/t/messages");
+    expect(withQuery("/runs/r/events", { after_seq: 0, limit: 5 })).toBe(
+      "/runs/r/events?after_seq=0&limit=5",
+    );
+  });
+
+  it("encodes values", () => {
+    expect(withQuery("/threads", { cursor: "a=b&c" })).toBe(
+      "/threads?cursor=a%3Db%26c",
+    );
+  });
+});
+
+describe("requestJson", () => {
+  it("prefixes the path and returns the parsed body", async () => {
+    const { fetchImpl, urls, inits } = fakeFetch([
+      fakeJsonResponse({ user: {}, session_expires_at: "x" }),
+    ]);
+    await getMe({ fetchImpl });
+    expect(urls).toEqual([`${API_PREFIX}/auth/me`]);
+    expect(inits[0]?.method).toBe("GET");
+    expect(inits[0]?.credentials).toBe("same-origin");
+  });
+
+  it("percent-encodes a path segment", async () => {
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({ messages: [], next_after_seq: null }),
+    ]);
+    await listMessages("t/1", { after_seq: 3 }, { fetchImpl });
+    expect(urls[0]).toBe(`${API_PREFIX}/threads/t%2F1/messages?after_seq=3`);
+  });
+
+  it("sends no CSRF header on a safe method", async () => {
+    vi.stubGlobal("document", { cookie: "vanilla_csrf=tok" });
+    const { fetchImpl, inits } = fakeFetch([
+      fakeJsonResponse({ threads: [], next_cursor: null }),
+    ]);
+    await requestJson("/threads", { fetchImpl });
+    expect(inits[0]?.headers).not.toHaveProperty(CSRF_HEADER_NAME);
+  });
+
+  it("mirrors the cookie into the header on a non-safe method", async () => {
+    vi.stubGlobal("document", { cookie: "vanilla_csrf=tok" });
+    const { fetchImpl, inits } = fakeFetch([fakeJsonResponse({ run_id: "r" })]);
+    await postMessage(
+      "t1",
+      { content: "hi", client_msg_id: "c1" },
+      { fetchImpl },
+    );
+    const headers = inits[0]?.headers as Record<string, string>;
+    expect(headers[CSRF_HEADER_NAME]).toBe("tok");
+    expect(headers["Content-Type"]).toBe("application/json");
+    expect(inits[0]?.method).toBe("POST");
+    expect(JSON.parse(inits[0]?.body as string)).toEqual({
+      content: "hi",
+      client_msg_id: "c1",
+    });
+  });
+
+  it("sends no header when no token was ever issued", async () => {
+    // Legal for the two §8.3 exemptions; the login form is the first call a fresh
+    // browser makes, and demanding a token there is the deadlock the carve-out exists
+    // to avoid.
+    const { fetchImpl, inits } = fakeFetch([fakeJsonResponse({ user: {} })]);
+    await login({ email: "a@b.c", password: "x" }, { fetchImpl });
+    expect(inits[0]?.headers).not.toHaveProperty(CSRF_HEADER_NAME);
+  });
+
+  it("turns the §7 envelope into a typed failure", async () => {
+    const { fetchImpl } = fakeFetch([
+      fakeJsonResponse(
+        {
+          error: {
+            code: "conflict",
+            message: "thread already has an active run",
+            request_id: "rid-1",
+            details: { run_id: "r1" },
+          },
+        },
+        409,
+      ),
+    ]);
+    await expect(cancelRun("r1", { fetchImpl })).rejects.toMatchObject({
+      name: "ApiFailure",
+      status: 409,
+      code: "conflict",
+      requestId: "rid-1",
+      details: { run_id: "r1" },
+      fromEnvelope: true,
+    });
+  });
+
+  it("falls back to the response header for the request id", async () => {
+    const { fetchImpl } = fakeFetch([
+      fakeJsonResponse(
+        {
+          error: {
+            code: "not_found",
+            message: "no such thread",
+            request_id: null,
+          },
+        },
+        404,
+        { "X-Request-ID": "hdr-9" },
+      ),
+    ]);
+    const failure = await getThread("t9", undefined, { fetchImpl }).catch(
+      (error) => error,
+    );
+    expect(failure).toBeInstanceOf(ApiFailure);
+    expect((failure as ApiFailure).requestId).toBe("hdr-9");
+    expect((failure as ApiFailure).code).toBe("not_found");
+  });
+
+  it("labels a non-envelope body as an http_error", async () => {
+    // Starlette's own `{"detail": ...}` for an unmatched route or method is documented
+    // as such in the generated types; it is the server's words but not a coded reason.
+    const { fetchImpl } = fakeFetch([
+      fakeJsonResponse({ detail: "Method Not Allowed" }, 405),
+    ]);
+    const failure = await getMe({ fetchImpl }).catch((error) => error);
+    expect((failure as ApiFailure).code).toBe("http_error");
+    expect((failure as ApiFailure).message).toBe("Method Not Allowed");
+    expect((failure as ApiFailure).fromEnvelope).toBe(false);
+    expect((failure as ApiFailure).unauthenticated).toBe(false);
+  });
+
+  it("reports an HTML error page without pretending it is JSON", async () => {
+    const { fetchImpl } = fakeFetch([
+      fakeHtmlResponse("<html>502</html>", 502),
+    ]);
+    const failure = await getMe({ fetchImpl }).catch((error) => error);
+    expect((failure as ApiFailure).code).toBe("http_error");
+    expect((failure as ApiFailure).status).toBe(502);
+  });
+
+  it("calls a 2xx non-JSON body a contract break", async () => {
+    const { fetchImpl } = fakeFetch([fakeHtmlResponse("<html>ok</html>", 200)]);
+    const failure = await getMe({ fetchImpl }).catch((error) => error);
+    expect((failure as ApiFailure).code).toBe("malformed_response");
+  });
+
+  it("calls an unreachable service a network_error with status 0", async () => {
+    const fetchImpl = async (): Promise<Response> => {
+      throw new TypeError("fetch failed");
+    };
+    const failure = await getMe({ fetchImpl }).catch((error) => error);
+    expect((failure as ApiFailure).code).toBe("network_error");
+    expect((failure as ApiFailure).status).toBe(0);
+    expect((failure as ApiFailure).cause).toBeInstanceOf(TypeError);
+  });
+
+  it("lets an abort through instead of calling it an outage", async () => {
+    // A component unmounting mid-request must not become a red "cannot reach the service"
+    // banner: the caller stopped the request, not the network.
+    const controller = new AbortController();
+    const fetchImpl = async (): Promise<Response> => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    };
+    await expect(
+      getMe({ fetchImpl, signal: controller.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    const failure = await getMe({ fetchImpl, signal: controller.signal }).catch(
+      (error) => error,
+    );
+    expect(failure).not.toBeInstanceOf(ApiFailure);
+  });
+
+  it("distinguishes 401 from 403", async () => {
+    const unauthenticated = await getMe({
+      fetchImpl: fakeFetch([
+        fakeJsonResponse(
+          {
+            error: {
+              code: "unauthenticated",
+              message: "authentication required",
+              request_id: null,
+            },
+          },
+          401,
+        ),
+      ]).fetchImpl,
+    }).catch((error) => error);
+    const forbidden = await getMe({
+      fetchImpl: fakeFetch([
+        fakeJsonResponse(
+          {
+            error: {
+              code: "permission_denied",
+              message: "csrf token mismatch",
+              request_id: null,
+            },
+          },
+          403,
+        ),
+      ]).fetchImpl,
+    }).catch((error) => error);
+    // The login redirect keys on this: a missing CSRF token means "your session is
+    // fine, re-issue the token", and bouncing to /login would lose the draft.
+    expect((unauthenticated as ApiFailure).unauthenticated).toBe(true);
+    expect((forbidden as ApiFailure).unauthenticated).toBe(false);
+  });
+
+  it("reads an empty 2xx body as a malformed response rather than undefined", async () => {
+    const { fetchImpl } = fakeFetch([new Response("", { status: 200 })]);
+    const failure = await getMe({ fetchImpl }).catch((error) => error);
+    expect((failure as ApiFailure).code).toBe("malformed_response");
+  });
+});
