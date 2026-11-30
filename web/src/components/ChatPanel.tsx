@@ -28,15 +28,15 @@ import { useRouter } from "next/navigation";
 
 import { MessageRow, fromBubble, fromHistory } from "@/components/MessageRow";
 import { setActiveThread } from "@/lib/activeThread";
-import { threadLabel } from "@/lib/titles";
 import { useChat } from "@/lib/useChat";
 import { useSession } from "@/lib/useSession";
 
 export function ChatPanel({ threadId }: { threadId: string | null }) {
   const router = useRouter();
-  const { state, user, error: sessionError, signOut } = useSession();
+  // No `user`/`signOut` here: the panel is pure transcript. The sidebar owns identity,
+  // the "New chat" affordance, and sign-out (a failed sign-out surfaces there).
+  const { state, error: sessionError } = useSession();
   const chat = useChat(state === "authenticated", threadId);
-  const [headerError, setHeaderError] = useState<string | null>(null);
 
   useEffect(() => {
     if (state === "anonymous") router.replace("/login");
@@ -76,6 +76,37 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
     return [...history, ...live];
   }, [chat.messages, chat.liveRuns]);
 
+  // Auto-scroll to the newest content. `rows` changes on every streamed delta (the
+  // last bubble's text grows) and on every persisted row, so following it is what
+  // keeps the live answer in view without a timer.
+  //
+  // But "always slam to the bottom" is wrong the moment the reader scrolls up to
+  // re-read something — the stream would keep yanking them back. So we track whether
+  // the viewport is *pinned near the bottom* and only follow while it is. Sending a
+  // message and switching threads re-pin unconditionally: those are deliberate acts
+  // whose newest content the reader wants to see.
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const pinnedRef = useRef(true);
+
+  const onScroll = () => {
+    const el = scrollerRef.current;
+    if (el === null) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    pinnedRef.current = distance < 80;
+  };
+
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (el !== null && pinnedRef.current) el.scrollTop = el.scrollHeight;
+  }, [rows]);
+
+  // A thread switch: show its latest, regardless of where the previous one was left.
+  useEffect(() => {
+    pinnedRef.current = true;
+    const el = scrollerRef.current;
+    if (el !== null) el.scrollTop = el.scrollHeight;
+  }, [threadId]);
+
   if (state === "checking" || state === "anonymous") {
     return <Placeholder>checking your session…</Placeholder>;
   }
@@ -108,121 +139,84 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
   }
 
   const running = chat.status === "streaming";
-  const loaded = chat.thread;
 
   return (
-    <main className="mx-auto flex h-screen w-full max-w-3xl flex-col">
-      {/* `pl-14 md:pl-4`: room for the sidebar's fixed ☰ trigger on small screens, where
-          the drawer (and its button) is the only way to reach the thread list. */}
-      <header className="flex items-center justify-between border-b border-stone-200 py-3 pl-14 pr-4 md:pl-4">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium">
-            {loaded !== null
-              ? threadLabel(loaded.id, loaded.title)
-              : (user?.email ?? "signed in")}
-          </p>
-          <p className="truncate text-xs text-stone-500">
-            {chat.loading
-              ? "loading thread…"
-              : loaded === null
-                ? "a thread is created with your first message"
-                : `thread ${loaded.id.slice(0, 8)} · ${loaded.model}`}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              chat.reset();
-              // `/chat/new`, not `/chat` — same reason as the dead-link button above.
-              // Navigating remounts this panel with `threadId=null` (the sentinel page),
-              // so the `reset()` above is belt-and-suspenders for the already-on-`new` case.
-              if (threadId !== null) router.replace("/chat/new");
-            }}
-            className="rounded-md border border-stone-300 px-2 py-1 text-xs text-stone-700"
-          >
-            new thread
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              // A failed sign-out is not silence-worthy: `signOut` rethrows anything that
-              // is not "already gone", because a 500 means the server-side session is
-              // probably still live — staying on this page and saying so beats showing a
-              // login form over a working credential.
-              void signOut()
-                .then(() => router.replace("/login"))
-                .catch((cause: unknown) =>
-                  setHeaderError(
-                    cause instanceof Error ? cause.message : "sign-out failed",
-                  ),
-                )
-            }
-            className="rounded-md border border-stone-300 px-2 py-1 text-xs text-stone-700"
-          >
-            sign out
-          </button>
-        </div>
-      </header>
-
+    // `pt-12 md:pt-0`: below the sidebar's fixed ☰ trigger on small screens (the drawer
+    // is the only way to reach the list there, so its button floats over the panel top).
+    // On `md+` the rail is static and the ☰ is gone, so no reserved space.
+    //
+    // `main` is full-width on purpose: the transcript scroller must reach the page's
+    // right edge so its scrollbar sits there, not beside the centered messages. The
+    // column width (`max-w-3xl`) is applied to the *inner* container of both the scroll
+    // region and the composer, so content stays centered while the gutter is the gutter.
+    <main className="flex h-screen w-full flex-col pt-12 md:pt-0">
       <StatusLine
         error={chat.error}
         stream={chat.stream}
-        extra={headerError}
-        canRetry={threadId !== null || loaded !== null}
+        canRetry={threadId !== null || chat.thread !== null}
         onRetry={() => void chat.retry()}
       />
 
-      <div className="flex-1 overflow-y-auto px-4 py-4">
-        {chat.historyTruncated ? (
-          // §7 pages forward only, so a capped walk holds the thread's earliest rows. Saying
-          // "you are seeing the oldest part" beats rendering a conversation that merely looks
-          // complete — the missing end is the part the user would notice.
-          <p className="mb-3 text-xs text-amber-700">
-            this thread is longer than the panel loads — showing its earliest
-            messages only
-          </p>
-        ) : null}
-        {chat.loading ? (
-          <p className="text-sm text-stone-500">loading…</p>
-        ) : rows.length === 0 ? (
-          <p className="text-sm text-stone-500">
-            Say something. The answer streams in as the model produces it.
-          </p>
-        ) : (
-          <ul className="flex flex-col gap-3">
-            {rows.map((row) => (
-              <li key={row.key}>
-                <MessageRow message={row} />
-              </li>
-            ))}
-          </ul>
-        )}
+      {/* `min-h-0` is what lets a flex child scroll instead of growing past the viewport. */}
+      <div
+        ref={scrollerRef}
+        onScroll={onScroll}
+        className="min-h-0 flex-1 overflow-y-auto"
+      >
+        <div className="mx-auto w-full max-w-3xl px-4 py-4">
+          {chat.historyTruncated ? (
+            // §7 pages forward only, so a capped walk holds the thread's earliest rows.
+            // Saying "you are seeing the oldest part" beats rendering a conversation that
+            // merely looks complete — the missing end is the part the user would notice.
+            <p className="mb-3 text-xs text-amber-700">
+              this thread is longer than the panel loads — showing its earliest
+              messages only
+            </p>
+          ) : null}
+          {chat.loading ? (
+            <p className="text-sm text-stone-500">loading…</p>
+          ) : rows.length === 0 ? (
+            <p className="text-sm text-stone-500">
+              Say something. The answer streams in as the model produces it.
+            </p>
+          ) : (
+            <ul className="flex flex-col gap-3">
+              {rows.map((row) => (
+                <li key={row.key}>
+                  <MessageRow message={row} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       </div>
 
-      <Composer
-        disabled={state !== "authenticated" || chat.loading}
-        running={running}
-        busy={chat.status === "sending" || chat.status === "cancelling"}
-        onSubmit={(text) => void chat.send(text)}
-        onStop={() => void chat.stop()}
-      />
+      <div className="mx-auto w-full max-w-3xl">
+        <Composer
+          disabled={state !== "authenticated" || chat.loading}
+          running={running}
+          busy={chat.status === "sending" || chat.status === "cancelling"}
+          onSubmit={(text) => {
+            // A send is a deliberate act: pin to the bottom so the user's own message
+            // (and the answer that follows) is what they see, even if they had scrolled up.
+            pinnedRef.current = true;
+            void chat.send(text);
+          }}
+          onStop={() => void chat.stop()}
+        />
+      </div>
     </main>
   );
 }
 
-/** `extra` is the one error that is not the stream's (a failed sign-out): same strip,
- *  different source, and it must not be swallowed by the transcript. */
 function StatusLine({
   error,
   stream,
-  extra,
   canRetry,
   onRetry,
 }: {
   error: string | null;
   stream: ReturnType<typeof useChat>["stream"];
-  extra: string | null;
   canRetry: boolean;
   onRetry: () => void;
 }) {
@@ -232,15 +226,13 @@ function StatusLine({
   const [dismissed, setDismissed] = useState<string | null>(null);
 
   const notice =
-    extra !== null
-      ? extra
-      : error !== null
-        ? error
-        : stream === "reconnecting"
-          ? "stream dropped — reconnecting; the run is still going"
-          : stream === "failed"
-            ? "stream stopped before the run finished — the run keeps going; re-attach to catch up from the event log"
-            : null;
+    error !== null
+      ? error
+      : stream === "reconnecting"
+        ? "stream dropped — reconnecting; the run is still going"
+        : stream === "failed"
+          ? "stream stopped before the run finished — the run keeps going; re-attach to catch up from the event log"
+          : null;
 
   if (notice === null || notice === dismissed) return null;
   return (
@@ -289,11 +281,18 @@ function Composer({
   };
 
   return (
-    <div className="border-t border-stone-200 px-4 py-3">
-      <div className="flex items-end gap-2">
+    <div className="px-4 pb-3 pt-2">
+      {/* The buttons live *inside* the input card (bottom-right) rather than beside it.
+          The textarea is a FIXED two-line height (`h-14`, `overflow-y-auto`): text beyond
+          two lines scrolls *within* the box rather than growing it, so the composer never
+          pushes the transcript. `pr-20` reserves horizontal room so a line never runs
+          under the buttons. Enter sends (the common path); the button is the mouse
+          affordance for the same action. No top separator — the card's own border is
+          enough, and the transcript above already reads as a distinct region. */}
+      <div className="relative rounded-md border border-stone-300 bg-white focus-within:border-stone-500">
         <textarea
           ref={ref}
-          rows={3}
+          rows={2}
           value={text}
           disabled={disabled}
           onChange={(event) => setText(event.target.value)}
@@ -306,15 +305,15 @@ function Composer({
             }
           }}
           placeholder="message the agent"
-          className="min-h-24 flex-1 resize-y rounded-md border border-stone-300 bg-white px-3 py-2 text-sm outline-none focus:border-stone-500 disabled:bg-stone-100"
+          className="block h-14 w-full resize-none overflow-y-auto rounded-md bg-transparent px-3 py-2 pr-20 text-sm leading-relaxed outline-none disabled:bg-stone-100"
         />
-        <div className="flex flex-col gap-2">
+        <div className="absolute bottom-1.5 right-1.5 flex items-center gap-2">
           {running ? (
             <button
               type="button"
               onClick={onStop}
               disabled={busy}
-              className="rounded-md border border-red-300 px-3 py-2 text-sm text-red-700 disabled:opacity-50"
+              className="rounded-md border border-red-300 bg-white px-2.5 py-1 text-xs text-red-700 disabled:opacity-50"
             >
               stop
             </button>
@@ -323,7 +322,7 @@ function Composer({
             type="button"
             onClick={submit}
             disabled={disabled || busy || text.trim() === ""}
-            className="rounded-md bg-stone-900 px-3 py-2 text-sm font-medium text-white disabled:opacity-40"
+            className="rounded-md bg-stone-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40"
           >
             {busy ? "…" : "send"}
           </button>

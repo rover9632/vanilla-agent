@@ -81,9 +81,9 @@ export function Sidebar() {
           <Link
             href="/chat/new"
             onClick={close}
-            className="rounded-md border border-stone-300 bg-white px-2 py-1 text-xs text-stone-700 hover:bg-stone-50"
+            className="rounded-md bg-stone-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-stone-700"
           >
-            + new thread
+            + New chat
           </Link>
         </div>
 

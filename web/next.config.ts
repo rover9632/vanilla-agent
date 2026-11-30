@@ -41,6 +41,11 @@ const nextConfig: NextConfig = {
   // docs/plan.md, and a tool-generated file appearing at every `make dev` is not something
   // to keep out of the commit with .gitignore.
   agentRules: false,
+  // The black "N" badge `next dev` floats in the bottom-left corner. It is a framework
+  // affordance for the generated-app experience, not something this product ships; the
+  // chat panel owns that corner visually, so the badge is noise. Dev errors still surface
+  // in the terminal and the browser console — the badge is not the only signal.
+  devIndicators: false,
   turbopack: {
     // Tailwind v4 as a Turbopack rule (no `postcss.config` — that is the v4
     // wiring create-next-app emits for Next 16; dropping it silently yields an

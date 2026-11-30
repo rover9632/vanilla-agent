@@ -154,23 +154,44 @@ function noteFor(run: RunUi, bubble: BubbleUi, isLast: boolean): string | null {
 }
 
 export function MessageRow({ message }: { message: RenderedMessage }) {
-  const isUser = message.role === "user";
+  // Two shapes, by role (the sidebar owns the "who am I talking to / what thread"
+  // chrome now, so rows carry no you/assistant label — the alignment says it):
+  //
+  //   - user → a right-aligned bubble capped at 2/3 width, like every chat app. The
+  //     cap is what keeps a long paste from spanning the whole column while still
+  //     reading as "the thing I said".
+  //   - everything else (assistant, and the rare system/tool row) → full width, left.
+  //     assistant renders markdown; system/tool keep a role label + plain text.
+  if (message.role === "user") {
+    return (
+      <div className="flex justify-end">
+        <article className="max-w-[66%] rounded-lg bg-stone-200/70 px-4 py-2.5">
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+            {message.text}
+            {message.streaming ? (
+              <span className="ml-0.5 animate-pulse">▍</span>
+            ) : null}
+          </p>
+        </article>
+      </div>
+    );
+  }
+
+  const showLabel = message.role !== "assistant";
   return (
-    <article
-      className={
-        isUser
-          ? "rounded-lg bg-stone-200/70 px-4 py-3"
-          : "rounded-lg border border-stone-200 bg-white px-4 py-3"
-      }
-    >
-      <header className="mb-1 flex items-baseline gap-2">
-        <span className="text-xs font-medium uppercase tracking-wide text-stone-500">
-          {isUser ? "you" : message.role}
-        </span>
-        {message.note !== null ? (
-          <span className="text-xs text-amber-700">{message.note}</span>
-        ) : null}
-      </header>
+    <article className="rounded-lg border border-stone-200 bg-white px-4 py-3">
+      {showLabel || message.note !== null ? (
+        <header className="mb-1 flex items-baseline gap-2">
+          {showLabel ? (
+            <span className="text-xs font-medium uppercase tracking-wide text-stone-500">
+              {message.role}
+            </span>
+          ) : null}
+          {message.note !== null ? (
+            <span className="text-xs text-amber-700">{message.note}</span>
+          ) : null}
+        </header>
+      ) : null}
 
       {message.thinking !== "" ? (
         <details className="mb-2 text-xs text-stone-500">
