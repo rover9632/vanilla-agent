@@ -20,6 +20,7 @@ import {
   login,
   postMessage,
   requestJson,
+  newClientMsgId,
   withQuery,
 } from "@/lib/api";
 import { fakeFetch, fakeHtmlResponse, fakeJsonResponse } from "@/lib/testing";
@@ -271,5 +272,54 @@ describe("requestJson", () => {
     const { fetchImpl } = fakeFetch([new Response("", { status: 200 })]);
     const failure = await getMe({ fetchImpl }).catch((error) => error);
     expect((failure as ApiFailure).code).toBe("malformed_response");
+  });
+});
+
+// — newClientMsgId: the secure-context fallback chain —
+//
+// The regression this pins: `crypto.randomUUID()` is undefined over plain HTTP on a LAN
+// IP (not a secure context), so a send that called it directly threw before any request
+// left the browser. The fallbacks must keep working there.
+describe("newClientMsgId", () => {
+  const UUID_RE =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+  it("uses crypto.randomUUID when present", () => {
+    vi.stubGlobal("crypto", { randomUUID: () => "fixed-uuid-value" });
+    expect(newClientMsgId()).toBe("fixed-uuid-value");
+  });
+
+  it("builds a UUIDv4 from getRandomValues when randomUUID is absent", () => {
+    // Mirrors a LAN-IP insecure context: getRandomValues exists, randomUUID does not.
+    const bytes = new Uint8Array(16).fill(0xab);
+    vi.stubGlobal("crypto", {
+      getRandomValues: (arr: Uint8Array) => {
+        arr.set(bytes);
+        return arr;
+      },
+    });
+    const id = newClientMsgId();
+    // version nibble 4 and variant nibble 8/9/a/b are forced by the code, not the input
+    expect(id).toMatch(UUID_RE);
+    expect(id).toBe("abababab-abab-4bab-abab-abababababab");
+  });
+
+  it("produces distinct ids across calls (counter-backed getRandomValues)", () => {
+    let n = 0;
+    vi.stubGlobal("crypto", {
+      getRandomValues: (arr: Uint8Array) => {
+        for (let i = 0; i < arr.length; i++) arr[i] = (n + i) & 0xff;
+        n += 1;
+        return arr;
+      },
+    });
+    expect(newClientMsgId()).not.toBe(newClientMsgId());
+  });
+
+  it("degrades to a non-throwing id when WebCrypto is absent entirely", () => {
+    vi.stubGlobal("crypto", undefined);
+    const id = newClientMsgId();
+    expect(typeof id).toBe("string");
+    expect(id.length).toBeGreaterThan(0);
   });
 });

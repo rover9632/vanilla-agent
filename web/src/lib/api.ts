@@ -337,10 +337,40 @@ export async function requestJson<T>(
   return parsed as T;
 }
 
-/** An idempotency key for §7's `client_msg_id`: resubmitting the same text after a
- *  reload returns the same `run_id` instead of starting a second run. */
+/**
+ * An idempotency key for §7's `client_msg_id`: resubmitting the same text after a
+ * reload returns the same `run_id` instead of starting a second run.
+ *
+ * NOT simply `crypto.randomUUID()`. That method exists only in a **secure context**
+ * (HTTPS or `localhost`/`127.0.0.1`), and this app is routinely opened over a LAN IP on
+ * plain HTTP — where `crypto.randomUUID` is `undefined`, so calling it throws and the
+ * send dies before any request leaves the browser. `crypto.getRandomValues` is available
+ * in insecure contexts too, so the fallback chain is: `randomUUID` → a UUIDv4 built from
+ * `getRandomValues` → a non-secure `Math.random` id as a last resort. Uniqueness (not
+ * cryptographic strength) is the contract here: a distinct send must get a distinct key;
+ * the property that survives every branch.
+ */
 export function newClientMsgId(): string {
-  return globalThis.crypto.randomUUID();
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = cryptoObj.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0"));
+    return (
+      `${hex.slice(0, 4).join("")}-${hex.slice(4, 6).join("")}-` +
+      `${hex.slice(6, 8).join("")}-${hex.slice(8, 10).join("")}-` +
+      `${hex.slice(10, 16).join("")}`
+    );
+  }
+  // No WebCrypto at all (exotic embedder). Math.random is not collision-safe in bulk,
+  // but "two sends occasionally share a key" is far better than "send never works", and
+  // the idempotency it guards is a per-submit safety net, not a hard uniqueness contract.
+  const rand = () => Math.floor(Math.random() * 0x1_0000).toString(16);
+  return `${Date.now().toString(16)}-${rand()}${rand()}-${rand()}${rand()}`;
 }
 
 // —— /auth/* ————————————————————————————————————————————————————————————————
