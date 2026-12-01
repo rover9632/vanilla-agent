@@ -304,11 +304,14 @@ class ToolContext:
     ``http_fetch.allowed_domains`` mid-run keeps reading the set it was born
     with, after a SIGHUP too.
 
-    ``sandbox`` is typed ``object`` on purpose: the ``Sandbox`` protocol is
-    T6.3's to define, and guessing its shape here would freeze a second copy of
-    that contract in front of the one that gets reviewed. Until it lands, no
-    builtin tool may depend on it — ``fs``/``search`` reach files through
-    ``workspace``, host-side per ADR-006. ``TODO(T6.3)``.
+    ``sandbox`` is typed ``object`` on purpose: the ``Sandbox`` protocol now
+    exists (``app.sandbox.base``, T6.3), but the tools-layer import guard
+    forbids ``app.tools -> app.sandbox`` (a tool shelling out on its own
+    would bypass the container — see ``test_tools_registry.py``), so the
+    edge stays structural. Tools that run in-container (bash/search, T6.6)
+    treat it as a ``Sandbox``; ``fs`` tools never touch it, reaching files
+    through ``workspace`` host-side per ADR-006. Which object arrives is
+    assembly's problem (T6.8).
     """
 
     principal: Principal

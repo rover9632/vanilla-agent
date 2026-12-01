@@ -67,6 +67,10 @@ markers = [
     # Real provider calls, opt-in only (docs/plan.md T4.2): `pytest -m live`.
     # The default run must stay hermetic — no key, no network, no spend.
     "live: makes a real model provider call (needs VANILLA_RUN_LIVE=1)",
+    # Docker-backed cases (docs/plan.md T6.3): build the sandbox image and run
+    # containers. Opt-in via `make test-docker` — a machine without a daemon
+    # (or without registry access) must still pass `make test`.
+    "docker: needs a working Docker daemon (builds/runs the sandbox image)",
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

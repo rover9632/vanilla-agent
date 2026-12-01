@@ -14,7 +14,7 @@
 
 > 只记**变更内容 + 落点**。决策理由与调查叙述属于会话/评审记录，不写进仓库。
 
-- **当前状态（2026-12-01）**：**M6 进行中**——**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.3**（`sandbox/base.py` + `FakeSandbox` + sandbox 限额消费 + 预烘焙镜像 `sandbox/image/Dockerfile` + `make sandbox-build`）；开放问题见 `plan.md` §13.2。
+- **当前状态（2026-12-01）**：**M6 进行中**——**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.4**（`sandbox/docker.py`：ensure/exec/release、label 对账、三档网络、容量/LRU、启动探测）；开放问题见 `plan.md` §13.2。
 
 ## 2. 已完成 TODO 的实现与验证记录（M6）
 
@@ -56,3 +56,22 @@
 - **验证**：**43** 条 dispatcher 用例 + repo 生命周期 2 条 + DDL 守卫 2 条 + loop 透传 1 条 = 48 条新增，`app/tools/dispatcher.py` **100%** 覆盖（`base.py`/`registry.py` 仍 100%）。验收三条之外另钉：peak 计数与墙钟上界双断（只断墙钟会在慢机器上假绿）、段间屏障、spec ceiling 与 config 谁赢（两个方向各一条）、UTF-8 边界、artifact 复用（故意让 handler 存的字节与返回文本**不同**——内容寻址会让重复 spill 得到同一 id 从而看不出问题）、两步 CAS 幂等、`cancelled` 终态、被拒永不 `running`、gate 坏了 fail closed、跨批次重放 call id 只答一次、`tool_call.status` 值集 == DDL。**顺带查出并修掉两处既有缺陷**：`ToolCallRecord.started_at` 把 NULL 读成字符串 `"None"`（T2.4 遗留，正是 T6.2 让这列可为 NULL 才暴露）、`truncate_text` 的 omitted 少算了被解码丢掉的那半个字符。**23 条变异全被杀**（首轮 22 条里有 4 条存活：两条是变异目标写错、两条是真测得不够弱——补强后逐条重跑确认）。分层守卫改为**分文件**：`app.db` 只在 `base.py`/`registry.py` 里禁（它们的价值就是纯函数），dispatcher 按 T6.2 的任务文本必须写库；禁 `subprocess`/`socket`/`platform` 与回指运行时层这两条全包生效。全仓 `make test` **1515 passed**、`make lint` 全绿（config-check 0 error、`gen-ts-check` 无漂移——本片不动线格式模型）。
 
 - **交下去的账**：T6.8 接线时把 `tool_call.args_json` 换成校验后的规范 dict（现在留 `{}`，模型原文在 assistant part 里已有）；M7 若要 `ask`，`GateDecision.effect` 加一值并把行停在 `pending`；M12 的 PreToolUse `modify` 需要 gate 之外另一个接缝（`updated_input`）。
+
+### M6 T6.3：沙箱接缝 + FakeSandbox + 预烘焙镜像与构建入口
+
+- **任务要求**：`sandbox/base.py` + `FakeSandbox` + `settings.sandbox` 限额消费 + `sandbox/image/Dockerfile` + `make sandbox-build`；默认 `network_mode: none` ⇒ 镜像自带内置工具要用的全部工具链。验收：FakeSandbox 单测；`@pytest.mark.docker` build+exec 回显；坏 mirror 构建报错指名失败的源；`none` 档下工具链全跑通（任何步骤依赖运行期联网都算缺陷）。
+
+- **范围决定（开工前用户选定）**：① 预烘焙 Python 包只收 `requests`/`httpx`（精确钉版），pandas/科学栈按 §1.2 宁缺勿滥不装；② 本切片**不含** `LocalSandbox`——§4 sketch 列了三个实现，但 T6.3 任务文本只点名 FakeSandbox，Local 的消费者是 dev 装配，随 T6.4/T6.8 落地；③ docker 用例默认排除（`make test` 只跑 `-m 'not live and not docker'`），`make test-docker` 显式跑——hermetic 纪律沿用 `live` 的先例，无 daemon 的机器必须能绿。
+
+- **实现口径**：
+  - `base.py` 只有接缝与消费，**没有任何 docker 代码**：`Sandbox`（runtime_checkable Protocol，ensure/exec/release）、`ExecResult`（stdout/stderr 是**全量**捕获，截断属工具层的 `max_result_bytes`+spill——只有工具知道哪一半对模型有价值）、`SandboxInfo.created`（建/复用是 T6.4 重启对账的可观测面）、`SandboxLimits.from_config`（memory→bytes 与 image 解析的唯一落点，§8.10b 的 sizing 规则、config-check、容器 flags 从此读同一份数）。超时约定钉成常量 `TIMEOUT_EXIT_CODE=124`（GNU timeout 同值，T6.6 翻译时 shell 层与接缝层同一个含义）。`sandbox_limits(snapshot)` 结构化读 snapshot，不给 `app.sandbox -> app.config.snapshot` 造边。
+  - image 真相顺序：`settings.sandbox.image_tag` > env `SANDBOX_IMAGE` > `DEFAULT_SANDBOX_IMAGE`，`image_source` 随带审计。构建与运行共用 `resolve_sandbox_image`，`make sandbox-build` 产出的 tag 和容器要起的 tag **不可能分叉**。
+  - `FakeSandbox` 按"接缝合同的参考实现"写而不是 dict mock：内置 `echo/true/false`、显式 `stub`（静态结果或 async callable）、**未 stub 的 argv 响亮地 127**（测试意外走到没准备的命令时绝不静默成功）；超时路径用真 `asyncio.timeout` 且用例断言 stub 确实收到 `CancelledError`——这就是 T6.4 必须以"杀进程组后回报 `timed_out`"兑现的同一合同；容量闸按 §8.10b 形状先行（拒绝**增长**、放行复用），T6.4 换成 `SandboxCapacityError` 子类即可；`exec` 拒绝在 `ensure` 之前发生（exec 不是懒 ensure——调用方必须显式过容量闸）。
+  - `build.py` 是纯函数（模块内守卫断言不含 `subprocess`/`asyncio`）：`compose_build_plan`（优先级 CLI 覆盖 > settings.sandbox > Dockerfile 默认；空串覆盖=显式要求上游默认，区别于"没传"）与 `describe_build_failure`（apt / pip / registry 三类指纹）。失败模式的正则**刻意不做行首锚定**——buildkit 每行都带 `#5 1.234 ` 前缀，锚定行首的写法只对粘贴版日志成立，对捕获输出必然落进兜底文案；docker 套件用真实输出钉这条。
+  - `scripts/sandbox_build.py` 走与 `config dump` 同一装配路径（缺 OPENAI_API_KEY 的机器上构建会被装配拒绝——镜像是评审过的部署产物，与配置同一条 fail-fast 线，脚本不为构建开第二套配置读取）；`sandbox/image/Dockerfile` 的 ARG 名与 settings 字段一一对应。
+  - Dockerfile 细节：apt 源替换先 `-security`/`-backports` 后主档（顺序即正确性），mirror 根用 sed 前先转义 `&`/`\`；基础镜像默认 `python:3.13-slim`；非 root `agent`(uid 10001) + `/work`；system 级 `git safe.directory='*'`（bind mount 属主 ≠ 容器 uid，信任边界是沙箱本身）；pip 精确钉版。
+  - `ToolContext.sandbox` 维持 `object` 注解：协议已存在，但 tools 层守卫禁止 `app.tools -> app.sandbox`，接缝保持结构化，docstring 改为指路 `app/sandbox/base.py`。
+
+- **验证**：单测 61 条（base 29 + fake 19 + build 13），`app/sandbox/**` 四文件 **100%** 覆盖。docker 套件 17 条（`make test-docker` 全绿）：镜像构建 + `echo` 回显、非 root uid、`/work` 可写、`--network none` 下第 2 节工具链 10 项逐个通过、出网与 DNS 确实快速失败（不是挂起）、**真实坏 mirror**（`.invalid`）构建失败且诊断指名 `settings.sandbox.apt_mirror` 与主机名。Dockerfile 的两条易错口径都有注释锚点（apt 替换的 sed 定界符与替换串转义；Debian `fd-find` 二进制名为 `fdfind`，镜像补 `fd` 软链），docker 套件逐条对着真实构建验证。`make sandbox-build` 真跑通并重建 `vanilla-agent/sandbox:latest`。全仓 `make test` **1576 passed**、`make lint` 全绿（config-check 0 error、gen-ts 无漂移——本片不动线格式模型）。
+
+- **交下去的账**：T6.4 `DockerSandbox` 必须兑现 FakeSandbox 钉住的观察面（超时=杀进程组后 `timed_out`+124、ensure 幂等/`created`、容量 `SandboxCapacityError`、exec-before-ensure 拒绝），并落地 env allowlist 基线与 label 对账；`docs/sandbox.md` 第 2 节的清单是长期合同——T6.5–T6.7 每落一个内置工具，若它需要新组件就走文档第 5 节的五步动作；docker 套件要不要进 CI 属 M13 部署门槛决定。
