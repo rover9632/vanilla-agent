@@ -134,6 +134,7 @@ from app.core.principal import Principal
 from app.db.messages import MessageRepo, PartInput
 from app.db.runs import Run, RunRepo
 from app.db.usage import UsageRepo
+from app.tools.base import ToolOutcome, ToolRunner
 
 _logger = get_logger("vanilla.agent.loop")
 
@@ -230,31 +231,12 @@ class _NoEvents:
 INTERNAL_EVENTS: Final = frozenset({EventType.RUN_STATUS})
 
 
-@dataclass(frozen=True)
-class ToolOutcome:
-    """One call, answered. ``content`` is the result *text* — the loop applies
-    §8.5's untrusted wrapper itself, so a live turn and a replayed history are
-    byte-identical (see :func:`app.agent.context.wrap_untrusted`)."""
-
-    call: ModelToolCall
-    content: str
-    ok: bool = True
-
-
-class ToolRunner(Protocol):
-    """The seam T6.8's dispatcher fills.
-
-    Deliberately narrow: it takes the assembled calls and owes one outcome per
-    call. Everything else about tool execution — permission decisions, hooks,
-    artifacts, concurrency, per-tool timeouts — stays behind it, because none of
-    it is the loop's business. A missing outcome is tolerated (the loop
-    synthesizes a refusal) rather than trusted: an unanswered call would poison
-    every later request for this thread.
-    """
-
-    async def run_calls(
-        self, calls: Sequence[ModelToolCall]
-    ) -> Sequence[ToolOutcome]: ...
+# ``ToolOutcome``/``ToolRunner`` are imported below and re-exported here (they
+# remain in ``__all__``): the tool layer owns the contract — the dispatcher that
+# fills this seam lives in :mod:`app.tools.dispatcher` (T6.2) — while the loop
+# keeps being the place that *answers* calls, synthesizes refusals for missing
+# ones, and wraps content (§8.5). Defining the seam here would have made the
+# consumer the authority for a shape two other layers implement.
 
 
 class CancelCheck(Protocol):
@@ -860,7 +842,9 @@ async def _persist_tool_result(
 
     Payload keys are exactly what ``app.agent.context`` reads back (T4.3 pinned
     that contract); ``ok`` is stored as data so a re-render reproduces the same
-    ``status="error"`` marking instead of guessing it again.
+    ``status="error"`` marking instead of guessing it again. ``artifact_id``
+    (T6.2's spill) is a *column*, not a payload key: it is the join the trace
+    renderer uses, and the payload stays the model-facing text.
     """
     await deps.messages.append(
         identity.principal,
@@ -875,6 +859,7 @@ async def _persist_tool_result(
                     "content": outcome.content,
                     "ok": outcome.ok,
                 },
+                artifact_id=outcome.artifact_id,
             )
         ],
         run_id=identity.run_id,

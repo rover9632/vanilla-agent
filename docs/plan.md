@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**36 / 81 TODO 完成**（r3.43）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**T6.1 ✅**。下一项：**T6.2**（`tools/dispatcher.py`：`concurrency_safe` 并行 + 写类串行、per-tool 超时、结果 spill/artifact、`tool_call` 行写入）。
+> 当前进度：**37 / 81 TODO 完成**（r3.44）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**T6.1–T6.2 ✅**。下一项：**T6.3**（`sandbox/base.py` + `FakeSandbox` + `settings.sandbox` 限额消费 + `sandbox/image/Dockerfile` + `make sandbox-build`；缺省 `network_mode: none` ⇒ 镜像必须自带内置工具要用的全部工具链）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -275,7 +275,8 @@ def estimate_tokens(text) -> int             # chars/4；只用于水位，预�
 async def run_turns(deps: LoopDeps, *, identity: RunTarget,
                     history: Sequence[ModelMessage] = ()) -> LoopResult
 # LoopDeps = 三个 repo(runs/messages/usage) + context(T4.3) + model(T4.1) +
-#            events(EventSink) + tools(可空；T6.8 填) + cancel(可空；缺省读 run.cancel_requested) + clock
+#            events(EventSink) + tools(可空；接缝类型见 `app/tools/base.py`，实现是
+#            T6.2 的 ToolDispatcher，接上它的是 T6.8) + cancel(可空；缺省读 run.cancel_requested) + clock
 # LoopResult = {status, error_code, turns, message_ids, final_text, total_tokens, notes}
 #   —— 除"接线错误"（run 不存在 / run 行与快照不一致）外一律**返回不抛出**：模型失败是运行结果，
 #      不是 HTTP 异常；我们的 bug 则先落终态再**重新抛出**（traceback 必须存活，§12 排障前提）
@@ -459,6 +460,33 @@ ToolRegistry = frozen value：bindings(仅 enabled+有 handler+过预算) / disa
   · 预算：builtin 的 description/schema 超限 = error（那是被评审的代码）；外部 = 排除该工具 +
     warning（那不是我们的文本，且它会进每一次请求）
 
+# app/tools/dispatcher.py —— 执行 + 记账（T6.2）
+ToolDispatcher = 每 run 一个，实现 ToolRunner（接缝 `ToolOutcome`/`ToolRunner` 已移到
+  `app/tools/base.py`：契约归工具层，loop 只是消费者并保留再导出）
+  · **调度**：`concurrency_safe` 是唯一输入 —— 按模型顺序切段，连续 safe 段并行
+    (`gather`)，其余每段一个；段间按序等待 ⇒ 写不会与它前后的读重叠。`kind`/`destructive`
+    不参与调度（两个权威迟早对不上，而对不上的表现是撕裂的文件）。
+  · **行生命周期**：`start(pending)` → `mark_running(running, 此刻才写 started_at)` →
+    `finish(终态)`；后两步都是 compare-and-set（`status IN (…)` 写在 WHERE 里），
+    终态是吸收态。`cancelled` 是 §6 CHECK 里 T6.2 新加的第 6 个值（与 `failed` 分开：
+    取消是意图不是工具错误，T13.7 的审计演练要能不解析文本就回答"哪一步被什么拦住"）。
+  · **超时**：`asyncio.timeout(limits.timeout_s)`（不是 `wait_for`）—— 外层被 cancel 时
+    它抛 `CancelledError` 而不是把取消误读成超时；handler 一定收到取消（无僵尸）。
+  · **预算/spill**：`truncate_text` 按字节切、`errors="ignore"` 解 ⇒ 不把 U+FFFD 塞进
+    历史；`omitted` 按**实际显示**的字节数算（否则标记里的数字加起来不等于总数）；
+    整体落 `tool_output` artifact（内容寻址，handler 自己已存过就复用），
+    id 同时进 `tool_call.artifact_id` 与 `ToolOutcome.artifact_id` → `message_part.artifact_id`
+    （那是 FK，所以只能报真存过的）。spill 失败**只降级不失败调用**。
+  · **M7 接缝**：`ToolGate.decide(ctx, spec, args)` 在 args 校验后、handler 前；缺省无
+    gate ⇒ `permission_effect` 记 NULL（"没人检查过"与"检查过且放行"是两个事实）。
+    gate 自己抛异常 ⇒ **fail closed**：调用记 `failed` 并说明是权限检查坏了，绝不放行、
+    也绝不留下悬空行。`deny` 永不进入 `running`（所以被拒的调用没有 started_at）。
+  · **异常边界**：普通 handler 异常 = 失败结果（模型能读能改）；`ToolContractError`
+    = 我们的 bug ⇒ 先落终态行再重抛（T4.4 的口径：traceback 必须活到日志）；
+    `CancelledError` 永不转成结果（不变量#3）。未知/被禁/未实现的名字**不写行**：
+    `namespace`/`kind` 是 NOT NULL CHECK 列，注册表对这些名字一无所知，编一个值就是把
+    审计键写脏，而拒绝本身已经到达模型与事件流。
+
 # app/permissions/types.py
 Decision = Literal["allow","ask","deny"]
 class PermissionResult(BaseModel):
@@ -557,7 +585,7 @@ config/                              # 随项目提交，服务只读
 | `message_part` | id, message_id, type(text/tool_call/tool_result/thinking/image/file), body_json, artifact_id | part 化便于回放渲染 |
 | `run` | id, thread_id, user_id, parent_run_id, agent_name, status, model, turn_count, max_turns, started_at, finished_at, error_code, in_tok, out_tok, cache_read_tok, cost_usd, cancel_requested, **config_version**, params_json | `config_version` 让"这轮用的哪套能力"可复现 |
 | `event_log` | id INTEGER PK AUTOINCREMENT(cursor), run_id, thread_id, seq, ts, type, payload_json, source_run_id, visibility(ui/internal) | 真相流；retention 可裁剪 |
-| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行 |
+| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
 | `interrupt` | id, run_id, tool_call_id, type, prompt_json, status, response_json, created_at, timeout_at, resolved_at, resolver_user_id | 所有 HITL（含权限）统一；**效果不落库**（session grant 在内存） |
 | `artifact` | id, sha256 UQ, kind(tool_output/file/compact_summary), media_type, size, storage(path/blob), path, created_by_run_id | 大输出落盘 + 去重 |
 | `usage` | id, user_id, run_id, thread_id, model, in_tok, out_tok, cache_read_tok, cache_write_tok, cost_usd, tool_calls, created_at | 配额与看板 |
@@ -706,7 +734,7 @@ SSE 细节：
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T6.1 | `tools/base.py`+`registry.py`：注册表**由 snapshot 构建**（内置工具 `enabled` 位 + timeout/大小按 `tools.yaml` 收紧，硬上限不可被配置突破）、args 校验、namespace 冲突检测 | 单测：禁用工具不进 catalog；超限配置被钳制并 warning；非法 schema 报错 | ✅ |
-| T6.2 | `tools/dispatcher.py`：`concurrency_safe` 并行 + 写类串行、per-tool 超时、结果 spill/artifact、`tool_call` 行写入 | 单测：并行 safe 总耗时≈max；unsafe 串行；超时→TOOL_CALL_FAILED | ⬜ |
+| T6.2 | `tools/dispatcher.py`：`concurrency_safe` 并行 + 写类串行、per-tool 超时、结果 spill/artifact、`tool_call` 行写入 | 单测：并行 safe 总耗时≈max；unsafe 串行；超时→TOOL_CALL_FAILED | ✅ |
 | T6.3 | `sandbox/base.py` + `FakeSandbox` + `config sandbox` 限额消费 + 镜像 `sandbox/image/Dockerfile` + `make sandbox-build`。**默认 `network_mode: none`（D8）⇒ 镜像必须自带 agent 真会用的全部工具链**：coreutils/git/rg/jq/find/python3 + 一组常用包（requests/httpx、pandas? 由 §1.2 范围决定，宁缺勿滥、写清单进 `docs/sandbox.md`），因为运行期装不了任何东西；镜像内保留 `--index-url` 参数化以便将来开网络时复用。镜像版本与 `settings.sandbox.image_tag` 绑定，加依赖 = 改 Dockerfile + rebuild（配置级动作，非运行时）。**部署环境的出网能力差异很大**（公共 registry 与默认 PyPI 在不少环境不可达，需 registry mirror / 包索引代理）⇒ Dockerfile 里的 apt/pip 源与基础镜像 tag 都要可从 `settings.yaml`（`apt_mirror`/`pip_index_url`/`base_image`）注入并参数化覆盖；构建失败要给出"哪个源不可达"的清晰错误，不要只抛 docker 退出码 | FakeSandbox 单测；`@pytest.mark.docker`：build+exec 回显；**断网构建路径**：把 mirror URL 指向不可达主机时，构建报错能指名失败的源；**无网可用路径**：默认 `none` 档下，镜像自带的工具链必须能跑通全部内置工具（任何步骤依赖运行期联网都算缺陷） | ⬜ |
 | T6.4 | `sandbox/docker.py`：`ensure`(复用/创建：label、cap-drop、no-new-privileges、限额、tmpfs、非 root user、**`--network` 按 `settings.sandbox.network_mode` 取 `none`（**默认**，此时不创建任何网络）\| `internal` \| `per_user_bridge`**；后两档才建每用户一张自定义网络 `va-net-<user_hash>` 并与容器同生命周期创建/销毁)、`exec`(argv 直传、env allowlist、超时 kill)、`release`、lifespan `reconcile`(**孤儿容器 + 孤儿网络**清理 + idle TTL + `max_live_containers` 计数与 LRU)。**禁止使用默认 `bridge`**（同网段互通会打破跨用户隔离，ADR-005） | docker 测试：容器复用命中、超时 kill、跨用户**文件**不可见、重启对账同一容器；**网络三条硬断言**（设计前提，回归不许退化）：① 用户 B 容器连用户 A 容器 IP 不可达；② `network_mode: internal` 下容器出网失败；③ `none` 下连网关都连不到 | ⬜ |
 | T6.5 | `builtin/fs.py`：read_file(offset/limit/行号)、write_file、edit_file(str_replace 精确+唯一性)、delete/move（仅 workspace 内 + 默认 ask）；host 侧 realpath | 单测：diff 正确、str_replace 不唯一拒绝、越界拒绝、二进制/编码检测 | ⬜ |

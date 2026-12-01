@@ -54,13 +54,14 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.agent.model import (
     MCP_TOOL_PREFIX,
     TOOL_NAME_PATTERN,
+    ModelToolCall,
     mcp_server_of,
 )
 from app.config.snapshot import ConfigSnapshot
@@ -82,7 +83,9 @@ __all__ = [
     "ToolKind",
     "ToolLimits",
     "ToolNamespace",
+    "ToolOutcome",
     "ToolResult",
+    "ToolRunner",
     "ToolSpec",
     "ToolSpecError",
     "build_input_schema",
@@ -706,6 +709,54 @@ ArgsCode = Literal[
     "args_too_large",
     "args_invalid",
 ]
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    """One call, answered — the loop-facing shape of a :class:`ToolResult`
+    (§4's seam, defined here rather than in :mod:`app.agent.loop` because this is
+    the layer that owns the contract and the loop is one of its consumers).
+
+    ``content`` is the result *text*: the loop applies §8.5's untrusted wrapper
+    itself, so a live turn and a replayed history stay byte-identical (see
+    :func:`app.agent.context.wrap_untrusted`). The parts/artifact facts a handler
+    returned are flattened here on purpose — ``tool_call`` keeps the structured
+    evidence (exit code, duration, artifact), the history keeps the sentence the
+    model needed.
+
+    ``artifact_id`` is set when the full output does not fit in the result budget
+    (T6.2's spill): ``content`` is then a truncation that says so, and the id
+    rides into ``message_part.artifact_id``, whose column :mod:`app.agent.context`
+    already reads. A runner may report only an artifact it actually stored — that
+    column is a foreign key.
+    """
+
+    call: ModelToolCall
+    content: str
+    ok: bool = True
+    artifact_id: str | None = None
+
+
+@runtime_checkable
+class ToolRunner(Protocol):
+    """What :class:`app.agent.loop.LoopDeps` accepts as ``tools`` (§4, T6.2).
+
+    Marked ``runtime_checkable`` (unlike ``ModelClient``, which is deliberately
+    not: see T4.1's note on method-existence checks being a weak claim) because the
+    dispatcher's conformance is worth asserting at assembly time — a runner that
+    forgot ``run_calls`` would otherwise surface as an AttributeError mid-turn.
+
+    Deliberately narrow, and stated as a protocol rather than imported from the
+    dispatcher: the loop owes one call and one answer per call, and everything else
+    about execution — permission decisions, hooks, artifacts, concurrency, per-tool
+    timeouts — stays behind it, because none of it is the loop's business. A missing
+    outcome is tolerated by the loop (it synthesizes a refusal) rather than trusted:
+    an unanswered call would poison every later request for this thread.
+    """
+
+    async def run_calls(
+        self, calls: Sequence[ModelToolCall]
+    ) -> Sequence[ToolOutcome]: ...
 
 
 @dataclass(frozen=True)

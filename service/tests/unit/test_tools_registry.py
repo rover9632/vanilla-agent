@@ -722,6 +722,15 @@ def test_get_and_len_agree_with_bindings() -> None:
 # F. layering guard: the edge the first tool implementation would open
 # ---------------------------------------------------------------------------
 
+#: Banned across the whole package: the layers that *consume* the tool layer.
+#: If the registry or dispatcher imported them, the cycle would be broken by
+#: whichever milestone noticed first, and the tool layer would stop being testable
+#: without a booted app. Same posture as ``test_agent_context.py``'s guard, which
+#: forbids the reverse edge (context may not pre-empt the registry's authority).
+#:
+#: ``app.tools.base`` re-exports ``MCP_TOOL_PREFIX``/``mcp_server_of`` by
+#: *importing* them from ``app.agent.model`` — that is the one intended edge, so
+#: ``app.agent.model`` is deliberately absent from this list.
 _BANNED_IMPORT_PREFIXES = (
     "app.agent.loop",
     "app.agent.context",
@@ -729,7 +738,6 @@ _BANNED_IMPORT_PREFIXES = (
     "app.agent.sse",
     "app.agent.assembly",
     "app.api",
-    "app.db",
     "app.sandbox",
     "app.hitl",
     "app.permissions",
@@ -737,9 +745,17 @@ _BANNED_IMPORT_PREFIXES = (
     "fastapi",
 )
 
-#: ``subprocess``/``socket`` are banned because T6.3/T6.4 own execution and the
-#: sandbox: a tool layer that shells out on its own would bypass the container
-#: entirely, and that is the one mistake this guard is worth its maintenance cost.
+#: Banned in the *pure* modules only. ``base``/``registry`` are the config-shaped
+#: layers: they must stay computable with no database and no event loop, which is
+#: what lets config-check and T6.1's unit cases assert on a snapshot alone.
+#: ``dispatcher.py`` is exempt by definition — T6.2's own task text is "`tool_call`
+#: 行写入", so persistence is its job.
+_PURE_MODULES = ("__init__.py", "base.py", "registry.py")
+_PURE_BANNED = _BANNED_IMPORT_PREFIXES + ("app.db",)
+
+#: ``subprocess``/``socket``/``platform`` are banned package-wide because T6.3/T6.4
+#: own execution and the sandbox: a tool layer that shells out on its own would
+#: bypass the container entirely — the one mistake worth paying for here.
 _BANNED_STDLIB = {"subprocess", "socket", "platform"}
 
 
@@ -756,16 +772,25 @@ def _imports(path: Path) -> set[str]:
 
 @pytest.mark.parametrize("filename", sorted(p.name for p in TOOLS_DIR.glob("*.py")))
 def test_tool_layer_does_not_reach_back_into_the_runtime(filename: str) -> None:
-    """The registry is *consumed* by the loop/assembly/API layers. If it imported
-    them, the cycle would be broken by whichever milestone noticed first, and the
-    tool layer would stop being testable without a database or a booted app. Same
-    posture as ``test_agent_context.py``'s guard, which forbids the reverse edge
-    (context may not pre-empt the registry's authority)."""
     imported = _imports(TOOLS_DIR / filename)
-    assert not [m for m in imported if m.startswith(_BANNED_IMPORT_PREFIXES)], (
-        f"app/tools/{filename} imports the runtime it serves: "
-        f"{sorted(m for m in imported if m.startswith(_BANNED_IMPORT_PREFIXES))}"
+    offenders = [m for m in imported if m.startswith(_BANNED_IMPORT_PREFIXES)]
+    assert not offenders, (
+        f"app/tools/{filename} imports the runtime it serves: {offenders}"
     )
     assert not imported & _BANNED_STDLIB, (
         f"app/tools/{filename}: {imported & _BANNED_STDLIB}"
+    )
+
+
+@pytest.mark.parametrize("filename", _PURE_MODULES)
+def test_pure_layers_stay_pure(filename: str) -> None:
+    """No repositories in the two layers whose entire value is being a pure
+    function of a snapshot — and no ``sqlite3``/``os`` either, since a DB import is
+    how "pure" quietly stops being true."""
+    imported = _imports(TOOLS_DIR / filename)
+    offenders = [m for m in imported if m.startswith(_PURE_BANNED)]
+    assert not offenders, f"app/tools/{filename} is not pure: {offenders}"
+    assert not imported & {"sqlite3", "os", "httpx"}, (
+        f"app/tools/{filename} reached for an effect: "
+        f"{imported & {'sqlite3', 'os', 'httpx'}}"
     )

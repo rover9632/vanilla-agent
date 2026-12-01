@@ -86,6 +86,7 @@ from app.config.snapshot import ConfigSnapshot
 from app.core.clock import FakeClock
 from app.core.errors import NotFoundError, ProviderError
 from app.core.principal import Principal
+from app.db.artifacts import ArtifactStore
 from app.db.event_log import EventInput, EventLogRepo
 from app.db.messages import Message, MessageRepo, PartInput
 from app.db.migrate import migrate_database
@@ -1252,6 +1253,47 @@ async def test_runner_outcomes_for_unknown_or_duplicate_calls_are_dropped(
     assert rows[2].parts[0].payload["call_id"] == "call_0"
     unanswered, stray = check_tool_call_integrity(render_history(rows).messages)
     assert (unanswered, stray) == ((), ())
+
+
+async def test_spilled_artifact_id_reaches_the_message_part(db: SqliteDatabase) -> None:
+    """T6.2's dispatcher truncates what the model sees and stores the whole output;
+    the id has to land in ``message_part.artifact_id`` so the trace UI (T10.4) and
+    ``GET /workspaces/current/file`` can fetch the part nobody can re-read from the
+    transcript. A column that stayed NULL for every spill would make the artifact
+    row an orphan the audit trail cannot reach."""
+
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "ok"])
+    await h.start()
+    # A real artifact row, because message_part.artifact_id is a foreign key: the
+    # FK firing here is the point of the column, and a test that invented an id
+    # would be asserting a shape the database refuses.
+    stored = await ArtifactStore(db, db.path.parent).put(
+        U1, b"x" * 6400, kind="tool_output", run_id=h.run_id
+    )
+
+    class Spilling(FakeTools):
+        async def run_calls(
+            self, calls: Sequence[ModelToolCall]
+        ) -> Sequence[ToolOutcome]:
+            return [
+                ToolOutcome(
+                    call=call,
+                    content="head…[4000 bytes omitted of 6400]",
+                    ok=True,
+                    artifact_id=stored.id,
+                )
+                for call in calls
+            ]
+
+    result = await drive(h, tools=Spilling())
+    assert result.status == "completed"
+    rows = await h.rows()
+    tool_part = rows[2].parts[0]
+    assert tool_part.artifact_id == stored.id
+    assert tool_part.payload["content"].startswith("head…")
+    # The model-facing text is still the truncated sentence, wrapped (§8.5).
+    rendered = render_history(rows).messages
+    assert "bytes omitted" in rendered[2].content
 
 
 async def test_truncation_mid_tool_call_is_reported_not_continued(

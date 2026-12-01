@@ -736,6 +736,67 @@ async def test_tool_call_denied_keeps_rule_evidence(repos: Repos) -> None:
     assert rec.error_message == "denied by rule"
 
 
+async def test_tool_call_lifecycle_is_compare_and_set_at_each_step(
+    repos: Repos,
+) -> None:
+    """T6.2's three-step lifecycle, and why each step is a compare-and-set rather
+    than a blind write.
+
+    A call that never ran has no ``started_at`` (the column is written by
+    ``mark_running``, not by ``start``) — that is what lets a trace tell "waiting
+    on a human" from "executing", and why ``ToolCallRecord.started_at`` is
+    optional: rendering NULL as the string ``"None"`` would put a fake timestamp in
+    front of the user. ``mark_running`` and ``finish`` each lose to whoever wrote
+    first, so a cancel racing a completion cannot rewrite history.
+    """
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    run = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=1, config_version=1
+    )
+    await repos.tool_calls.start(
+        U1, run.id, call_id="c1", tool_name="bash", namespace="builtin", kind="exec"
+    )
+    (pending,) = await repos.tool_calls.list_by_run(U1, run.id)
+    assert pending.status == "pending"
+    assert pending.started_at is None, "a call that has not executed has no start time"
+
+    assert await repos.tool_calls.mark_running(U1, run.id, "c1")
+    (running,) = await repos.tool_calls.list_by_run(U1, run.id)
+    assert running.status == "running" and running.started_at is not None
+    # Second writer loses: the transition is idempotent-by-refusal, not by repeat.
+    assert await repos.tool_calls.mark_running(U1, run.id, "c1") is False
+
+    assert await repos.tool_calls.finish(U1, run.id, "c1", status="completed")
+    (done,) = await repos.tool_calls.list_by_run(U1, run.id)
+    assert done.status == "completed" and done.finished_at is not None
+    # A terminal row is absorbing: a racing cancel (or a retry) changes nothing.
+    assert await repos.tool_calls.finish(U1, run.id, "c1", status="cancelled") is False
+    (still_done,) = await repos.tool_calls.list_by_run(U1, run.id)
+    assert still_done.status == "completed"
+
+
+async def test_tool_call_cancelled_is_a_terminal_fact(repos: Repos) -> None:
+    """``cancelled`` is its own value, not ``failed`` with a note: T13.7's audit
+    review has to answer "which step did the user stop" without parsing an
+    error_message, and M7's deny is a third thing again."""
+    thread = await repos.threads.create(U1, model="m", permission_mode="default")
+    run = await repos.runs.create(
+        U1, thread.id, model="m", max_turns=1, config_version=1
+    )
+    await repos.tool_calls.start(
+        U1, run.id, call_id="c2", tool_name="read_file", namespace="builtin"
+    )
+    await repos.tool_calls.mark_running(U1, run.id, "c2")
+    assert await repos.tool_calls.finish(
+        U1, run.id, "c2", status="cancelled", error_message="cancelled while executing"
+    )
+    (rec,) = await repos.tool_calls.list_by_run(U1, run.id)
+    assert rec.status == "cancelled"
+    assert rec.started_at is not None and rec.finished_at is not None
+    with pytest.raises(ValueError, match="invalid terminal status"):
+        await repos.tool_calls.finish(U1, run.id, "c2", status="running")
+
+
 async def test_usage_totals_window_and_models(repos: Repos) -> None:
     thread = await repos.threads.create(U1, model="m", permission_mode="default")
     run = await repos.runs.create(

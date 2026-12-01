@@ -23,8 +23,10 @@
 -- * thread.model / permission_mode、run.status 等"必须 ∈ snapshot 允许
 --   集"的值（§6 注）在**应用层写前校验**，不靠 CHECK：能力集是部署的
 --   配置文件，DB 不该知道它。
--- * CHECK 枚举集合取自 plan §4/§6 的字面值；带 TODO 标记的集合待对应
---   里程碑（T4.1 状态机、T6.2 工具执行、T11.2 MCP）复核。
+-- * CHECK 枚举集合取自 plan §4/§6 的字面值。已复核：run.status（T4.4，删
+--   cancelling）、tool_call.status（T6.2，加 cancelled）；仍待复核：
+--   workspace.container_state（TODO(T6.4)）。复核后由 test_db_migrate 的结构
+--   守卫把两侧集合钉成相等，DDL 与 repo 谁都不能单方面漂移。
 
 -- 迁移内部不使用事务控制语句（app/db/migrate.py 逐文件包事务）。
 
@@ -192,7 +194,8 @@ CREATE TABLE tool_call (
                                          'network','interactive','agent','meta')),  -- ToolSpec.kind（§4）
     args_json        TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(args_json)),
     status           TEXT NOT NULL CHECK (status IN ('pending','running','completed',
-                                   'failed','denied')),  -- TODO(T6.2/M7) 复核
+                                   'failed','denied','cancelled')),  -- T6.2 定稿；与
+                                   -- app/db/tool_calls.py 的 TOOL_CALL_* 集合相等（守卫用例）
     started_at       TEXT,
     finished_at      TEXT,
     duration_ms      INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),

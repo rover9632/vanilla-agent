@@ -21,6 +21,7 @@ import pytest
 
 from app.core.clock import DEFAULT_FAKE_START, FakeClock
 from app.db import runs as run
+from app.db import tool_calls
 from app.db.migrate import (
     MigrationError,
     current_version,
@@ -685,3 +686,54 @@ async def test_migrated_db_drives_the_pool(db_path: Path) -> None:
         )
     finally:
         await db.close()
+
+
+# --- tool_call status CHECK vs the repo's authority (T6.2 lifecycle) -------------
+
+
+_TC_STATUS_CHECK_RE = re.compile(r"CHECK \(status IN \(([^)]*)\)\)", re.DOTALL)
+
+
+def test_tool_call_status_check_equals_the_repo_sets(
+    conn1: sqlite3.Connection,
+) -> None:
+    """Same structural guarantee as ``run.status``, for the lifecycle T6.2
+    settled: ``pending`` -> ``running`` -> one of ``completed``/``failed``/
+    ``denied``/``cancelled``.
+
+    ``cancelled`` exists because a cancelled call is an intent, not a tool error
+    (invariant #3's audit half), and ``running`` exists because M7 parks a call in
+    ``pending`` while a human decides — so the two must not collapse into one
+    value. A drift here is invisible until a user reads a trace that says the
+    wrong thing about their own cancel.
+    """
+    ddl = conn1.execute(
+        "SELECT sql FROM sqlite_master WHERE name='tool_call'"
+    ).fetchone()[0]
+    match = _TC_STATUS_CHECK_RE.search(ddl)
+    assert match, "the tool_call.status CHECK is not parseable — schema drift by hand"
+    declared = set(re.findall(r"'([a-z_]+)'", match.group(1)))
+    assert declared == tool_calls.TOOL_CALL_STATUSES, (
+        f"DDL allows {sorted(declared)} but the repo allows "
+        f"{sorted(tool_calls.TOOL_CALL_STATUSES)}"
+    )
+    assert declared == {
+        "pending",
+        "running",
+        "completed",
+        "failed",
+        "denied",
+        "cancelled",
+    }
+
+
+def test_tool_call_repo_sets_partition_the_status_set() -> None:
+    """The code-side half: the repo would raise before the DB ever saw an unknown
+    value, and the two halves of the set are disjoint (a row cannot be both
+    in-flight and finished)."""
+    assert not tool_calls.TOOL_CALL_ACTIVE & tool_calls.TOOL_CALL_TERMINAL
+    assert (
+        tool_calls.TOOL_CALL_ACTIVE | tool_calls.TOOL_CALL_TERMINAL
+        == tool_calls.TOOL_CALL_STATUSES
+    )
+    assert "cancelled" in tool_calls.TOOL_CALL_TERMINAL
