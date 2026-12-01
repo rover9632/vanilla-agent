@@ -78,8 +78,9 @@ exists because a specific failure is otherwise possible:
    exception is the evidence.
 
 What is deliberately not here: no budget or quota gating (T13.4 decides before a
-run row exists), no tool or skill injection (T6.1's projection and T9.2's
-``SkillIndex`` are the callers that fill those seams; until then a run has no
+run row exists), no tool or skill injection (T6.1's ``ToolRegistry.catalog`` is
+the projection that will fill that seam and T9.2's ``SkillIndex`` the other; both
+are passed to ``ContextBuilder`` by T6.8's wiring, so until then a run has no
 tools), no ``/steer`` and no ``/compact`` (M8 and M13), and no HTTP — the routes
 that call this live in :mod:`app.api` and translate its errors into envelopes.
 """

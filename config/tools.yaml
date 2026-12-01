@@ -1,5 +1,9 @@
-# 内置工具面（§1.1）：enabled / 限额在这里改；注册表由快照构建（T6.1）。
-# 硬上限（timeout/result 字节）是代码常量，本文件只能收紧不能突破。
+# 内置工具面（§1.1）：enabled / 限额在这里改；注册表由快照构建（T6.1，
+# `app/tools/registry.py`）。注意 enabled 只是**授权**，工具还得有实现才会进
+# catalog：T6.5–T6.7 之前的内置工具都没有实现，打开一个未实现的工具只会在
+# config-check / 装配日志里得到一条"enabled 但本 build 未实现"的 warning。
+# 硬上限（timeout / result 字节）是代码常量（`app/config/schema.py` 的
+# `TOOL_*_HARD_MAX`）：本文件只能收紧，超过上限的值会被钳制并记 warning。
 defaults:
   timeout_s: 60
   max_result_bytes: 65536

@@ -10,10 +10,13 @@ pins that as a grep test over the raw response bodies.
 
 Provisional, flagged honestly:
 
-* tool blurbs/approval defaults come from ``TOOL_METADATA`` below until
-  T6.1's ToolSpec registry becomes the single source; `requires_approval`
-  mirrors ADR-009's read-only-through/everything-else-asks posture. The
-  table's key set is pinned equal to the builtin catalog so the future
+* tool blurbs/approval defaults come from ``TOOL_METADATA`` below, NOT from
+  T6.1's registry — deliberately. The registry projects the specs it is *given*,
+  and no builtin tool has an implementation (therefore no spec) until T6.5–T6.7
+  land, so migrating now would report an empty tool list to users. When the specs
+  arrive, this table becomes the thing that disappears; `requires_approval`
+  mirrors ADR-009's read-only-through/everything-else-asks posture either way.
+  The table's key set is pinned equal to the builtin catalog so the future
   migration cannot silently drop a tool.
 * skill/agent rows reuse the SAME frontmatter parser as config-check
   (`app.config.check.scan_resources`) — one grammar, two consumers. They
@@ -44,7 +47,7 @@ from app.config.schema import BUILTIN_TOOL_NAMES
 from app.config.snapshot import ConfigStore
 
 # ---------------------------------------------------------------------------
-# Provisional builtin-tool metadata — single migration TODO(T6.1)
+# Provisional builtin-tool metadata — replaced by specs when they land TODO(T6.5)
 # ---------------------------------------------------------------------------
 
 #: name -> (blurb for end users, read-only?). Approval posture follows
@@ -69,7 +72,7 @@ TOOL_METADATA: dict[str, tuple[str, bool]] = {
     "exit_plan_mode": ("present the plan for approval", True),
 }
 
-assert set(TOOL_METADATA) == BUILTIN_TOOL_NAMES  # migration anchor (T6.1)
+assert set(TOOL_METADATA) == BUILTIN_TOOL_NAMES  # migration anchor (T6.5)
 
 
 # ---------------------------------------------------------------------------

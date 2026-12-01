@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**35 / 81 TODO 完成**（r3.42）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 收官**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）；**T4.5 ✅ ⇒ M4 收官**（`agent/runner.py`：RunManager 进程内 task 监督 + cancel 两张脸 + 崩溃兜底"行是记录" + 开机回收三个 active 态；新增 `RunRepo.reclaim_active`（全仓唯一无 principal 的库写）；回收已挂 `app/main.py` lifespan 的调用点，`start()` 的调用方待 T5.2）。**T5.1 ✅**（`agent/sse.py`：`EventHub` 只送唤醒、帧一律来自 `event_log` 读 ⇒ live ⊆ durable 结构性成立、慢客户端无从阻塞写者；`RunRecorder` 落 `loop.EventSink`（delta 批量、shape 事件即时落库）；`Event` 信封落 `agent/events.py`；接手 T4.5 两条 —— hub 顶上 `RunEventBus` 接缝（删 `EventLogBus`，`main.py` 已改接），aborted 气泡规则**留在 reducer**（本层保证两条投递路径的顺序事实 + 测试内参考 fold 钉死），`main.py` lifespan 关停先 `events.close()` 再关 DB）。**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由，e2e「POST→读流→终态」与断线重连均有用例）。**T5.3 ✅**（`scripts/gen_typescript.py` + `scripts/codegen/`：pydantic JSON Schema → json-schema-to-typescript → **单个**提交入库的 `web/src/types/generated/api.ts`（296 行 / 33 个导出类型 = 31 根 + `EventType` + `ApiErrorCode`），`make gen-ts` 生成、`make lint` 的 `gen-ts-check` 步漂移即失败；三条归一化都是**关于线的断言**，故 `tests/unit/test_typescript_codegen.py` 用真响应校验它们而不是相信它们；错误信封连同 `ApiErrorCode` 全集由 `AppError` 子类内省得出（开工前确认纳入）。**T5.4 ✅**（`web/` 脚手架：Next.js(App Router)+TS strict+Tailwind v4，`create-next-app --empty` 生成后收敛到自有文件；`lib/api.ts` 只讲传输 —— §7 envelope → `ApiFailure`（`network_error`/`http_error`/`malformed_response` 三个客户端侧标签补齐服务器没有信封的场合）、CSRF double-submit 仅在 cookie 存在时回显（§8.3 的 login/register 豁免因此不是特例代码）；`lib/sse.ts` 自解帧且**只发 `?after=` 不发 `Last-Event-ID`** ⇒ §7 的优先级规则成为空话而非依赖；`lib/reduce.ts` 是纯 fold，钉住三条：per-run 高水位去重（单写者 ⇒ `seq` 单调，故 `(run_id,seq)` 去重是 O(1) 而非 Set）、**终态帧若无配对 `message.completed` 则那个气泡按 aborted 收尾**（T4.5/T5.1 交下来的规则在此落地）、晚加入的流以 implicit 气泡续写而非丢字；transcript = 历史 ∪ 活 fold，按 message id 去重，只在终态帧后重读历史（§4「先落行再发帧」⇒ 两者一致）；浏览器侧经 `next.config.ts` 的 rewrite **同源反代** `/api/v1` → 服务端口（`SameSite=Lax` 下跨源 fetch 根本不带 session cookie，§8.1 —— 于是 CORS 与 `SameSite=None` 都不必引入）；`make web-install/web-lint/web-test/web-build/web-check` 独立成组（用户选定：M5 不并进 `lint`），`make dev FAKE_PROVIDER=1` 起真 app + `ScriptedModelClient`（`scripts/dev_fake_provider.py`）⇒ 前端联调零花费零出网）。**T5.5 ✅ 收官 M5**（`web/` 补全：thread 侧栏列表 + 切换（`lib/useThreads.ts`，§7 keyset cursor 翻页 + `notifyThreadsChanged` 事件回读）、markdown + 代码块渲染（`react-markdown` + `remark-gfm`，`components/Markdown.tsx`：**assistant 走 markdown、user 纯文本**，代码块带 copy 按钮，无 `rehype-raw` ⇒ 模型产出的原始 HTML 被转义为文本而非执行、`javascript:` href 被中和、外链强制 `rel="noopener noreferrer nofollow"`）、`/capabilities` 侧栏（`components/CapabilitiesPanel.tsx`：**只渲染线格式具名字段**，§7 脱敏口径在前端成立——不显示 config version/来源 hash/MCP 命令行，用例断言 DOM 里无 `.yaml`/64-hex/`sha256`）、注册页 `/register`（开放注册，409「sign in instead」/429/403/400 分文案）、错误态与重连提示（`lib/describe.ts` 单点翻译 + StatusLine 的 re-attach 按钮）。**标题按用户选定纯前端派生**（§7 无 rename 路由）：`lib/titles.ts` 优先显示 `thread.title`，为空则取首条 user 消息截断为 label（词边界、去 markdown 记号），in-memory 缓存随 tab 生命周期，缺失项 `fillDerivedTitles` 限并发回填、best-effort。路由重构：`/chat/[threadId]` 为唯一 thread 视图、`/chat/new` 是保留哨兵段（新建）、`/chat` 仅服务端 `redirect` 到 `/chat/new`。**`next.config.ts` 关闭 `cacheComponents`/`partialPrefetching`**：浏览器冒烟实测它与本 app 唯一那个「参数驱动、纯客户端取数」的 `[threadId]` 路由冲突——同路由换参时 PPR 把新树渲染进隐藏容器而旧 `ChatPanel` 残留（第二个 `useChat` 在跑），且在 run 终态更新期间发起的「新建 thread」导航有时根本不发 RSC 请求（headless 5/5 复现，与 `usePathname`/`partialPrefetching` 均无关）；关掉即消失，对本 app 零收益（无 `use cache`、数据全走 `/api/v1`）。侧栏 active 行高亮改走 `lib/activeThread.ts` 模块 store（`useSyncExternalStore`）而非 `usePathname`，使 client layout 不订阅 router URL 数据；导航一律用 `<Link>`（路由管理的 prefetch/transition，非命令式 `router.push`）。115 vitest 用例（+43：titles/time/authcopy/codetext/markdown/capabilities，渲染断言用 `renderToStaticMarkup` ⇒ 无需 jsdom）、12 条变异各自让对应用例红、headless Chromium 端到端 **27/27**（注册→登录→markdown 结构→派生标题→切换→reload 重挂→脱敏→登出，0 JS pageerror）。下一项：**T6.1**（`tools/base.py` + `registry.py`：由 snapshot 构建的注册表 + enable 位 + args 校验 + namespace 冲突检测）。
+> 当前进度：**36 / 81 TODO 完成**（r3.43）。**M2 数据层收官**（T2.1–T2.6 全部 ✅）；**M3 收官**：T3.1–T3.5 全部 ✅（口令、cookie session、开放注册 + 运维 CLI、CSRF double-submit + 登录限速两桶、per-user workspace 路径约束）。**T5.2 入口切片提前落地**（`app/main.py`：lifespan 装配 + 中间件链 + 已完成的 `/auth/*`、`/capabilities`、`/healthz` 挂上；服务可启动可调用，真 uvicorn 冒烟通过）——T5.2 的 threads/runs/stream 路由仍待 M4。**M4 收官**：T4.1 ✅（`agent/model.py`：ModelClient 协议 + ModelRequest/ModelEvent DTO + fold 装配 + ScriptedModelClient）、T4.2 ✅（`agent/openai_client.py`：openai SDK chunk → ModelEvent 归一化，录制 fixture + MockTransport 离线可验，真实调用只在 `make test-live`）、T4.3 ✅（`agent/context.py`：ContextBuilder 从 ConfigSnapshot 装配 `ModelRequest` —— 六段 system prompt、tool/skill 门控、历史渲染 + §8.5 untrusted 包裹、chars/4 估算；顺带把 `provider.temperature/top_p` 升格为"数字/null"三态）。T4.4 ✅（`agent/loop.py`：turn 循环 + 11 行错误分类表 + 状态机定稿为 6 态无 `cancelling`；`agent/events.py` 提前落 `EventType` 词汇表）；**T4.5 ✅ ⇒ M4 收官**（`agent/runner.py`：RunManager 进程内 task 监督 + cancel 两张脸 + 崩溃兜底"行是记录" + 开机回收三个 active 态；新增 `RunRepo.reclaim_active`（全仓唯一无 principal 的库写）；回收已挂 `app/main.py` lifespan 的调用点，`start()` 的调用方待 T5.2）。**T5.1 ✅**（`agent/sse.py`：`EventHub` 只送唤醒、帧一律来自 `event_log` 读 ⇒ live ⊆ durable 结构性成立、慢客户端无从阻塞写者；`RunRecorder` 落 `loop.EventSink`（delta 批量、shape 事件即时落库）；`Event` 信封落 `agent/events.py`；接手 T4.5 两条 —— hub 顶上 `RunEventBus` 接缝（删 `EventLogBus`，`main.py` 已改接），aborted 气泡规则**留在 reducer**（本层保证两条投递路径的顺序事实 + 测试内参考 fold 钉死），`main.py` lifespan 关停先 `events.close()` 再关 DB）。**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由，e2e「POST→读流→终态」与断线重连均有用例）。**T5.3 ✅**（`scripts/gen_typescript.py` + `scripts/codegen/`：pydantic JSON Schema → json-schema-to-typescript → **单个**提交入库的 `web/src/types/generated/api.ts`（296 行 / 33 个导出类型 = 31 根 + `EventType` + `ApiErrorCode`），`make gen-ts` 生成、`make lint` 的 `gen-ts-check` 步漂移即失败；三条归一化都是**关于线的断言**，故 `tests/unit/test_typescript_codegen.py` 用真响应校验它们而不是相信它们；错误信封连同 `ApiErrorCode` 全集由 `AppError` 子类内省得出（开工前确认纳入）。**T5.4 ✅**（`web/` 脚手架：Next.js(App Router)+TS strict+Tailwind v4，`create-next-app --empty` 生成后收敛到自有文件；`lib/api.ts` 只讲传输 —— §7 envelope → `ApiFailure`（`network_error`/`http_error`/`malformed_response` 三个客户端侧标签补齐服务器没有信封的场合）、CSRF double-submit 仅在 cookie 存在时回显（§8.3 的 login/register 豁免因此不是特例代码）；`lib/sse.ts` 自解帧且**只发 `?after=` 不发 `Last-Event-ID`** ⇒ §7 的优先级规则成为空话而非依赖；`lib/reduce.ts` 是纯 fold，钉住三条：per-run 高水位去重（单写者 ⇒ `seq` 单调，故 `(run_id,seq)` 去重是 O(1) 而非 Set）、**终态帧若无配对 `message.completed` 则那个气泡按 aborted 收尾**（T4.5/T5.1 交下来的规则在此落地）、晚加入的流以 implicit 气泡续写而非丢字；transcript = 历史 ∪ 活 fold，按 message id 去重，只在终态帧后重读历史（§4「先落行再发帧」⇒ 两者一致）；浏览器侧经 `next.config.ts` 的 rewrite **同源反代** `/api/v1` → 服务端口（`SameSite=Lax` 下跨源 fetch 根本不带 session cookie，§8.1 —— 于是 CORS 与 `SameSite=None` 都不必引入）；`make web-install/web-lint/web-test/web-build/web-check` 独立成组（用户选定：M5 不并进 `lint`），`make dev FAKE_PROVIDER=1` 起真 app + `ScriptedModelClient`（`scripts/dev_fake_provider.py`）⇒ 前端联调零花费零出网）。**T5.5 ✅ 收官 M5**（`web/` 补全：thread 侧栏列表 + 切换（`lib/useThreads.ts`，§7 keyset cursor 翻页 + `notifyThreadsChanged` 事件回读）、markdown + 代码块渲染（`react-markdown` + `remark-gfm`，`components/Markdown.tsx`：**assistant 走 markdown、user 纯文本**，代码块带 copy 按钮，无 `rehype-raw` ⇒ 模型产出的原始 HTML 被转义为文本而非执行、`javascript:` href 被中和、外链强制 `rel="noopener noreferrer nofollow"`）、`/capabilities` 侧栏（`components/CapabilitiesPanel.tsx`：**只渲染线格式具名字段**，§7 脱敏口径在前端成立——不显示 config version/来源 hash/MCP 命令行，用例断言 DOM 里无 `.yaml`/64-hex/`sha256`）、注册页 `/register`（开放注册，409「sign in instead」/429/403/400 分文案）、错误态与重连提示（`lib/describe.ts` 单点翻译 + StatusLine 的 re-attach 按钮）。**标题按用户选定纯前端派生**（§7 无 rename 路由）：`lib/titles.ts` 优先显示 `thread.title`，为空则取首条 user 消息截断为 label（词边界、去 markdown 记号），in-memory 缓存随 tab 生命周期，缺失项 `fillDerivedTitles` 限并发回填、best-effort。路由重构：`/chat/[threadId]` 为唯一 thread 视图、`/chat/new` 是保留哨兵段（新建）、`/chat` 仅服务端 `redirect` 到 `/chat/new`。**`next.config.ts` 关闭 `cacheComponents`/`partialPrefetching`**：浏览器冒烟实测它与本 app 唯一那个「参数驱动、纯客户端取数」的 `[threadId]` 路由冲突——同路由换参时 PPR 把新树渲染进隐藏容器而旧 `ChatPanel` 残留（第二个 `useChat` 在跑），且在 run 终态更新期间发起的「新建 thread」导航有时根本不发 RSC 请求（headless 5/5 复现，与 `usePathname`/`partialPrefetching` 均无关）；关掉即消失，对本 app 零收益（无 `use cache`、数据全走 `/api/v1`）。侧栏 active 行高亮改走 `lib/activeThread.ts` 模块 store（`useSyncExternalStore`）而非 `usePathname`，使 client layout 不订阅 router URL 数据；导航一律用 `<Link>`（路由管理的 prefetch/transition，非命令式 `router.push`）。115 vitest 用例（+43：titles/time/authcopy/codetext/markdown/capabilities，渲染断言用 `renderToStaticMarkup` ⇒ 无需 jsdom）、12 条变异各自让对应用例红、headless Chromium 端到端 **27/27**（注册→登录→markdown 结构→派生标题→切换→reload 重挂→脱敏→登出，0 JS pageerror）。**T6.1 ✅**（`tools/base.py` + `tools/registry.py`：工具声明面与由 snapshot 构建的注册表。**参数契约的单一真相按 namespace 分** —— builtin 的 `input_schema` 由 `args_model` **派生**（内联 `$ref`/`$defs`、丢 `title`、强制 `type:object` + `additionalProperties:false`、必须可 `json.dumps`），显式传 schema 直接拒；mcp/plugin 反过来：schema 是外部事实（ADR-007 的 `tools/list`）原样声明且**没有** `args_model`，只查地板（object 类型 / `required ⊆ properties` / 可序列化），组合子（`anyOf`/`oneOf`）原样转发 —— 我们重写不了别人的契约。注册表持四份事实：`bindings`（仅 enabled + 有 handler + 过预算）、`disabled`（name→**谁**关的：tools.yaml 位 / mcp server 位）、`unimplemented`（声明了没实现 ⇒ 不进 catalog，报**一条**聚合 warning 而不是 16 条）、`issues`。限额 `min(entry, defaults, 工具自身 ceiling, TOOL_*_HARD_MAX)` 落在新类型 `ToolLimits`、经 `ToolContext.limits` 交付；工具专属旋钮（`bash.hard_timeout_s`、`http_fetch.allowed_domains`）刻意不进这个类型，handler 从 `ctx.snapshot` 按自己名字读（否则每个新旋钮都要改一次 `ToolLimits`）；超硬上限被钳制**并记 warning**（指名 source + path）。`catalog()` 按 name 排序 ⇒ 同一能力集两次构建出同一批 prompt 字节；`validate_args` 返回**值**绝不抛（空串与空对象都是「没有参数」、非 JSON / 非对象 / 超长 / 字段错各有具名 code，错误文本按条目数与总长双重截断且不回显输入值 §8.6）；同名冲突、builtin 不在 `BUILTIN_TOOL_NAMES`（那样就没有 enabled 位可关 ⇒ ADR-015 对它失效）、plugin 冒用 `mcp__` 前缀（会被它不在册的 mcp.yaml 门控）→ 收集全部后抛 `ToolRegistryError`（error 与 warning 一起带，一次 config-check 报全）。三条落地裁定：`ToolSpec.timeout_s/max_result_bytes` 是 ceiling 而非生效值、`ToolResult.artifact_id` 是 `str`（TEXT 正典形，同 T5.1 定 `Event` 的理由）、`ToolContext.sandbox` 暂为 `object` 直到 T6.3 定义其协议。`mcp__` 语法从 `agent/context.py` 移到 `agent/model.py`（两边都要读它，而 context 的 AST 守卫禁止它 import `app.tools` ⇒ 唯一真相只能放在 wire 层的叶子上）。`/capabilities` 的 `TOOL_METADATA` 迁移**推迟到 T6.5+**（没有实现就没有 spec，现在迁等于向用户报空工具表），锚点已改标 TODO(T6.5)；config-check 的注册表交叉校验同理推迟到 T6.8（今天跑只会产出「什么都还没实现」这一条 build 事实，不是配置事实）。113 单测（`app/tools` 两模块各 **100%** 覆盖）、12 条变异各自让对应用例红（其中两条是补出来的：catalog 的排序被 build 侧的有序插入遮蔽、`additionalProperties:false` 被 pydantic `extra="forbid"` 的输出遮蔽 —— 不补用例这两处就是没验的）。下一项：**T6.2**（`tools/dispatcher.py`：`concurrency_safe` 并行 + 写类串行、per-tool 超时、结果 spill/artifact、`tool_call` 行写入）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -412,29 +412,52 @@ class RunManager:
 #   与 `idx_message_client_msg` 唯一索引）、`EventLogRepo.run_events`（§7 的 run 局 `after_seq` 分页，
 #   T2.3 当初显式让给 API owner）。
 
-# app/tools/base.py
+# app/tools/base.py —— T6.1 落地的声明面（§4 草图与落地形态的差异都写在这里）
 @dataclass(frozen=True)
 class ToolSpec:
     name: str                      # 全局唯一；mcp/plugin 用命名空间前缀
     description: str
-    input_schema: dict             # JSON Schema（发给模型）
-    args_model: type[BaseModel]    # host 侧校验
-    namespace: Literal["builtin","mcp","plugin"]
-    kind: Literal["read","write","exec","network","interactive","agent","meta"]
+    kind: ToolKind                 # StrEnum，值集 == tool_call.kind 的 CHECK（守卫用例）
+    namespace: ToolNamespace       # 同上 == tool_call.namespace
+    args_model: type[BaseModel] | None
+    input_schema: Mapping          # 见下"单一真相"
     read_only: bool
-    destructive: bool
+    destructive: bool              # 与 read_only 互斥（构造即拒）
     concurrency_safe: bool         # True → 可与其他 safe 工具并行
-    timeout_s: float               # 初值来自 ToolConfig，可被 tools.yaml 收紧（不能放宽超过硬上限）
-    max_result_bytes: int
-    def permission_target(self, args: dict) -> str | None: ...   # 例: "git status", "src/a.py"
-    handler: Callable[[ToolContext, dict], Awaitable[ToolResult]]
+    timeout_s: float | None        # 工具**自己的上限**（不是生效值）
+    max_result_bytes: int | None   # 同上
+    permission_target: Callable[[Mapping], str | None] | None   # 例: "git status"
+    handler: ToolHandler | None    # None = 声明了但本 build 没实现 → 不进 catalog + warning
+    def target_for(args) -> str | None: ...   # permission_target 的调用点
 
-@dataclass
-class ToolResult:
-    ok: bool
-    content: str | list
-    artifact_id: UUID | None
-    metadata: dict               # exit_code, duration_ms, truncated, ...
+**三条落地裁定（改动等于改契约）：**
+- **参数的单一真相按 namespace 分**：builtin 的 `input_schema` 由 `args_model` **派生**
+  （`build_input_schema`：内联 `$ref`/`$defs`、丢 `title`、强制 `type:object` +
+  `additionalProperties:false`、必须能 `json.dumps`），显式传 schema 直接拒——两处真相迟早
+  打架（模型被告知 `limit` 是整数、host 却拒 `"10"`）。mcp/plugin 反过来：schema 是外部事实
+  （ADR-007 的 `tools/list`），原样声明且**没有** `args_model`。外部 schema 只查地板
+  （object 类型、`required ⊆ properties`、可序列化），组合子（`anyOf`/`oneOf`）原样转发——
+  我们不是在重写别人的契约。
+- **生效限额归 registry**：`ToolSpec.timeout_s/max_result_bytes` 是 ceiling，实际值
+  `min(entry, defaults, ceiling, TOOL_*_HARD_MAX)` 落在 `ToolLimits`，`ToolContext.limits`
+  传给 handler；工具自己的专属旋钮（`bash.hard_timeout_s`、`http_fetch.allowed_domains`）
+  不进 `ToolLimits`，handler 从 `ctx.snapshot` 按名读 —— 否则每加一个配置旋钮都要改这个类型。
+  `ToolLimits` 是 §4 没画的新类型，`ToolContext` 同理（identity + workspace + snapshot +
+  clock + limits；`sandbox` 字段暂为 `object`，协议由 T6.3 定义）。
+- **`ToolResult.artifact_id` 是 `str` 不是 `UUID`**：全仓 id 走 TEXT 正典形
+  （`db/_common.as_entity_id`，与 T5.1 定 `Event` 信封同一条理由）。
+
+# app/tools/registry.py —— 由 snapshot 构建（T6.1）
+ToolRegistry = frozen value：bindings(仅 enabled+有 handler+过预算) / disabled(name→原因) /
+  unimplemented / issues(warning) / config_version
+  · catalog() → tuple[ModelTool]，**按 name 排序**（同能力集必须渲染出同一批 prompt 字节）
+  · lookup(name) → ready|disabled|unimplemented|unknown —— 四者对模型是四种指令
+  · validate_args(name, str|Mapping) → ArgsOutcome（值，不抛）：""/"{}"=无参、非 JSON/非对象/
+    超长/字段错各自具名 code，错误文本按条目数与总长双重截断且**不回显输入值**（§8.6）
+  · 冲突/越权：同名、builtin 不在 `BUILTIN_TOOL_NAMES`（那样就没有 enabled 位可关）、
+    plugin 冒用 `mcp__` 前缀（会被它不在册的 mcp.yaml 门控）→ 收集全部后抛 ToolRegistryError
+  · 预算：builtin 的 description/schema 超限 = error（那是被评审的代码）；外部 = 排除该工具 +
+    warning（那不是我们的文本，且它会进每一次请求）
 
 # app/permissions/types.py
 Decision = Literal["allow","ask","deny"]
@@ -682,7 +705,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T6.1 | `tools/base.py`+`registry.py`：注册表**由 snapshot 构建**（内置工具 `enabled` 位 + timeout/大小按 `tools.yaml` 收紧，硬上限不可被配置突破）、args 校验、namespace 冲突检测 | 单测：禁用工具不进 catalog；超限配置被钳制并 warning；非法 schema 报错 | ⬜ |
+| T6.1 | `tools/base.py`+`registry.py`：注册表**由 snapshot 构建**（内置工具 `enabled` 位 + timeout/大小按 `tools.yaml` 收紧，硬上限不可被配置突破）、args 校验、namespace 冲突检测 | 单测：禁用工具不进 catalog；超限配置被钳制并 warning；非法 schema 报错 | ✅ |
 | T6.2 | `tools/dispatcher.py`：`concurrency_safe` 并行 + 写类串行、per-tool 超时、结果 spill/artifact、`tool_call` 行写入 | 单测：并行 safe 总耗时≈max；unsafe 串行；超时→TOOL_CALL_FAILED | ⬜ |
 | T6.3 | `sandbox/base.py` + `FakeSandbox` + `config sandbox` 限额消费 + 镜像 `sandbox/image/Dockerfile` + `make sandbox-build`。**默认 `network_mode: none`（D8）⇒ 镜像必须自带 agent 真会用的全部工具链**：coreutils/git/rg/jq/find/python3 + 一组常用包（requests/httpx、pandas? 由 §1.2 范围决定，宁缺勿滥、写清单进 `docs/sandbox.md`），因为运行期装不了任何东西；镜像内保留 `--index-url` 参数化以便将来开网络时复用。镜像版本与 `settings.sandbox.image_tag` 绑定，加依赖 = 改 Dockerfile + rebuild（配置级动作，非运行时）。**部署环境的出网能力差异很大**（公共 registry 与默认 PyPI 在不少环境不可达，需 registry mirror / 包索引代理）⇒ Dockerfile 里的 apt/pip 源与基础镜像 tag 都要可从 `settings.yaml`（`apt_mirror`/`pip_index_url`/`base_image`）注入并参数化覆盖；构建失败要给出"哪个源不可达"的清晰错误，不要只抛 docker 退出码 | FakeSandbox 单测；`@pytest.mark.docker`：build+exec 回显；**断网构建路径**：把 mirror URL 指向不可达主机时，构建报错能指名失败的源；**无网可用路径**：默认 `none` 档下，镜像自带的工具链必须能跑通全部内置工具（任何步骤依赖运行期联网都算缺陷） | ⬜ |
 | T6.4 | `sandbox/docker.py`：`ensure`(复用/创建：label、cap-drop、no-new-privileges、限额、tmpfs、非 root user、**`--network` 按 `settings.sandbox.network_mode` 取 `none`（**默认**，此时不创建任何网络）\| `internal` \| `per_user_bridge`**；后两档才建每用户一张自定义网络 `va-net-<user_hash>` 并与容器同生命周期创建/销毁)、`exec`(argv 直传、env allowlist、超时 kill)、`release`、lifespan `reconcile`(**孤儿容器 + 孤儿网络**清理 + idle TTL + `max_live_containers` 计数与 LRU)。**禁止使用默认 `bridge`**（同网段互通会打破跨用户隔离，ADR-005） | docker 测试：容器复用命中、超时 kill、跨用户**文件**不可见、重启对账同一容器；**网络三条硬断言**（设计前提，回归不许退化）：① 用户 B 容器连用户 A 容器 IP 不可达；② `network_mode: internal` 下容器出网失败；③ `none` 下连网关都连不到 | ⬜ |

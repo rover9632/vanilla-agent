@@ -194,6 +194,29 @@ class StopReason(StrEnum):
 TOOL_NAME_PATTERN: Final = r"^[a-zA-Z0-9_-]{1,64}$"
 _TOOL_NAME_RE: Final = re.compile(TOOL_NAME_PATTERN)
 
+#: ADR-007's namespaced tool name, kept next to the pattern it must satisfy:
+#: both are constraints on what may appear in a request's ``tools`` array, so
+#: they belong to the wire vocabulary (:mod:`app.agent.model`) rather than to
+#: either consumer. :mod:`app.agent.context` gates ``mcp__<server>__*`` names on
+#: the server's enabled bit (defensively), and :mod:`app.tools.registry` builds
+#: the catalog that bit is about — neither may import the other (ContextBuilder
+#: must not pre-empt the tool layer's authority; see the AST guard in
+#: ``tests/unit/test_agent_context.py``), so the grammar lives here.
+MCP_TOOL_PREFIX: Final = "mcp__"
+
+
+def mcp_server_of(name: str) -> str | None:
+    """The server half of an ``mcp__<server>__<tool>`` name, or ``None``.
+
+    Server names are ``SlugStr`` (no underscore — :mod:`app.config.schema`), so
+    the first ``__`` after the prefix cannot be ambiguous with the tool half.
+    """
+    if not name.startswith(MCP_TOOL_PREFIX):
+        return None
+    rest = name[len(MCP_TOOL_PREFIX) :]
+    server, sep, tool = rest.partition("__")
+    return server if sep and server and tool else None
+
 
 @dataclass(frozen=True)
 class ModelToolCall:
@@ -301,9 +324,12 @@ class ModelTool:
     because none of it is the model's business: putting it on the wire would
     hand the model a description of the policy it is subject to.
 
-    No ``from_tool_spec`` helper yet: importing ``app.tools`` from here would
-    invert the dependency (this module is a leaf), and the projection is one
-    line where T6.1 builds the catalog.
+    No ``from_tool_spec`` helper: importing ``app.tools`` from here would invert
+    the dependency (this module is a leaf, and T6.1's registry imports *it*), so
+    the projection is the one line in ``ToolRegistry.catalog`` — which this class's
+    own ``__post_init__`` then checks (name grammar, non-empty description, an
+    ``object``-type schema), turning a registry bug into an error at build time
+    instead of a 400 from the gateway mid-run.
     """
 
     name: str

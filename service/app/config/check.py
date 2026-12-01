@@ -29,6 +29,14 @@ adds the checks that are CHECK-time policy rather than boot-time schema
 - **§8.10b sizing** — ``max_live_containers × sandbox.memory`` against
   1/3 of host RAM: WARNING on overshoot or unresolvable RAM (CI machines
   are not deployment machines; this is deliberately not an error).
+- **tool-registry findings** — NOT here yet. T6.1's ``app.tools.registry``
+  produces exactly the kind of finding this audit exists to surface (a
+  ``tools.yaml`` value past a hard cap, an enabled tool nothing implements), but
+  it produces them per *spec*, and no builtin tool has an implementation until
+  T6.5–T6.7: building a registry here today would report one build fact ("nothing
+  is implemented yet") and no knob findings. The registry's warnings are therefore
+  surfaced by whoever builds it (T6.8's assembly, and the unit cases meanwhile).
+  TODO(T6.8): add the cross-check once a real spec set exists to check against.
 - **unknown files** — anything else directly in ``config/`` warns,
   including the ``*.local.yml`` near-miss suffix.
 - **``.env`` near-miss typos** (T0.2 review leftover 5): unknown dotenv

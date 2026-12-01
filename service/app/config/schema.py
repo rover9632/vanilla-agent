@@ -392,7 +392,10 @@ class Settings(BaseModel):
 # Values *above* a cap validate successfully on purpose: T6.1's contract is
 # to clamp them and emit a ConfigIssue warning, which requires the input to
 # parse first — rejecting here would turn "clamped with warning" into
-# "refused to boot".
+# "refused to boot". Enforced in ``app.tools.registry._clamp`` (also where a
+# tool's own ceiling and the defaults cascade in); ``TOOL_RESULT_BYTES_HARD_MAX``
+# additionally bounds ``max_args_bytes``, since asking the model for more bytes
+# than we will read back is not a limit anybody meant.
 TOOL_TIMEOUT_S_HARD_MAX: Final = 3600.0
 TOOL_RESULT_BYTES_HARD_MAX: Final = 8 * 1024 * 1024
 

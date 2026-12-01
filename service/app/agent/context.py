@@ -81,6 +81,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Protocol
 
 from app.agent.model import (
+    MCP_TOOL_PREFIX,
     ModelMessage,
     ModelRequest,
     ModelRole,
@@ -88,6 +89,7 @@ from app.agent.model import (
     ModelTool,
     ModelToolCall,
     check_tool_call_integrity,
+    mcp_server_of,
 )
 from app.config.schema import BUILTIN_TOOL_NAMES, NetworkMode, PermissionMode
 from app.config.snapshot import ConfigSnapshot
@@ -1184,19 +1186,6 @@ def _filter_tools(
         seen.add(tool.name)
         kept.append(tool)
     return tuple(kept), tuple(notes)
-
-
-#: ADR-007's MCP tool naming: ``mcp__<server>__<tool>``.
-MCP_TOOL_PREFIX: Final = "mcp__"
-
-
-def mcp_server_of(name: str) -> str | None:
-    """The server half of an ``mcp__<server>__<tool>`` name, or ``None``."""
-    if not name.startswith(MCP_TOOL_PREFIX):
-        return None
-    rest = name[len(MCP_TOOL_PREFIX) :]
-    server, sep, tool = rest.partition("__")
-    return server if sep and server and tool else None
 
 
 def _assemble(
