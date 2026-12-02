@@ -14,7 +14,7 @@
 
 > 只记**变更内容 + 落点**。决策理由与调查叙述属于会话/评审记录，不写进仓库。
 
-- **当前状态（2026-12-01）**：**M6 进行中**——**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.4**（`sandbox/docker.py`：ensure/exec/release、label 对账、三档网络、容量/LRU、启动探测）；开放问题见 `plan.md` §13.2。
+- **当前状态（2026-12-01）**：**M6 进行中**——**T6.4 ✅**（`sandbox/docker.py`：label 对账的 ensure/exec/release + 三档网络 + 容量/LRU/reconcile + housekeeping + 启动探测；docker e2e 36 条含跨用户隔离三条硬断言，见 §2 与 `plan.md` r3.46 行）、**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.5**（`builtin/fs.py`：read/write/edit/delete/move + host 侧 realpath）；开放问题见 `plan.md` §13.2（新增 Q11：`test_api_stream.py` 套件级 flake，T6.8 必须一并定位）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M6）
 
@@ -74,4 +74,25 @@
 
 - **验证**：单测 61 条（base 29 + fake 19 + build 13），`app/sandbox/**` 四文件 **100%** 覆盖。docker 套件 17 条（`make test-docker` 全绿）：镜像构建 + `echo` 回显、非 root uid、`/work` 可写、`--network none` 下第 2 节工具链 10 项逐个通过、出网与 DNS 确实快速失败（不是挂起）、**真实坏 mirror**（`.invalid`）构建失败且诊断指名 `settings.sandbox.apt_mirror` 与主机名。Dockerfile 的两条易错口径都有注释锚点（apt 替换的 sed 定界符与替换串转义；Debian `fd-find` 二进制名为 `fdfind`，镜像补 `fd` 软链），docker 套件逐条对着真实构建验证。`make sandbox-build` 真跑通并重建 `vanilla-agent/sandbox:latest`。全仓 `make test` **1576 passed**、`make lint` 全绿（config-check 0 error、gen-ts 无漂移——本片不动线格式模型）。
 
-- **交下去的账**：T6.4 `DockerSandbox` 必须兑现 FakeSandbox 钉住的观察面（超时=杀进程组后 `timed_out`+124、ensure 幂等/`created`、容量 `SandboxCapacityError`、exec-before-ensure 拒绝），并落地 env allowlist 基线与 label 对账；`docs/sandbox.md` 第 2 节的清单是长期合同——T6.5–T6.7 每落一个内置工具，若它需要新组件就走文档第 5 节的五步动作；docker 套件要不要进 CI 属 M13 部署门槛决定。
+- **交下去的账**：T6.4 `DockerSandbox` 必须兑现 FakeSandbox 钉住的观察面（超时=杀进程组后 `timed_out`+124、ensure 幂等/`created`、容量 `SandboxCapacityError`、exec-before-ensure 拒绝），并落地 env allowlist 基线与 label 对账；`docs/sandbox.md` 第 2 节的清单是长期合同——T6.5–T6.7 每落一个内置工具，若它需要新组件就走文档第 6 节的五步动作；docker 套件要不要进 CI 属 M13 部署门槛决定。
+
+### M6 T6.4：DockerSandbox —— label 对账、三档网络、容量/LRU、启动探测
+
+- **任务要求**：`sandbox/docker.py`：ensure（复用/创建：label、cap-drop、no-new-privileges、限额、tmpfs、非 root user、`--network` 按 `network_mode` 三档）、exec（argv 直传、env 净化、超时 kill）、release、lifespan reconcile（孤儿容器+孤儿网络清理 + idle TTL + `max_live_containers` 计数与 LRU）。验收：复用命中、超时 kill、跨用户文件不可见、重启对账同容器；网络三条硬断言（B 够不到 A 的容器 IP；internal 出网失败；none 连网关都连不到）。
+
+- **范围决定（开工前用户选定）**：① **本切片不接 main.py**——探测/装配/housekeeping 挂进 lifespan 属 T6.8（今天没有工具消费者，接了会让无 docker 的开发机与全套 HTTP 测试起不来，且降级开关与 ADR-005 的 fail-fast 冲突）；② **容量语义**：ensure 满员只拒绝增长（`SandboxCapacityError`→将来的 429），LRU 只在 reconcile（idle 回收 + cap 调小后的收敛），不抢占他人活容器；③ **reconcile 驱动**：启动对账 + 后台周期任务（start/stop 成对，形状同 SighupReloader；周期 clamp(idle_ttl/2, 15..300)s），纯按需会在低流量部署让超期容器永存。
+
+- **实现口径**：
+  - **argv 组装全是纯函数**（`compose_run_argv`/`compose_exec_argv`/`resolve_container_cwd`/`user_network_name`/`container_user`），单测逐 flag 钉死安全面（`--cap-drop ALL`、`no-new-privileges`、`--memory` 字节值、`--pids-limit`、`--tmpfs /tmp:size=512m`、`--pull never`、label 双键、bind mount 只挂本用户目录且 CSV 守卫拒绝含逗号路径）；类只执行与记账。`--` 在 GNU timeout 里必须放 DURATION **之前**——放后面会把 `--` 当命令执行（真实构建里被 docker 用例抓到）。
+  - **`--user` 映射 workspace 属主 uid**（root-owned 目录才退回镜像 10001）：ADR-006"同一份字节"要求容器写的文件宿主 fs 工具直接可读写，钉在跨用户文件用例的 `st_uid == os.getuid()` 断言上；跨用户隔离靠**只挂本目录**，不靠 uid。
+  - **超时是双保险**：容器内 `timeout(1)`（TERM→2s→KILL）为主——杀客户端不杀容器内进程，泄漏会攒到 `--pids-limit` 毒死后续 exec；外层 watchdog（timeout+10s）只治卡死的传输。观察面与 FakeSandbox 合同一致：`timed_out`+124。124 的歧义（命令自返 124）写进 docs/sandbox.md 第 5 节。
+  - **docker 传输失败的判别**：daemon 错误按版本不同落在 rc 1 或 125，所以按 **stderr 首行**匹配 daemon 短语（后续行里的同文本不算——命令自己的输出共享这条管道，不能伪装成接缝失败）；`rc==125` 兜底。
+  - **label 而非名字**：复用/重启对账/housekeeping 只认 `agent.vanilla.sandbox=1` + `agent.vanilla.user=<id>`，测试 teardown 也按 label 清场（泄漏的容器会毒死下一条用例的容量计数，所以是正确性的一部分）。网络名 `va-net-<sha256[:12]>`：跨进程确定、不泄原 id、charset 安全。
+  - **reconcile**：boot 用 label 收养（adopted 报告带 user，"重启对账同容器"= adopt 后 ensure created=False 且 ref 相同）；每轮 idle TTL 扫（**只扫非 live**——session 持有的容器不能被 TTL 剪，否则违背长生命周期承诺）、cap 超限按 (live 后置, last_use 升序) 收敛；孤儿网络用"容器 label 反推所需网络名"的纯函数关系判定，不解析 docker 的网络列形状。housekeeping 的 daemon 抖动只 warn 不杀循环。
+  - **探测的有意偏离**：`none` 档不探测 bridge/`--internal` 能力（不为永不使用的能力拒启动，硬化的 daemon 可能本就禁 network create），其余照 ADR-005 fail fast；镜像缺失指名 `make sandbox-build`。FakeClock 下 housekeeping 会烧虚拟时间，所以周期任务只做 start/stop 幂等断言，回收语义全部走直接调 reconcile 的用例。
+
+- **验证**：单测 34 条（argv/守卫/JSON 双形状/label 解析/redact/transport 判别/协议 conform），docker e2e 19 条 + T6.3 的 17 条 = 全套 36 条全绿（`make test-docker`）：复用命中、release 后 exec 拒、**新对象 reconcile(boot) 收养同一容器**、容器被外部 `rm -f` 后 exec 抛 daemon error、超时 8s 内返回且容器内进程表干净、跨用户文件互不可见+宿主属主=服务 uid、`none` 无网络对象且出网/DNS 快速失败、internal 档 `Internal=true`+跨用户容器 IP 不可达+出网死、per_user_bridge 每用户独立网且永不 `bridge`、容量拒绝增长（复用不拒）、cap 调小后 LRU 收敛只剪最闲的 idle 者、idle TTL 收养与回收（FakeClock）、boot 清孤儿网络、probe 三态。`app/sandbox/docker.py` 91% / 包合计 95% 覆盖（未触达行：watchdog 兜底与 housekeeping 循环体，需杀 daemon/杀时钟才能进）。全仓 `make test`/`make lint` 见下条 flake 说明。
+
+- **发现并登记的既有 flake（非本片引入）**：`test_api_stream.py` 在全套件顺序跑时偶发挂死（单进程 ~100% CPU、SIGINT 不可打断）或 cancel 终态竞态；**单文件重跑也会偶发挂死**（并非套件顺序特异），且在 T6.4 前后两个提交树各复现（前树全量 3 连跑第 3 次挂；本树全量 6 跑 3 挂 1 竞态 2 绿 + 单文件 7 跑 1 挂；其中一次全量挂死与上一会话遗留的孤儿进程并存）。已登记 `plan.md` §13.2-Q11，定位与护栏归 T6.8（它要动同一条 recorder/hub 唤醒路径）。本片验证因此以"多轮全绿 + flake 归因到既有文件"收口，不掩盖。
+
+- **交下去的账**：T6.8 = boot probe + Runtime.sandbox + housekeeping start/stop 接 lifespan + 429 映射（`SandboxCapacityError` 文案已按可展示写）；T6.6 的 bash 工具消费 `exec` 的 cwd/env/超时观察面（124 翻译在 T6.6）；`container_ref` 目前取短 id——若 M13 加审计视图要全 id，接缝类型加字段而不是改语义。

@@ -30,7 +30,7 @@
 | `requests==2.32.4` / `httpx==0.28.1` | pip 精确钉版 | agent 脚本的 HTTP 库（注意：运行期无网 ⇒ 只在显式放宽网络档时有实际意义） |
 
 刻意**不装**的（宁缺勿滥，§1.2）：pandas/numpy 科学栈、node/npm、curl/wget、
-编译工具链（gcc/make）。有真实需求时按第 1 节的动作加，不是先验地备着。
+编译工具链（gcc/make）。有真实需求时按第 6 节的动作加，不是先验地备着。
 
 镜像以非 root 用户 `agent`（uid 10001）运行，工作目录 `/work`（bind mount 自
 该用户的 workspace，见 §8.4 的跨用户文件隔离）。`/work` 之外不保证可写
@@ -86,7 +86,30 @@ make test-docker
 DNS 确实失败、坏 mirror 构建失败且诊断指名源。无 daemon 的机器上整模块
 跳过——默认 `make test` 不含它（hermetic 纪律同 `live`）。
 
-## 5. 加一个依赖的标准动作
+## 5. 运行期语义（`DockerSandbox`，T6.4）
+
+- **`--user` 按 workspace 属主映射**：容器进程以宿主上该用户目录的 owner uid/gid 运行，
+  agent 写的文件宿主侧 fs 工具直接可读可改（ADR-006"同一份字节"的前提）；目录属主是
+  root 时保留镜像内非 root uid 10001（§8.4 的 non-root 姿态）。跨用户隔离靠
+  **只挂本用户目录**，不靠 uid。
+- **env 净化**：工具传入的环境变量只有白名单（`LANG/LC_ALL/TZ/TERM`）能进容器；
+  `PATH`/凭据类一律丢弃，容器内以镜像 ENV 为准。provider key 不存在于这条路径上。
+- **超时**：`docker exec` 里用 `timeout(1)` 包命令（TERM→2s→KILL），杀客户端不杀容器内
+  进程的做法被明确排除；超时结果固定 `exit_code=124, timed_out=True`。已知歧义：容器内
+  命令自己返回 124 与超时不可区分——工具层把两者都按失败处理，不影响正确性。
+- **`release` ≠ 停容器**：release 只解除本进程会话（之后 exec 被拒），容器留给 idle TTL
+  回收；重启对账靠 label（`agent.vanilla.sandbox=1` + `agent.vanilla.user=<id>`），
+  不靠容器名。
+- **容量与 LRU**（§8.10b）：`ensure` 在满员时**拒绝增长**（`SandboxCapacityError` →
+  将来的 429），绝不抢占别人的活容器；LRU 只出现在 `reconcile`——idle 超期回收，
+  以及 reload 调小 cap 后的收敛（先闲后活、按最久未用）。网络对象
+  （`va-net-<hash>`，`internal` 档带 `--internal`）与容器同生命周期创建/销毁，
+  默认 `bridge` 永不出现。
+- **启动探测**（接线在 T6.8）：daemon、cgroup v2、镜像在位、（非 `none` 档时）
+  user-defined bridge + `--internal` 能力；不满足即 fail fast。`none` 档不探测网络
+  能力——那是本切片对 ADR-005  blanket 措辞的有意偏离：不为进程永远不会用的能力拒启动。
+
+## 6. 加一个依赖的标准动作
 
 1. 改 `sandbox/image/Dockerfile`（apt 段或 pip 段）；
 2. 更新本文件的清单（第 2 节）；

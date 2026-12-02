@@ -55,8 +55,27 @@ class SandboxError(RuntimeError):
     A non-zero exit code is a normal :class:`ExecResult`, never an exception;
     ``SandboxError`` and its subclasses are for the seam itself refusing to
     do the work (container missing, capacity gate closed, docker gone).
-    T6.4 adds ``SandboxCapacityError`` (``max_live_containers`` reached —
-    the 429 path of §8.10b) and a daemon-availability error here.
+    """
+
+
+class SandboxCapacityError(SandboxError):
+    """``max_live_containers`` is full (§8.10b's 429 path).
+
+    Raised by :meth:`Sandbox.ensure` — never by ``exec``. The gate refuses
+    *growth* only; reusing a live workspace never trips it, and the LRU
+    convergence that brings an over-cap fleet back down runs in
+    ``reconcile``, not here (an ensure must not silently tear down another
+    user's live container to make room for itself).
+    """
+
+
+class SandboxDaemonError(SandboxError):
+    """The docker substrate itself is unavailable or non-conforming.
+
+    The fail-fast vocabulary of ``DockerSandbox.probe`` (ADR-005: daemon
+    reachable, cgroup v2, the network capabilities the configured mode
+    needs, the image present) — and of any docker CLI call that fails with
+    docker's own error rather than the command's exit code.
     """
 
 
@@ -187,12 +206,13 @@ def resolve_sandbox_image(
 class Sandbox(Protocol):
     """Execution seam: one long-lived container per workspace (ADR-005).
 
-    Implementations: ``FakeSandbox`` (this milestone, tests),
-    ``DockerSandbox`` (T6.4, production), ``LocalSandbox`` (dev-only,
-    behind ``ALLOW_LOCAL_SANDBOX=1``; lands with the assembly that needs
-    it). Callers are the *tool layer*, and only through tools that declare
-    they run in-container (bash/search in T6.6) — fs tools stay host-side
-    on the bind mount per ADR-006.
+    Implementations: ``DockerSandbox`` (:mod:`app.sandbox.docker`, T6.4,
+    production), ``FakeSandbox`` (:mod:`app.sandbox.fake`, the hermetic
+    reference twin), ``LocalSandbox`` (dev-only, behind
+    ``ALLOW_LOCAL_SANDBOX=1``; lands with the assembly that needs it).
+    Callers are the *tool layer*, and only through tools that declare they
+    run in-container (bash/search in T6.6) — fs tools stay host-side on
+    the bind mount per ADR-006.
 
     Lifecycle rules every implementation owes the caller:
 
