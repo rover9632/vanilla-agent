@@ -19,12 +19,12 @@
 
 | 组件 | 版本口径 | 谁在用 |
 |---|---|---|
-| `bash` | Debian stable | shell 工具（T6.6，默认 ask） |
+| `bash` | Debian stable | shell 工具（T6.6 已落地；默认 ask 需 M7 的引擎才生效，`tools.yaml` 目前 enabled） |
 | coreutils / grep / tar / gzip | Debian stable | 通用文件与归档操作 |
-| `find`（findutils） | Debian stable | search 工具 glob 路径（T6.6） |
+| `find`（findutils） | Debian stable | glob 的兜底路径（T6.6 实际用 `fd`） |
 | `git` | Debian stable | 仓库类任务；镜像已设 system `safe.directory='*'`（bind mount 的属主与容器 uid 不同，信任边界是沙箱本身） |
-| `rg`（ripgrep） | Debian stable | grep 类搜索首选（T6.6） |
-| `fd` | Debian `fd-find`，镜像内补 `fd` 软链 | glob 搜索（T6.6） |
+| `rg`（ripgrep） | Debian stable | `grep` 工具（T6.6 已落地，argv 直传 + `--sort path`） |
+| `fd` | Debian `fd-find`，镜像内补 `fd` 软链 | `glob` 工具（T6.6 已落地） |
 | `jq` | Debian stable | JSON 处理 |
 | `python3` | 基础镜像 `python:3.13-slim` | 脚本执行 |
 | `requests==2.32.4` / `httpx==0.28.1` | pip 精确钉版 | agent 脚本的 HTTP 库（注意：运行期无网 ⇒ 只在显式放宽网络档时有实际意义） |
@@ -97,6 +97,11 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源。无 daemon 的机
 - **超时**：`docker exec` 里用 `timeout(1)` 包命令（TERM→2s→KILL），杀客户端不杀容器内
   进程的做法被明确排除；超时结果固定 `exit_code=124, timed_out=True`。已知歧义：容器内
   命令自己返回 124 与超时不可区分——工具层把两者都按失败处理，不影响正确性。
+- **接缝保持无进程态**：`exec` 每次都起新进程，所以 shell 的 cwd 不可能靠容器记住。
+  T6.6 的 bash 工具在命令外套一个 `EXIT` trap 打印结束目录（标记随 run/call id 变，
+  命令自己伪造不了），把结果记在**进程内**的 `(user, thread)` 表里；目录落到 `/work`
+  之外就重置回根，因为文件工具看不到那些路径。这与下面的 `release` 一样是会话级状态，
+  重启即失——不是耐久事实（ADR-012 的"效果不入库"）。
 - **`release` ≠ 停容器**：release 只解除本进程会话（之后 exec 被拒），容器留给 idle TTL
   回收；重启对账靠 label（`agent.vanilla.sandbox=1` + `agent.vanilla.user=<id>`），
   不靠容器名。

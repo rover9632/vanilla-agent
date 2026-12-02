@@ -11,10 +11,10 @@ pins that as a grep test over the raw response bodies.
 Provisional, flagged honestly:
 
 * tool blurbs/approval defaults come from ``TOOL_METADATA`` below, NOT from
-  T6.1's registry — deliberately, and now only partly: the six workspace file
-  tools have specs (T6.5, ``app/tools/builtin/fs.py``), the rest of the catalog
-  still has none (T6.6–T6.7, M8–M10), and a registry-derived list would show users
-  half a toolset. The table disappears when the last spec lands and T6.8 wires the
+  T6.1's registry — deliberately, and now only partly: nine builtins have specs
+  (T6.5's file tools and T6.6's ``glob``/``grep``/``bash`` in
+  ``app/tools/builtin/``), the rest of the catalog still has none (T6.7, M8–M10),
+  and a registry-derived list would show users half a toolset. The table disappears when the last spec lands and T6.8 wires the
   registry in. Until then the split is pinned two ways: the key set equals the
   builtin catalog (so a migration cannot silently drop a tool), and for every tool
   that *does* have a spec its ``read_only`` flag equals the `requires_approval`
@@ -50,8 +50,8 @@ from app.config.snapshot import ConfigStore
 
 # ---------------------------------------------------------------------------
 # Provisional builtin-tool metadata — replaced by the specs, one milestone at a
-# time: the six file tools already have them (T6.5), the rest arrive with T6.6–T6.7
-# and M8–M10, and T6.8 is when this table goes away entirely.
+# time: file tools (T6.5) and search/shell (T6.6) already have them; the rest
+# arrive with T6.7 and M8–M10, and T6.8 is when this table goes away entirely.
 # ---------------------------------------------------------------------------
 
 #: name -> (blurb for end users, read-only?). Approval posture follows

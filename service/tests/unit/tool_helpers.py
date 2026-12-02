@@ -65,11 +65,13 @@ def make_snapshot(
     tools: Any | None = None,
     mcp_servers: list[MCPServerConfig] | None = None,
     version: int = 1,
+    sandbox: dict[str, Any] | None = None,
 ) -> ConfigSnapshot:
     """A snapshot with only what a tool test needs set explicitly.
 
     ``tools`` is a validated :class:`ToolConfig` (use :func:`tools_config` for
-    the dict form).
+    the dict form); ``sandbox`` overrides individual ``settings.sandbox`` keys
+    (T6.6 needs a network mode other than the default ``none``).
     """
     settings = Settings.model_validate(
         {
@@ -79,6 +81,7 @@ def make_snapshot(
                 "model_name": "m-base",
             },
             "limits": {"max_turns": 4},
+            **({"sandbox": sandbox} if sandbox is not None else {}),
         }
     )
     mcp = MCPConfig(servers=list(mcp_servers or []))
@@ -149,4 +152,39 @@ def external_spec(
         else {"type": "object", "properties": {"q": {"type": "string"}}},
         handler=handler,
         **flags,
+    )
+
+
+def sandbox_context(
+    workspace: Any,
+    sandbox: Any = None,
+    *,
+    budget: int = 65536,
+    timeout_s: float = 60.0,
+    snapshot: Any = None,
+    thread_id: str = "t1",
+    run_id: str = "r1",
+    call_id: str = "c1",
+    user_id: str | None = None,
+) -> ToolContext:
+    """A :class:`ToolContext` for the in-container tools (T6.6).
+
+    ``sandbox`` is whatever object the assembly would inject — a ``FakeSandbox``, a
+    real one, or ``None`` to test the refusal. Identity defaults to one user in one
+    thread; the in-container tests that need a second thread or user pass them.
+    """
+    from app.core.clock import FakeClock
+    from app.core.principal import Principal
+    from app.tools.base import ToolLimits
+
+    return ToolContext(
+        principal=Principal(user_id or workspace.user_id),
+        thread_id=thread_id,
+        run_id=run_id,
+        call_id=call_id,
+        workspace=workspace,
+        limits=ToolLimits(timeout_s=timeout_s, max_result_bytes=budget),
+        snapshot=snapshot if snapshot is not None else make_snapshot(),
+        clock=FakeClock(),
+        sandbox=sandbox,
     )

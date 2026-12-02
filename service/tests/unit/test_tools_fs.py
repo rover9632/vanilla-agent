@@ -953,7 +953,9 @@ def test_specs_are_declared_for_the_six_catalogued_tools() -> None:
         {"read_file", "list_dir", "write_file", "edit_file", "delete_file", "move_file"}
     )
     assert set(SPECS) <= BUILTIN_TOOL_NAMES
-    assert BUILTIN_TOOL_SPECS == FS_TOOL_SPECS
+    # The roster is assembled from the per-module tuples, so the file tools are a
+    # prefix of it rather than the whole of it (T6.6 added search/shell).
+    assert BUILTIN_TOOL_SPECS[: len(FS_TOOL_SPECS)] == FS_TOOL_SPECS
 
 
 def test_read_only_tools_are_the_concurrent_ones() -> None:

@@ -1,9 +1,11 @@
 # 内置工具面（§1.1）：enabled / 限额在这里改；注册表由快照构建（T6.1，
 # `app/tools/registry.py`）。注意 enabled 只是**授权**，工具还得有实现才会进
-# catalog：T6.5 起 workspace 文件工具（read_file/list_dir/write_file/edit_file/
-# delete_file/move_file，`app/tools/builtin/fs.py`）已有实现；其余内置工具尚无，
-# 打开一个未实现的工具只会在 config-check / 装配日志里得到一条
-# "enabled 但本 build 未实现"的 warning。
+# catalog：T6.5 的文件工具（read_file/list_dir/write_file/edit_file/delete_file/
+# move_file）与 T6.6 的 glob/grep/bash 已有实现；其余内置工具尚无（http_fetch 归
+# T6.7，交互/元工具归 M8–M10），打开一个未实现的工具只会在 config-check /
+# 装配日志里得到一条"enabled 但本 build 未实现"的 warning。
+# glob/grep/bash 在**容器内**执行：没有可用沙箱时它们返回可读的拒绝，
+# 不会悄悄退回宿主进程里跑（见 `app/tools/builtin/_exec.py`）。
 # 硬上限（timeout / result 字节）是代码常量（`app/config/schema.py` 的
 # `TOOL_*_HARD_MAX`）：本文件只能收紧，超过上限的值会被钳制并记 warning。
 defaults:

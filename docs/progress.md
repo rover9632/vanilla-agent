@@ -14,7 +14,7 @@
 
 > 只记**变更内容 + 落点**。决策理由与调查叙述属于会话/评审记录，不写进仓库。
 
-- **当前状态（2026-12-02）**：**M6 进行中**——**T6.5 ✅**（`tools/builtin/fs.py`：六个 host 侧 workspace 文件工具 + `WorkspacePaths` 的三种路径概念（target / entry / 原子写），见 §2 与 `plan.md` r3.47 行）、**T6.4 ✅**（`sandbox/docker.py`：label 对账的 ensure/exec/release + 三档网络 + 容量/LRU/reconcile + housekeeping + 启动探测；docker e2e 36 条含跨用户隔离三条硬断言，见 §2 与 `plan.md` r3.46 行）、**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.6**（`builtin/search.py` 走沙箱内 fd/rg + `builtin/shell.py` 的 bash，含 `none` 档网络失败翻译）；开放问题见 `plan.md` §13.2（Q11：`test_api_stream.py` 套件级 flake，T6.8 必须一并定位——本轮全量跑再次命中该挂死，与本片无关）。
+- **当前状态（2026-12-02）**：**M6 进行中**——**T6.6 ✅**（`tools/builtin/search.py` + `shell.py`：glob/grep 走容器内 fd/rg、bash 带 cwd 记账与双超时、网络失败按 `network_mode` 三档翻译，17 条 docker e2e，见 §2 与 `plan.md` r3.48 行）、**T6.5 ✅**（`tools/builtin/fs.py`：六个 host 侧 workspace 文件工具 + `WorkspacePaths` 的三种路径概念（target / entry / 原子写），见 §2 与 `plan.md` r3.47 行）、**T6.4 ✅**（`sandbox/docker.py`：label 对账的 ensure/exec/release + 三档网络 + 容量/LRU/reconcile + housekeeping + 启动探测；docker e2e 36 条含跨用户隔离三条硬断言，见 §2 与 `plan.md` r3.46 行）、**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T6.7**（`builtin/net.py`：host 侧 http_fetch + SSRF/allowlist）；开放问题见 `plan.md` §13.2（Q11：`test_api_stream.py` 套件级 flake，T6.8 必须一并定位——本轮全量跑再次命中该挂死，与本片无关）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M6）
 
@@ -119,3 +119,28 @@
 - **顺带更正的文档事实**：`config/tools.yaml` 与 `app/api/capabilities.py` 原先写"内置工具还没有任何实现"——现在六个有了实现，两处改为说明"文件工具已实现、其余待 T6.6–T6.7/M8–M10"，并把 `capabilities` 的 `requires_approval` 与 spec 的 `read_only` 加了一条一致性用例（表要等 T6.8 才删，中间这段时间两处不能各说一套）。
 
 - **交下去的账**：T6.6 的 bash/search 与本片共用同一份 workspace 字节——并发正确性由 dispatcher 的段保证（fs 写与 bash 都是 `concurrency_safe=False`），别让"沙箱内改了文件"与"host 侧正在原子替换"重叠；T6.8 把 `BUILTIN_TOOL_SPECS` 接进 `ContextBuilder(tools=…)` 并删掉 `TOOL_METADATA`；M7 要决定 `move_file` 的 `"src -> dst"` 在 pattern 语法里怎么匹配（两侧都保留就是为它留的）；开放写工具是 `tools.yaml` + `permissions.yaml` 的一对改动，单独改一边只会得到"catalog 里没有"或"每次 ask"。
+
+### M6 T6.6：容器内工具 —— glob/grep/bash（`builtin/search.py`、`builtin/shell.py`）
+
+- **任务要求**：`builtin/search.py`（glob/grep 沙箱内 fd/rg，输出限量）+ `builtin/shell.py`（bash：默认 ask、cwd 持久、env 净化、硬超时）；默认 `none` 档必须把网络类失败翻译成人话（`ENETUNREACH`/`EHOSTUNREACH`/`EAI_AGAIN`/DNS），tool result 里给"沙箱无网络 + 怎么开"而不是裸 traceback。验收：FakeSandbox argv 断言 + docker e2e（`git status` 类命令）+ 网络失败翻译用例。
+
+- **范围决定（开工前用户选定）**：① **`config/tools.yaml` 不动**——bash/glob/grep 保持 `enabled: true`（现状），意味着 T6.8 接线当天 bash 对所有注册用户可用（M7 之前没有 gate），唯一的收紧手段是显式改 `enabled: false`；本片的 specs 用 `destructive=True` 声明默认 ask 姿态，等引擎落地即生效。② **`ctx.sandbox is None` 时响亮拒绝，不降级**：不做"退回 host 侧纯 Python glob/grep"，因为一个结果集会随运行位置变化的搜索，事后无法回答"为什么没搜到"。③ **cwd 按 thread 记账 + `EXIT` trap 尾巴探测**（不是 per-run，也不是每次显式传 cwd）：`exec` 每次都起新进程，容器记不住 `cd`。④ **网络翻译三档都做，文案按档分**：`none` = 预期行为、`internal` = 刻意无出口、`per_user_bridge` = 真故障；同一句"没网"在三种配置下是三个不同的诊断。
+  另有一处自主裁定：共享面抽成 `builtin/_exec.py`（拿沙箱、路径容器性、seam 拒绝翻译、网络分类、输出限界、超时预算），三个工具共用一份判断，而不是三份各写一遍再慢慢分叉。
+
+- **实现口径**：
+  - **seam 是结构化的**：`app.tools -> app.sandbox` 是守卫禁边，所以 `_exec` 用 Protocol 读接缝、并用**异常类名**识别 `SandboxCapacityError`/`SandboxDaemonError`/`SandboxError`。这是分层规则的代价，付在一处而不是三处；`ToolContext.sandbox` 保持 `object` 注解。非沙箱形状的对象抛 `ToolContractError`（装配 bug 不许伪装成工具结果），`None` 才是可读拒绝。
+  - **`ensure` 每次调用都做**：命中是内存表查（docs/sandbox.md §5），而容量闸就在 `ensure` 里——跳过它等于绕过 §8.10b 那道门。
+  - **argv 直传 + `--`**：pattern/文件名永远是参数而不是选项（容器侧 `exec` 不经 shell，T6.4）；搜索二进制 `fd`/`rg` 是镜像预烘焙的，`app.tools` 自身禁止 `subprocess`——**Agent 能执行的代码只在容器里**这条，靠这两个约束同时成立。
+  - **确定性**：`rg --sort path`（默认并行遍历会换顺序）、`fd` 结果在本层排序、输出路径去掉 `./` 前缀。glob 的 `--max-results` 要的是请求量的五倍（下限 1000、上限 20000），因为 `fd` 从并行遍历里挑 N 个是无序的——先要够、再排序、再截断，并诚实说明"停在 1000 个文件"。
+  - **rg 行的三种形状分开解析**：`path:line:text` / `path-line-text`(context) / `path:count`，用两个锚定正则而不是"看有没有冒号"——匹配文本里带冒号是常态（`x: dict`），按冒号猜会让 context 行冒充文件、让 `files` 计数虚高。
+  - **bash 的两道超时是嵌套的**：内层容器 `timeout(1)` = `min(limits.timeout_s, bash.hard_timeout_s, 模型请求) - 1s`，外层 dispatcher 预算兜底。内层必须赢：杀 docker 客户端不杀容器内进程，泄漏会堆到 `--pids-limit` 把后续 exec 全毒死（docs/sandbox.md §5）。模型的 `timeout` 只能缩短不能突破。
+  - **env 净化在两层**：工具只给 `TERM=dumb`，`DockerSandbox` 另有自己的白名单（`LANG/LC_ALL/TZ/TERM`），其余丢弃——provider key 走的是 snapshot，永远不在这条路径上。
+  - **cwd 记账**：`trap 'printf "\n<marker>%s\n" "$(pwd -P)"' EXIT` + 按 `(user, thread)` 存进程内；marker 由 `run_id:call_id` 派生（既不可被命令伪造，又能让单测精确复现 argv）。无尾巴＝解析失败＝什么都没跑，旧值继续有效；目录落到 `/work` 之外则重置（文件工具看不见那些路径）。表有 LRU 上限——开放注册下一个无界的 `(user, thread)` 字典就是接了登录入口的内存泄漏。
+  - **拒绝文案分三类**（`SandboxFault` / `WorkspacePathError` / `OSError`）且都不带宿主绝对路径（§8.6）；127 特别指向镜像清单（"装不了包"是 `none` 档最常见的误解），信号死亡翻译成 `killed by signal N`。
+  - **网络翻译只在识别到网络形状时折叠 traceback**：非网络失败（agent 自己脚本的 bug）保留原始 traceback——静默改写命令输出比多留几帧更糟。
+
+- **验证**：单测 `test_tools_exec.py` **55**、`test_tools_search.py` **44**、`test_tools_shell.py` **33**，三个新模块 **100%** 语句覆盖；docker 套件新增 `tests/docker/test_tools_sandbox_e2e.py` **17 条**（`make test-docker` 全绿）：真实 `git init/add/status`、cwd 跨两次调用持久、`cd /tmp` 被带回 `/work`、缺失命令指向清单、`sleep 60` 在 3s 预算内被杀且 `/proc` 里无残留、退出码与 stderr 分段、输出限界、`fd`/`rg` 对宿主写入字节的真实结果（含跨目录、`glob` 过滤、`fixed_strings`、无命中＝答案而非失败、指向他人目录被拒）、ADR-006 同一文件三种视图一致（glob→read_file→cat）、`none`/`internal` 两档的网络翻译（断言含指引且**不含** `Traceback (most recent call last)`）、非网络失败保留 traceback。**变异自证 22 条全被杀**（首轮一条存活：`_head_of` 的 `startswith("-")` 守卫其实是冗余逻辑——`--` 本来就没有冒号；顺手把它换成正则形状判定，顺带修掉"文件名以 `-` 开头就被当 context"的真缺陷，再补形状用例）。全仓 unit **1914 passed**、docker 套件 **53 passed**（`make test-docker`：T6.3 17 + T6.4 19 + 本片 17），`make lint` 全绿。`make test` 的单次全量跑仍会撞上既有 flake（§13.2-Q11 的 `test_api_stream.py` 挂死，两次分别卡在 240s/700s 被杀），因此本片的全绿是在两段跑里确认的：排除该文件 **1898 passed**，单跑该文件 **16 passed**——归因与护栏仍属 T6.8，不记在本片账上。
+
+- **顺带修掉的两处**：`bash` 传 `cwd="."` 被误判为"目录不存在"（`inside_path` 把根归一成 `""` 后又被二次 resolve 拒掉）——`_dir_exists` 改为只认已经证明过容器性的相对路径；`fold_traceback` 原来只折叠**最后**一段 traceback，而 urllib 的 `URLError` 是从 `gaierror` 链出来的两段结构，docker 用例直接把它抓了出来，现改为逐块折叠。
+
+- **交下去的账**：T6.7 的 `http_fetch` 是 host 侧工具，别顺手复用 `_exec`（那条路必须经过容器边界之外，allowlist/SSRF 是它自己的接缝）；T6.8 接 `BUILTIN_TOOL_SPECS` 时要把 `DockerSandbox` 注入 `ctx.sandbox`，否则三个工具一律回"没有沙箱"（这是有意的 fail-closed，但装配漏了就会表现为"工具坏了"）；M7 需要 `bash` 的 `ask` 语义时，接缝是 `GateDecision.effect` 加一值 + 行停在 `pending`（T6.2 已留），而 `permission_target` 已经把命令原文交出去了（`bash(git *)` 这类规则可直接匹配）；bash 会话表的清理钩子留给 thread 删除（`ShellSessions.forget`）与 T13.x 的运维视图。
