@@ -1,7 +1,9 @@
 # 内置工具面（§1.1）：enabled / 限额在这里改；注册表由快照构建（T6.1，
 # `app/tools/registry.py`）。注意 enabled 只是**授权**，工具还得有实现才会进
-# catalog：T6.5–T6.7 之前的内置工具都没有实现，打开一个未实现的工具只会在
-# config-check / 装配日志里得到一条"enabled 但本 build 未实现"的 warning。
+# catalog：T6.5 起 workspace 文件工具（read_file/list_dir/write_file/edit_file/
+# delete_file/move_file，`app/tools/builtin/fs.py`）已有实现；其余内置工具尚无，
+# 打开一个未实现的工具只会在 config-check / 装配日志里得到一条
+# "enabled 但本 build 未实现"的 warning。
 # 硬上限（timeout / result 字节）是代码常量（`app/config/schema.py` 的
 # `TOOL_*_HARD_MAX`）：本文件只能收紧，超过上限的值会被钳制并记 warning。
 defaults:
@@ -9,6 +11,7 @@ defaults:
   max_result_bytes: 65536
 
 tools:
+  # —— workspace 文件工具（T6.5 已实现，host 侧操作 bind mount 目录，ADR-006）——
   read_file: { enabled: true }
   list_dir: { enabled: true }
   glob: { enabled: true }
@@ -22,9 +25,10 @@ tools:
     # 工具，不受 sandbox.network_mode 约束（§8.4③）——要出网必须在这里
     # 显式列域名，逐条评审。
     allowed_domains: []
-  # —— 写类工具：初版整体关闭（T1.5 决策）——
+  # —— 写类工具：已实现（T6.5），初版整体关闭（T1.5 决策）——
   # 开放注册（§8.11）语境下，第一版让 agent 能读、能想、能问，但不能改
-  # workspace 文件。要启用逐工具改 enabled，并配 permissions.yaml 的审批规则。
+  # workspace 文件。要启用逐工具改 enabled；它们声明了 destructive=True，所以
+  # M7 的权限引擎落地后默认姿态是 ask（permissions.yaml 可逐条放宽）。
   write_file: { enabled: false }
   edit_file: { enabled: false }
   delete_file: { enabled: false }

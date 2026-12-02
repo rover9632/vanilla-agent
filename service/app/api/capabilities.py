@@ -11,13 +11,15 @@ pins that as a grep test over the raw response bodies.
 Provisional, flagged honestly:
 
 * tool blurbs/approval defaults come from ``TOOL_METADATA`` below, NOT from
-  T6.1's registry — deliberately. The registry projects the specs it is *given*,
-  and no builtin tool has an implementation (therefore no spec) until T6.5–T6.7
-  land, so migrating now would report an empty tool list to users. When the specs
-  arrive, this table becomes the thing that disappears; `requires_approval`
-  mirrors ADR-009's read-only-through/everything-else-asks posture either way.
-  The table's key set is pinned equal to the builtin catalog so the future
-  migration cannot silently drop a tool.
+  T6.1's registry — deliberately, and now only partly: the six workspace file
+  tools have specs (T6.5, ``app/tools/builtin/fs.py``), the rest of the catalog
+  still has none (T6.6–T6.7, M8–M10), and a registry-derived list would show users
+  half a toolset. The table disappears when the last spec lands and T6.8 wires the
+  registry in. Until then the split is pinned two ways: the key set equals the
+  builtin catalog (so a migration cannot silently drop a tool), and for every tool
+  that *does* have a spec its ``read_only`` flag equals the `requires_approval`
+  promised here (``tests/unit/test_tools_fs.py``) — otherwise the sidebar would
+  advertise a posture the permission engine contradicts.
 * skill/agent rows reuse the SAME frontmatter parser as config-check
   (`app.config.check.scan_resources`) — one grammar, two consumers. They
   are re-scanned per request from the config tree, because the snapshot
@@ -47,7 +49,9 @@ from app.config.schema import BUILTIN_TOOL_NAMES
 from app.config.snapshot import ConfigStore
 
 # ---------------------------------------------------------------------------
-# Provisional builtin-tool metadata — replaced by specs when they land TODO(T6.5)
+# Provisional builtin-tool metadata — replaced by the specs, one milestone at a
+# time: the six file tools already have them (T6.5), the rest arrive with T6.6–T6.7
+# and M8–M10, and T6.8 is when this table goes away entirely.
 # ---------------------------------------------------------------------------
 
 #: name -> (blurb for end users, read-only?). Approval posture follows

@@ -12,15 +12,18 @@ wrong thing.
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import uuid
 from pathlib import Path
+from typing import Any, Self
 
 import pytest
 
 from app.core.principal import Principal
 from app.workspace.paths import (
+    TMP_FILE_PREFIX,
     WORKSPACE_DIR_MODE,
     WORKSPACE_FILE_MODE,
     WORKSPACES_DIR_NAME,
@@ -29,6 +32,7 @@ from app.workspace.paths import (
     UnsafeWriteError,
     WorkspacePaths,
     ensure_workspace_root,
+    resolve_entry_within,
     user_id_segment,
     workspace_root,
     workspaces_dir,
@@ -278,12 +282,215 @@ def test_write_propagates_a_non_eloop_open_error(
 
     real_open = os.open
 
-    def open_wrapper(*args: object, **kw: object) -> int:
+    def open_wrapper(*args: Any, **kw: Any) -> int:
         if str(args[0]).endswith("boom.txt"):
             raise OSError(_errno.EACCES, "denied")
-        return real_open(*args, **kw)  # type: ignore[arg-type]
+        return real_open(*args, **kw)
 
     monkeypatch.setattr(os, "open", open_wrapper)
     with pytest.raises(OSError) as exc:
         ws.open_for_write("boom.txt")
     assert exc.value.errno == _errno.EACCES
+
+
+# --- atomic write (T6.5's file tools) -----------------------------------------
+
+
+def test_atomic_write_roundtrips_and_keeps_owner_only_mode(ws: WorkspacePaths) -> None:
+    path = ws.atomic_write_bytes("a.txt", b"hello")
+    assert path.read_bytes() == b"hello"
+    assert stat.S_IMODE(os.stat(path).st_mode) == WORKSPACE_FILE_MODE
+
+
+def test_atomic_write_creates_intermediate_dirs(ws: WorkspacePaths) -> None:
+    path = ws.atomic_write_bytes("notes/sub/a.txt", b"data")
+    assert path.read_bytes() == b"data"
+    assert stat.S_IMODE(os.stat(path.parent).st_mode) == WORKSPACE_DIR_MODE
+
+
+def test_atomic_write_leaves_no_temp_file_behind(ws: WorkspacePaths) -> None:
+    ws.atomic_write_bytes("a.txt", b"x")
+    ws.atomic_write_bytes("a.txt", b"y")  # replacing an existing file
+    assert sorted(p.name for p in ws.root.iterdir()) == ["a.txt"]
+
+
+def test_atomic_write_replaces_atomically(ws: WorkspacePaths) -> None:
+    """The promise the file tool makes: a reader sees the old bytes or the new
+    ones, so the visible file is never the half that a truncating write could
+    have left behind."""
+    ws.atomic_write_bytes("a.txt", b"old-and-long-content")
+    seen: list[bytes] = []
+    real_replace = os.replace
+
+    def spy(src: Any, dst: Any) -> None:
+        seen.append(Path(dst).read_bytes())  # target still the old file
+        real_replace(src, dst)
+        seen.append(Path(dst).read_bytes())  # and now the new one
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(os, "replace", spy)
+    try:
+        ws.atomic_write_bytes("a.txt", b"new")
+    finally:
+        monkey.undo()
+    assert seen == [b"old-and-long-content", b"new"]
+
+
+def test_atomic_write_refuses_a_final_symlink(ws: WorkspacePaths) -> None:
+    """Rename would not *follow* the link, it would destroy it — which is a
+    different action from the one asked for, so the refusal is explicit."""
+    real = ws.root / "real.txt"
+    real.write_text("original")
+    (ws.root / "link.txt").symlink_to(real)
+    with pytest.raises(UnsafeWriteError):
+        ws.atomic_write_bytes("link.txt", b"overwrite")
+    assert real.read_text() == "original"
+    assert (ws.root / "link.txt").is_symlink()
+
+
+def test_atomic_write_to_escaping_link_is_escape_error(
+    ws: WorkspacePaths, tmp_path: Path
+) -> None:
+    outside = tmp_path / "victim.txt"
+    outside.write_text("host")
+    (ws.root / "evil.txt").symlink_to(outside)
+    with pytest.raises(PathEscapeError):
+        ws.atomic_write_bytes("evil.txt", b"boom")
+    assert outside.read_text() == "host"
+
+
+def test_atomic_write_removes_the_temp_file_when_rename_fails(
+    ws: WorkspacePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed rename must not litter the directory the user lists — and the
+    original file stays exactly as it was, which is the other half of atomic."""
+    ws.atomic_write_bytes("a.txt", b"keepme")
+
+    def boom(_src: Any, _dst: Any) -> None:
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        ws.atomic_write_bytes("a.txt", b"newbytes")
+    monkeypatch.undo()
+    assert (ws.root / "a.txt").read_bytes() == b"keepme"
+    assert sorted(p.name for p in ws.root.iterdir()) == ["a.txt"]
+
+
+def test_atomic_write_rejects_traversal_like_write_bytes(ws: WorkspacePaths) -> None:
+    with pytest.raises(InvalidPathError):
+        ws.atomic_write_bytes("/etc/passwd", b"x")
+    with pytest.raises(PathEscapeError):
+        ws.atomic_write_bytes("../../outside.txt", b"x")
+
+
+def test_atomic_write_cleans_up_on_a_base_exception(
+    ws: WorkspacePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cleanup guards ``BaseException``, not ``Exception``: a cancellation
+    (which is a ``BaseException``) must not leave a temp file in a directory the
+    user lists, and must still propagate."""
+    target = ws.root / "a.txt"
+    target.write_bytes(b"keepme")
+
+    class _Interrupting:
+        def __enter__(self) -> Self:
+            return self
+
+        def write(self, _data: bytes) -> None:
+            raise KeyboardInterrupt("cancelled mid-write")
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    monkeypatch.setattr(os, "fdopen", lambda *_a, **_kw: _Interrupting())
+    with pytest.raises(KeyboardInterrupt):
+        ws.atomic_write_bytes("a.txt", b"x")
+    assert target.read_bytes() == b"keepme"
+    assert sorted(p.name for p in ws.root.iterdir()) == ["a.txt"]
+
+
+# --- entry containment (rename/remove) ----------------------------------------
+
+
+def test_lexical_names_the_entry_not_the_target(
+    ws: WorkspacePaths, tmp_path: Path
+) -> None:
+    outside = tmp_path / "victim.txt"
+    outside.write_text("host")
+    link = ws.root / "link.txt"
+    link.symlink_to(outside)
+    assert ws.lexical("link.txt") == link
+    # Not resolved through the link: acting on this path moves the entry only.
+    assert ws.lexical("link.txt") != link.resolve()
+
+
+def test_lexical_refuses_an_absolute_and_an_empty_input(ws: WorkspacePaths) -> None:
+    with pytest.raises(InvalidPathError):
+        ws.lexical("/etc/passwd")
+    with pytest.raises(InvalidPathError):
+        ws.lexical("")
+
+
+@pytest.mark.parametrize("rel", [".", "a/..", "./"], ids=["dot", "walk-back", "dotted"])
+def test_lexical_refuses_naming_the_workspace_itself(
+    ws: WorkspacePaths, rel: str
+) -> None:
+    with pytest.raises(InvalidPathError):
+        ws.lexical(rel)
+
+
+def test_lexical_refuses_a_link_used_as_a_directory(
+    ws: WorkspacePaths, tmp_path: Path
+) -> None:
+    """The one escape an entry operation *can* be used for: an intermediate
+    component that is a link out of the workspace. Refused."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (ws.root / "out").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(PathEscapeError):
+        ws.lexical("out/victim.txt")
+
+
+def test_lexical_allows_a_traversal_that_stays_inside(ws: WorkspacePaths) -> None:
+    (ws.root / "a").mkdir()
+    assert ws.lexical("a/../b.txt").name == "b.txt"
+
+
+def test_resolve_include_root_allows_only_the_root(ws: WorkspacePaths) -> None:
+    assert ws.resolve(".", include_root=True) == ws.root.resolve()
+    assert ws.resolve("a/..", include_root=True) == ws.root.resolve()
+    assert ws.resolve("sub", include_root=True) == (ws.root / "sub").resolve()
+    with pytest.raises(PathEscapeError):
+        ws.resolve("../x", include_root=True)
+
+
+def test_resolve_entry_function_shape(data_dir: Path, ws: WorkspacePaths) -> None:
+    """The module-level form behaves like the method (the method is a wrapper)."""
+    (ws.root / "a.txt").write_text("x")
+    assert resolve_entry_within(ws.root, "a.txt") == ws.lexical("a.txt")
+    assert user_id_segment(USER) == USER
+
+
+def test_atomic_write_cleanup_failure_does_not_hide_the_real_error(
+    ws: WorkspacePaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both halves of the failure must not fight: the rename error is what the
+    caller can act on, so a ``unlink`` that also fails is swallowed."""
+    ws.atomic_write_bytes("a.txt", b"keepme")
+    real_unlink = os.unlink
+
+    def no_unlink(path: Any, *args: Any, **kw: Any) -> None:
+        if TMP_FILE_PREFIX in str(path):
+            raise OSError(errno.EPERM, "cannot remove")
+        real_unlink(path, *args, **kw)
+
+    def no_replace(_src: Any, _dst: Any) -> None:
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(os, "unlink", no_unlink)
+    monkeypatch.setattr(os, "replace", no_replace)
+    with pytest.raises(OSError) as exc:
+        ws.atomic_write_bytes("a.txt", b"newbytes")
+    assert exc.value.errno == errno.ENOSPC
+    assert (ws.root / "a.txt").read_bytes() == b"keepme"

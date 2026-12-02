@@ -56,6 +56,7 @@ from app.tools.base import (
     check_external_schema,
     format_validation_error,
     mcp_server_of,
+    truncate_text,
 )
 from app.workspace.paths import WorkspacePaths
 
@@ -811,3 +812,17 @@ def test_root_location_when_no_field_is_named() -> None:
     lines = _lines(Paired, {"a": 0, "b": 0})
     assert lines[0].startswith("<root>:")
     assert "both be zero" in lines[0]
+
+
+# --- the shared byte-budget rule (used by the dispatcher and the file tools) ---
+
+
+def test_truncate_text_lives_with_the_contract_not_with_one_consumer() -> None:
+    """T6.5 gave the file tools the same rule (a line window cut at the result
+    budget), so the helper moved here and :mod:`app.tools.dispatcher` re-exports it.
+    Two copies of a byte-arithmetic rule is how a truncation marker starts
+    promising a number that does not add up."""
+    from app.tools import dispatcher
+
+    assert dispatcher.truncate_text is truncate_text
+    assert dispatcher.__all__ is not None and "truncate_text" in dispatcher.__all__

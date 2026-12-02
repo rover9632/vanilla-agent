@@ -25,20 +25,36 @@ Two layers of defense, and they are deliberately *not* the same check:
    result, not about which tokens appear (the chosen policy — relying on the
    real topology rather than a token blacklist that a moving directory could
    defeat in the other direction).
-2. **O_NOFOLLOW on write** (:meth:`WorkspacePaths.open_for_write`). Containment
-   is a check; the kernel's ``O_NOFOLLOW`` is a *guarantee at the moment of
-   open* that the final component is not a symlink. It closes the gap between
-   the check and the write (TOCTOU: an attacker who can create a link inside the
-   workspace between our realpath and our open), and it refuses writing
-   *through* even an inside-pointing symlink. That strictness is the point of
-   "O_NOFOLLOW 写入": a write target that is a link is refused, not followed.
+2. **Never follow the final component on write.** Containment is a check; the
+   kernel is the guarantee at the moment of the operation. Two spellings, one
+   policy: :meth:`WorkspacePaths.open_for_write` opens the **lexical** name with
+   ``O_NOFOLLOW`` (``ELOOP`` → refused), and
+   :meth:`WorkspacePaths.atomic_write_bytes` writes a fresh ``O_EXCL`` temp file
+   and ``os.replace``s it into place — a rename never follows the target, so the
+   bytes of a linked file can be reached by neither path. Both close the gap
+   between the check and the write (TOCTOU: an attacker who can create a link
+   inside the workspace between our realpath and our operation), and both refuse
+   to write *through* even an inside-pointing symlink. That strictness is the
+   point of "O_NOFOLLOW 写入": a write target that is a link is refused, not
+   followed.
+
+Three path notions, because three different operations need proving:
+
+- :func:`resolve_within` — **target** containment (realpath through every link
+  that exists). What a read is allowed to see, and what a write may not
+  silently redirect.
+- :func:`resolve_entry_within` — **directory-entry** containment (the parent is
+  proven inside, the final component is not followed). Rename and remove act on
+  the entry, so a link whose target is elsewhere is still theirs to move: not
+  following it is what keeps the operation inside.
+- :meth:`WorkspacePaths.atomic_write_bytes` — containment, then a link check,
+  then ``tmp + os.replace`` so a crash cannot leave half a file.
 
 What is **not** here, on purpose:
 
-- *atomic replace, encoding, offsets/limits, diffs* — that is the file tool
-  (T6.5). This module hands back a validated path and an opened fd; the
-  single-writer model (`max_concurrent_runs=1`, §8.10) bounds the partial-write
-  window, and the tool adds ``tmp + os.replace`` where it matters.
+- *encoding, offsets/limits, diffs, line numbers* — that is the file tool
+  (T6.5), which reads and writes through the three primitives above and never
+  opens a path it did not get from them.
 - *the `workspace` DB row and container lifecycle* — §6 / T6.4. ``root_path`` is
   stored DATA_DIR-relative there; this module is the only place that turns
   ``(data_dir, user_id)`` into an actual directory and proves containment.
@@ -52,6 +68,7 @@ from __future__ import annotations
 import errno
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +82,13 @@ WORKSPACE_DIR_MODE: Final = 0o700
 
 #: File mode for writes inside a workspace: owner read/write only.
 WORKSPACE_FILE_MODE: Final = 0o600
+
+#: Name prefix of the temp file :meth:`WorkspacePaths.atomic_write_bytes` lands
+#: its bytes in before renaming them into place. Dot-prefixed and unguessable
+#: (``O_EXCL`` + random suffix): a planted file of the same name must fail the
+#: create rather than be opened, and a crash between write and rename leaves an
+#: entry that reads as ours instead of one that looks like user data.
+TMP_FILE_PREFIX: Final = ".vanilla-tmp-"
 
 #: A user id becomes a single path segment, so it must not contain a separator,
 #: a NUL, or be a dot-segment. Real ids are monotonic UUIDs (lowercase hex +
@@ -184,13 +208,21 @@ def _reject_bad_relative(relative: str) -> None:
     (leading separator on POSIX) is the complete absolute test; a Windows drive
     path would be a legal-but-odd *relative* filename here, which containment
     then handles normally. There is no platform fork to under-cover.
+
+    Each carries the input: the caller's own string is safe to echo (it came from
+    them), and "which of my three paths was rejected" is the question a tool result
+    has to answer.
     """
     if not relative or not relative.strip(os.sep):
-        raise InvalidPathError("path must be a non-empty workspace-relative path")
+        raise InvalidPathError(
+            "path must be a non-empty workspace-relative path", relative=relative
+        )
     if "\x00" in relative:
-        raise InvalidPathError("path must not contain a NUL byte")
+        raise InvalidPathError("path must not contain a NUL byte", relative=relative)
     if os.path.isabs(relative):
-        raise InvalidPathError("path must be workspace-relative, not absolute")
+        raise InvalidPathError(
+            "path must be workspace-relative, not absolute", relative=relative
+        )
 
 
 def _norm_join(base: str, relative: str) -> str:
@@ -213,7 +245,20 @@ def _is_within(base: str, candidate: str) -> bool:
     return candidate == base or candidate.startswith(base + os.sep)
 
 
-def resolve_within(root: Path, relative: str) -> Path:
+def _unlink_quietly(path: str) -> None:
+    """Best-effort removal of a temp file we created and did not get to rename.
+
+    Failure is not worth an exception: the caller is already propagating the real
+    one, and a stray ``.vanilla-tmp-*`` entry says so to whoever lists the
+    directory.
+    """
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def resolve_within(root: Path, relative: str, *, include_root: bool = False) -> Path:
     """Resolve *relative* under *root* and prove the real path stays inside.
 
     Returns the resolved absolute :class:`~pathlib.Path` (symlinks flattened).
@@ -221,7 +266,9 @@ def resolve_within(root: Path, relative: str) -> Path:
     :class:`PathEscapeError` when the resolved location leaves the root — the
     single check behind traversal, symlink-to-outside, and the allowed-but-
     contained ``..`` cases. ``root`` itself is not a valid target (it is a
-    directory, the caller wants a path inside it).
+    directory, the caller wants a path inside it) unless *include_root* says the
+    operation is one where the workspace root is exactly what is being named —
+    listing it (T6.5's ``list_dir``), not reading it.
     """
     _reject_bad_relative(relative)
     root_real = os.path.realpath(root)
@@ -230,12 +277,48 @@ def resolve_within(root: Path, relative: str) -> Path:
     if resolved == root_real:
         # `.`/`a/..` collapse onto the root itself: not an escape, but the root
         # is a directory, never a file a tool reads/writes.
+        if include_root:
+            return Path(root_real)
         raise InvalidPathError(
-            "path must name a location inside the workspace, not the workspace itself"
+            "path must name a location inside the workspace, not the workspace itself",
+            relative=relative,
         )
     if not _is_within(root_real, resolved):
         raise PathEscapeError("path escapes the workspace", relative=relative)
     return Path(resolved)
+
+
+def resolve_entry_within(root: Path, relative: str) -> Path:
+    """The **lexical** path of a directory entry, proven to be inside *root*.
+
+    For rename and remove, the object of the operation is the entry, not the
+    bytes behind it: ``os.remove``/``os.rename`` never follow a final symlink, so
+    applying :func:`resolve_within` here would be wrong twice over — it would
+    refuse a safe operation (deleting a link that points at ``/etc`` deletes
+    nothing outside) and its error would describe bytes nobody touched. What has
+    to be inside is the entry's **parent**: a link used as an intermediate
+    directory really does relocate the entry elsewhere, so containment is checked
+    on ``realpath(parent)`` while the final component stays unfollowed.
+
+    Raises :class:`InvalidPathError` for a malformed input or one that names the
+    workspace itself (``.``, ``a/..`` — there is no entry to act on) and
+    :class:`PathEscapeError` when the parent resolves outside. The result is the
+    path to hand to ``os.lstat``/``os.remove``/``os.rename`` — deliberately not
+    realpath'd, since flattening the final component is the thing this function
+    exists to avoid.
+    """
+    _reject_bad_relative(relative)
+    root_real = os.path.realpath(root)
+    lexical = _norm_join(root_real, relative)
+    if os.path.basename(lexical) in (".", ".."):
+        raise InvalidPathError(
+            "path must name an entry inside the workspace, not the workspace itself",
+            relative=relative,
+        )
+    parent_real = os.path.realpath(os.path.dirname(lexical))
+    if not _is_within(root_real, parent_real):
+        raise PathEscapeError("path escapes the workspace", relative=relative)
+    return Path(lexical)
 
 
 # --- the per-user handle ------------------------------------------------------
@@ -264,9 +347,67 @@ class WorkspacePaths:
         )
         return cls(user_id=user_id_segment(user_id), root=root)
 
-    def resolve(self, relative: str) -> Path:
+    def resolve(self, relative: str, *, include_root: bool = False) -> Path:
         """Contained read-resolution (see :func:`resolve_within`)."""
-        return resolve_within(self.root, relative)
+        return resolve_within(self.root, relative, include_root=include_root)
+
+    def lexical(self, relative: str) -> Path:
+        """Contained **entry** resolution for rename/remove (see
+        :func:`resolve_entry_within`).
+
+        The returned path is under the workspace but not realpath'd, which is the
+        point: the caller is about to act on the directory entry, and resolving
+        the final component would turn "remove this link" into "remove what it
+        points at".
+        """
+        return resolve_entry_within(self.root, relative)
+
+    def atomic_write_bytes(self, relative: str, data: bytes) -> Path:
+        """Write *data* so the target is either the old file or the new one.
+
+        Same two guarantees as :meth:`write_bytes`, plus durability of shape:
+        containment and the link refusal happen first, then the bytes land in a
+        fresh ``O_EXCL`` temp file in the **target's own directory** (so the
+        rename is intra-filesystem and therefore atomic), then
+        ``os.replace`` moves it in. A crash mid-write leaves the previous file
+        intact instead of a half-written one — the promise the file tools make to
+        a model that just asked to overwrite something.
+
+        No ``fsync``: what this buys is atomicity against a *process* death, not
+        against a host crash (the bytes are in the page cache the moment the
+        write returns). Durable ordering belongs to the SQLite WAL, not here.
+        """
+        resolved = resolve_within(self.root, relative)
+        lexical = _norm_join(os.path.realpath(self.root), relative)
+        parent = os.path.dirname(lexical)
+        if not os.path.isdir(parent):
+            os.makedirs(parent, mode=WORKSPACE_DIR_MODE, exist_ok=True)
+        try:
+            existing = os.lstat(lexical)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and stat.S_ISLNK(existing.st_mode):
+            # Refused rather than followed *and* refused rather than replaced:
+            # renaming over a link would destroy an entry the caller did not name
+            # (and whose target they may not be able to see), which is a different
+            # action from "write this file".
+            raise UnsafeWriteError("write target is a symlink", relative=relative)
+        tmp = os.path.join(parent, TMP_FILE_PREFIX + os.urandom(6).hex())
+        try:
+            fd = os.open(
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                WORKSPACE_FILE_MODE,
+            )
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp, lexical)
+        except BaseException:
+            # Includes CancelledError/KeyboardInterrupt: a temp file left behind
+            # by a cancelled run is a stray entry in a directory the user lists.
+            _unlink_quietly(tmp)
+            raise
+        return resolved
 
     def open_for_write(self, relative: str) -> int:
         """Open *relative* for writing, refusing to follow a final symlink.
@@ -317,6 +458,11 @@ class WorkspacePaths:
 
     def write_bytes(self, relative: str, data: bytes) -> Path:
         """Contained + O_NOFOLLOW write of *data*; returns the resolved path.
+
+        In-place and truncating: a death between the ``open`` and the last
+        ``os.write`` leaves a partial file. The file tools use
+        :meth:`atomic_write_bytes` for exactly that reason; this stays the
+        primitive for a caller that has already staged its bytes elsewhere.
 
         The single resolve inside :meth:`_open_for_write` is reused for the
         return value — no second realpath that could disagree with what the

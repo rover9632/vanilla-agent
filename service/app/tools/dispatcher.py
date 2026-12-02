@@ -67,6 +67,7 @@ from app.tools.base import (
     ToolOutcome,
     ToolResult,
     ToolSpec,
+    truncate_text,
 )
 from app.tools.registry import ToolRegistry
 from app.workspace.paths import WorkspacePaths
@@ -184,24 +185,6 @@ def _evidence(decision: GateDecision | None) -> dict[str, Any]:
         "rule_source": decision.rule_source,
         "grant_scope": decision.grant_scope,
     }
-
-
-def truncate_text(text: str, max_bytes: int) -> tuple[str, int]:
-    """Cut ``text`` to ``max_bytes`` of UTF-8, returning ``(kept, omitted)``.
-
-    The slice is taken on **bytes** and decoded with ``errors="ignore"``: cutting
-    mid-character would put U+FFFD in front of the model and then into every later
-    request for this thread, which is a corruption nobody asked for.
-    """
-    data = text.encode()
-    if len(data) <= max_bytes:
-        return text, 0
-    kept = data[:max_bytes].decode("utf-8", errors="ignore")
-    # ``omitted`` is measured against what is *shown*, not against the cut point:
-    # a partial character dropped by the decode belongs to the omitted count, or
-    # the marker would add up to less than the total and the reader could not tell
-    # how much output is missing.
-    return kept, len(data) - len(kept.encode())
 
 
 class ToolDispatcher:

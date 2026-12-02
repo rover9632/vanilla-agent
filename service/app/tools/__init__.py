@@ -1,14 +1,14 @@
 """The tool layer (docs/plan.md M6).
 
-Two modules today, matching T6.1's scope: :mod:`app.tools.base` (the
-contract a tool is declared against) and :mod:`app.tools.registry` (the
+Three parts, matching the milestone's own split: :mod:`app.tools.base` (the
+contract a tool is declared against), :mod:`app.tools.registry` (the
 snapshot-derived registry that decides which declared tools a run may
-actually call, with what limits, and how their arguments are validated).
+actually call, with what limits, and how their arguments are validated),
+and :mod:`app.tools.builtin` (what a call does — the workspace file tools of
+T6.5 today, search/shell in T6.6, net in T6.7).
 
-Everything else in M6 arrives around them: the dispatcher (:mod:
-`app.tools.dispatcher`, T6.2) executes what the registry allows, the
-sandbox (T6.3/T6.4) and the builtin implementations (T6.5–T6.7) supply the
-specs, and T6.8 wires the result into the agent loop.
+The dispatcher (:mod:`app.tools.dispatcher`, T6.2) executes what the registry
+allows, and T6.8 wires the result into the agent loop.
 
 Import direction is deliberate: ``app.tools`` may read
 ``app.agent.model`` (a leaf: ``ModelTool``/``TOOL_NAME_PATTERN``) and the

@@ -770,15 +770,18 @@ def _imports(path: Path) -> set[str]:
     return imported
 
 
-@pytest.mark.parametrize("filename", sorted(p.name for p in TOOLS_DIR.glob("*.py")))
-def test_tool_layer_does_not_reach_back_into_the_runtime(filename: str) -> None:
-    imported = _imports(TOOLS_DIR / filename)
+@pytest.mark.parametrize(
+    "path", sorted(p.relative_to(TOOLS_DIR) for p in TOOLS_DIR.rglob("*.py"))
+)
+def test_tool_layer_does_not_reach_back_into_the_runtime(path: Path) -> None:
+    """Every module of the package, subpackages included — T6.5 opened the first of
+    them, and an implementation is exactly where a `subprocess` import would creep
+    in (a tool that shells out on its own bypasses the container entirely)."""
+    imported = _imports(TOOLS_DIR / path)
     offenders = [m for m in imported if m.startswith(_BANNED_IMPORT_PREFIXES)]
-    assert not offenders, (
-        f"app/tools/{filename} imports the runtime it serves: {offenders}"
-    )
+    assert not offenders, f"app/tools/{path} imports the runtime it serves: {offenders}"
     assert not imported & _BANNED_STDLIB, (
-        f"app/tools/{filename}: {imported & _BANNED_STDLIB}"
+        f"app/tools/{path}: {imported & _BANNED_STDLIB}"
     )
 
 

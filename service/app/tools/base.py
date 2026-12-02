@@ -92,6 +92,7 @@ __all__ = [
     "check_external_schema",
     "format_validation_error",
     "mcp_server_of",
+    "truncate_text",
 ]
 
 
@@ -783,6 +784,35 @@ class ArgsOutcome:
             raise ToolSpecError("ArgsOutcome.ok must agree with its code")
         if not self.ok and not self.message.strip():
             raise ToolSpecError("a rejected ArgsOutcome must explain itself")
+
+
+# ---------------------------------------------------------------------------
+# bounded model-facing text
+# ---------------------------------------------------------------------------
+
+
+def truncate_text(text: str, max_bytes: int) -> tuple[str, int]:
+    """Cut ``text`` to *max_bytes* of UTF-8, returning ``(kept, omitted)``.
+
+    The one rule about model-facing text that both the dispatcher (which applies
+    :attr:`ToolLimits.max_result_bytes` to whatever a handler returned, T6.2) and
+    the tools that budget *themselves* (the file tools' line windows, T6.5) must
+    agree on — two copies of a byte-arithmetic rule is how a marker starts
+    promising a number that does not add up.
+
+    The slice is taken on **bytes** and decoded with ``errors="ignore"``: cutting
+    mid-character would put U+FFFD in front of the model and then into every later
+    request for this thread, which is a corruption nobody asked for.
+    """
+    data = text.encode()
+    if len(data) <= max_bytes:
+        return text, 0
+    kept = data[:max_bytes].decode("utf-8", errors="ignore")
+    # ``omitted`` is measured against what is *shown*, not against the cut point:
+    # a partial character dropped by the decode belongs to the omitted count, or
+    # the marker would add up to less than the total and the reader could not tell
+    # how much output is missing.
+    return kept, len(data) - len(kept.encode())
 
 
 def _format_loc(loc: Sequence[Any]) -> str:
