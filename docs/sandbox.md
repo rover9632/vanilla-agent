@@ -30,7 +30,7 @@
 | `requests==2.32.4` / `httpx==0.28.1` | pip 精确钉版 | agent 脚本的 HTTP 库（注意：运行期无网 ⇒ 只在显式放宽网络档时有实际意义） |
 
 刻意**不装**的（宁缺勿滥，§1.2）：pandas/numpy 科学栈、node/npm、curl/wget、
-编译工具链（gcc/make）。有真实需求时按第 6 节的动作加，不是先验地备着。
+编译工具链（gcc/make）。有真实需求时按第 7 节的动作加，不是先验地备着。
 
 镜像以非 root 用户 `agent`（uid 10001）运行，工作目录 `/work`（bind mount 自
 该用户的 workspace，见 §8.4 的跨用户文件隔离）。`/work` 之外不保证可写
@@ -83,8 +83,9 @@ make test-docker
 
 覆盖：build + `echo` 回显、非 root uid、`/work` 可写、`--network none` 下
 第 2 节全部组件可用（任何步骤偷偷依赖网络都算缺陷）、`none` 档下出网与
-DNS 确实失败、坏 mirror 构建失败且诊断指名源。无 daemon 的机器上整模块
-跳过——默认 `make test` 不含它（hermetic 纪律同 `live`）。
+DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**不对称取证**
+（第 6 节：容器可直连 `http_fetch` 永远拒绝的宿主站点）。无 daemon 的机器上
+整模块跳过——默认 `make test` 不含它（hermetic 纪律同 `live`）。
 
 ## 5. 运行期语义（`DockerSandbox`，T6.4）
 
@@ -114,7 +115,40 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源。无 daemon 的机
   user-defined bridge + `--internal` 能力；不满足即 fail fast。`none` 档不探测网络
   能力——那是本切片对 ADR-005  blanket 措辞的有意偏离：不为进程永远不会用的能力拒启动。
 
-## 6. 加一个依赖的标准动作
+## 6. host 侧出网：`http_fetch` 与容器网络档的不对称（T6.7）
+
+**一句话姿态：`http_fetch` 有 allowlist ≠ agent 出网受控。** 这两件事在不同
+层，互不覆盖，文档和测试都不许把它们混成一句安心话（§8.4③ 的原话）。
+
+- **`http_fetch` 跑在 service 进程（host 侧）**，与 `settings.sandbox.network_mode`
+  的三档**完全无关**：`none` 挡住容器，但挡不住它——只要 allowlist 放行、目标是
+  公网地址，`none` 档下它照样出网；反过来 `per_user_bridge` 也不会给它多开任何
+  域名。容器侧同理：`bash` 里一条 `curl` 不受 `http_fetch` 的 allowlist 约束，
+  放宽档（尤其 `per_user_bridge`）后容器可达的站点集合与这份 allowlist 无关，
+  只能靠第 1 节与 §12 的部署前提兜底。**收紧任何一侧都不影响另一侧。**
+- **`http_fetch` 自己的控制点**（`app/tools/builtin/net.py`，全部在发出请求之前）：
+  1. `tools.yaml → tools.http_fetch.allowed_domains` 为空 = 全拒绝（缺省姿态，fail closed）；
+  2. 仅 http(s)；URL 内嵌凭据一律拒绝（不转发也不剥离）；
+  3. 域名匹配语义（T6.7 定稿）：裸条目 `example.com` **只匹配该主机**；
+     `*.example.com` 覆盖 **apex 及全部子域**；比较用归一化主机名（小写、去尾点、IDNA）；
+  4. SSRF 地址闸：主机解析出的**每一个**地址（含 IP 字面量）必须全局可路由——
+     loopback、RFC1918/unique-local、link-local（`169.254.169.254` 在此）、multicast、
+     reserved、unspecified 一律拒绝，**即使该地址被显式写进 allowlist**：条目命名的
+     是"站点"，不是"可以探测部署内网的许可"；
+  5. 重定向手动逐跳跟随，每一跳重跑 2–4 全套校验，`max_redirects` 封顶；
+  6. 响应体 `max_response_bytes` 封顶（到限即断流、截断返回并标注），HTML 粗提取为
+     纯文本，非文本类型点名拒绝；超时 = 注册表预算（connect 阶段另有更小的上限）。
+- **已知残余（写明，不粉饰）**：校验通过后 httpx 自己还会解析一次 DNS，
+  "校验的 IP" 与 "连接的 IP" 之间存在极短的 rebinding 竞态。本切片定稿**不做
+  IP 钉连**（代价/收益见 §13 决策记录）；可参与竞态的只有**运维已放行域名**的
+  DNS，攻击面被 allowlist 本身界住。要关死这条 = 改 `net.py` 钉连 + 同步本节。
+- **授权（M7 接）**：`permission_target` 是 URL 的 hostname（不是整条 URL），
+  规则形如 `http_fetch(docs.example.com)`；spec 标 `read_only: False`，缺省姿态 ask。
+- **取证**：`service/tests/docker/test_tools_net_e2e.py` 把不对称**执行**成断言
+  （`internal` 档容器可直连宿主测试站点，而 `http_fetch` 对同一地址在 host 侧
+  拒绝且未发出连接）；规则矩阵在 `tests/unit/test_tools_net.py`。
+
+## 7. 加一个依赖的标准动作
 
 1. 改 `sandbox/image/Dockerfile`（apt 段或 pip 段）；
 2. 更新本文件的清单（第 2 节）；

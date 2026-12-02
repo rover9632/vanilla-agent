@@ -432,14 +432,20 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
     from app.tools.builtin import (
         BUILTIN_TOOL_SPECS,
         FS_TOOL_SPECS,
+        NET_TOOL_SPECS,
         SEARCH_TOOL_SPECS,
         SHELL_TOOL_SPECS,
     )
 
     names = [spec.name for spec in BUILTIN_TOOL_SPECS]
-    assert len(names) == len(set(names)) == 9
+    assert len(names) == len(set(names)) == 10
     assert set(names) <= BUILTIN_TOOL_NAMES
-    assert BUILTIN_TOOL_SPECS == (*FS_TOOL_SPECS, *SEARCH_TOOL_SPECS, *SHELL_TOOL_SPECS)
+    assert BUILTIN_TOOL_SPECS == (
+        *FS_TOOL_SPECS,
+        *SEARCH_TOOL_SPECS,
+        *SHELL_TOOL_SPECS,
+        *NET_TOOL_SPECS,
+    )
 
 
 def test_capabilities_table_agrees_for_every_spec_landed_so_far() -> None:
@@ -455,10 +461,10 @@ def test_capabilities_table_agrees_for_every_spec_landed_so_far() -> None:
 async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools() -> (
     None
 ):
-    """All nine are implemented now, so what a run may call is decided by
+    """All ten M6 tools are implemented now, so what a run may call is decided by
     ``tools.yaml`` alone: the four write tools stay off (T1.5), everything else is
-    on — including ``bash``, which is exactly why M7's approval path is
-    load-bearing rather than decorative."""
+    on — including ``bash`` and the host-side ``http_fetch``, which is exactly why
+    M7's approval path is load-bearing rather than decorative."""
     from app.tools.builtin import BUILTIN_TOOL_SPECS
     from app.tools.registry import ToolRegistry
 
@@ -473,17 +479,25 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
         )
     )
     registry = ToolRegistry.build(snapshot, list(BUILTIN_TOOL_SPECS))
-    assert registry.names == ("bash", "glob", "grep", "list_dir", "read_file")
+    assert registry.names == (
+        "bash",
+        "glob",
+        "grep",
+        "http_fetch",
+        "list_dir",
+        "read_file",
+    )
     assert registry.unimplemented == ()
     # The one finding left is the aggregate "enabled but nobody implements it yet",
-    # which now names only the tools still owed by T6.7 and M8–M10 — and must not
-    # name any of the nine this milestone landed.
+    # which now names only the tools still owed by M8–M10 — and must not name any
+    # of the ten landed by M6 (T6.7's http_fetch included, which is exactly why the
+    # shipped allowlist starts empty: enabled-but-denied is a config fact).
     assert len(registry.issues) == 1
     message = registry.issues[0].message
     assert "no implementation registered" in message
     for name in (spec.name for spec in BUILTIN_TOOL_SPECS):
         assert name not in message, name
-    assert "http_fetch" in message and "ask_user" in message
+    assert "ask_user" in message
 
 
 def test_a_truncated_traceback_still_folds() -> None:

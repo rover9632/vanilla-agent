@@ -79,5 +79,7 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
 - `registration.open: true`：公网监听时 config-check 会报 error（§8.11），
   部署者必须显式处置；
 - 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）关闭；
-- `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；
+- `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；它是
+  host 侧工具，这份 allowlist 与容器网络档互不覆盖——"allowlist 存在"不等于
+  "出网受控"（不对称的成文与取证见 `docs/sandbox.md` 第 6 节）；
 - `policy.disallow_bypass: true` 且 `allowed_modes` 不含 bypass。

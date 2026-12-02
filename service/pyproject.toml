@@ -13,19 +13,22 @@ dependencies = [
     "pydantic-settings>=2.16.3",
     "pyyaml>=6.0.3",
     "mcp>=2.3.0",
+    # The host-side `http_fetch` tool (T6.7, docs/plan.md) imports httpx directly,
+    # so it is a declared runtime dependency rather than a transitive accident of
+    # `mcp`. starlette's TestClient rides on the same library — that is why the
+    # dev group no longer names it.
+    "httpx>=0.27",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8",
-    # starlette's TestClient is built on httpx — required for tests, not a transitive accident.
-    "httpx>=0.27",
     # openai 3.51's transport is the *renamed fork* httpx2, not the httpx our
     # web stack uses: two HTTP client libraries coexist in this venv. The T4.2
     # client seam (docs/plan.md) injects an `AsyncOpenAI(http_client=...)` built
     # on httpx2's MockTransport so recorded SSE fixtures run through the SDK's
     # real parsing path — so the fork is a test dependency, not an accident.
-    # T6.7's host-side `http_fetch` keeps using plain httpx.
+    # `http_fetch` (T6.7) is the runtime httpx consumer; this fork is tests-only.
     "httpx2>=2.16.2",
     "ruff>=0.17.6",
     # Static type-check gate (docs/plan.md §10). Replaced mypy: the editor-side
