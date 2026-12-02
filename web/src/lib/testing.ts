@@ -1,21 +1,31 @@
 /**
- * Test-only builders for the wire shapes (`Event`, SSE frames).
+ * Test-only builders for the wire shapes (`Event`, SSE frames) and the transcript's inputs
+ * (`MessageView`, the reducer's `RunUi`/`BubbleUi`).
  *
  * Not imported by any page: this file exists so a fixture is spelled once and a test
  * states only what it is testing. The defaults mirror what the producers emit —
  * `app/agent/events.py` for the envelope, `app/agent/sse.py`'s `encode_event` for a
- * frame — so a test that passes here is passing against a realistic line.
+ * frame, `app/agent/loop.py`'s `_persist_*` for a message row — so a test that passes here
+ * is passing against a realistic line.
  */
 
-import type { Event, EventType } from "@/types/generated/api";
+import type { BubbleUi, RunUi, ToolCallUi } from "@/lib/reduce";
+import type {
+  Event,
+  EventType,
+  MessagePartView,
+  MessageView,
+} from "@/types/generated/api";
 
 let seqClock = 0;
 let cursorClock = 0;
+let messageClock = 0;
 
 /** Reset the id clocks so one test cannot inherit another's numbering. */
 export function resetClocks(): void {
   seqClock = 0;
   cursorClock = 0;
+  messageClock = 0;
 }
 
 export interface EventInit {
@@ -142,4 +152,108 @@ export function fakeSleep(): {
     if (signal.aborted) throw new Error("aborted");
   };
   return { sleep, delays };
+}
+
+// —— transcript inputs ————————————————————————————————————————————————————————
+
+/** One `message_part`. Payload keys are the ones `app/agent/loop.py` writes: `{text}` for
+ *  text/thinking, `{id, name, arguments}` for a call, `{call_id, name, content, ok}` for a
+ *  result — a fixture that renames them tests a shape the service never emits. */
+export function makePart(
+  type: MessagePartView["type"],
+  payload: Record<string, unknown> = {},
+): MessagePartView {
+  return { type, payload, artifact_id: null };
+}
+
+export interface MessageInit {
+  role: MessageView["role"];
+  parts: MessagePartView[];
+  /** `null` is a real case: the row a losing idempotent race left behind. */
+  runId?: string | null;
+  id?: string;
+  seq?: number;
+  clientMsgId?: string | null;
+}
+
+export function makeMessage(init: MessageInit): MessageView {
+  messageClock += 1;
+  return {
+    id: init.id ?? `msg-${messageClock}`,
+    seq: init.seq ?? messageClock,
+    role: init.role,
+    run_id: init.runId ?? null,
+    client_msg_id: init.clientMsgId ?? null,
+    created_at: new Date(0).toISOString(),
+    parts: init.parts,
+  };
+}
+
+/** A row whose whole content is one text part, which is every user row there is. */
+export function makeTextMessage(
+  role: MessageView["role"],
+  text: string,
+  init: { runId?: string | null; id?: string } = {},
+): MessageView {
+  return makeMessage({
+    role,
+    parts: [makePart("text", { text })],
+    runId: init.runId,
+    id: init.id,
+  });
+}
+
+/** A tool call as the fold holds it: args are text, the result is a bounded preview. */
+export function makeToolCallUi(init: Partial<ToolCallUi> = {}): ToolCallUi {
+  return {
+    index: 0,
+    callId: "call_a",
+    name: "read_file",
+    args: '{"path": "notes/a.txt"}',
+    status: "completed",
+    resultChars: null,
+    code: null,
+    preview: null,
+    artifactId: null,
+    ...init,
+  };
+}
+
+export function makeBubbleUi(init: Partial<BubbleUi> = {}): BubbleUi {
+  return {
+    key: "run-1:1",
+    runId: "run-1",
+    seq: 1,
+    turn: 1,
+    model: "gpt-x",
+    text: "",
+    thinking: "",
+    toolCalls: [],
+    status: "completed",
+    messageId: null,
+    stopReason: null,
+    abortedReason: null,
+    implicit: false,
+    ...init,
+  };
+}
+
+/** A run with `bubbles` and nothing else interesting; override any field per test. */
+export function makeRunUi(init: Partial<RunUi> = {}): RunUi {
+  return {
+    runId: "run-1",
+    status: "completed",
+    model: "gpt-x",
+    lastSeq: 1,
+    lastCursor: 1,
+    gap: false,
+    sawRunStarted: true,
+    bubbles: [makeBubbleUi()],
+    usage: null,
+    terminal: null,
+    error: null,
+    notes: [],
+    ignored: {},
+    ...init,
+  };
 }

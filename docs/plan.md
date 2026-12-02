@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**43 / 81 TODO 完成**（r3.50）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**M6 收官（T6.1–T6.8 全部 ✅）**。下一项：**T7.1**（权限引擎的规则装载与 `permissions.yaml` 收口，含 §13.2 遗留的两处 `default_mode` 双写）。十个内置工具已实现并**接进 loop**：`make dev FAKE_PROVIDER=1` 第一回合就会调一次 `read_file`，前端出现工具卡片（参数增量 + 结果预览 + 失败码）。
+> 当前进度：**44 / 82 TODO 完成**（r3.51）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**M6 收官（T6.1–T6.9 全部 ✅）**。下一项：**T7.1**（权限引擎的规则装载与 `permissions.yaml` 收口，含 §13.2 遗留的两处 `default_mode` 双写）。十个内置工具已实现并**接进 loop**：`make dev FAKE_PROVIDER=1` 第一回合就会调一次 `read_file`，前端出现工具卡片（参数增量 + 结果预览 + 失败码）。T6.9 把前端呈现收敛成**一次用户输入一张卡**（卡内 `process` 折叠区按时间序放每轮思考 / 中间文本 / 单次工具调用一行），流式与刷新后的历史渲染同一张卡。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -743,6 +743,7 @@ SSE 细节：
 | T6.6 | `builtin/search.py`(glob/grep 沙箱内 fd/rg，输出限量) + `builtin/shell.py`(bash：默认 ask、cwd 持久、env 净化、硬超时)。**默认 `none` 档下必须把网络类失败翻译成人话**：捕获 `ENETUNREACH`/`EHOSTUNREACH`/`EAI_AGAIN`/DNS 解析失败，在 tool result 里明确"沙箱无网络（`network_mode: none`）；需要网络请改 `config/settings.yaml` 并 `kill -HUP <pid>`"，而不是把裸 traceback 丢给模型让它瞎猜下一步 | FakeSandbox argv 断言 + docker e2e：`git status` 类命令；**网络失败翻译用例**：默认档下容器内 `python -c "urllib.request.urlopen('https://example.com')"` → tool result 含上述指引且不含裸 traceback | ✅ |
 | T6.7 | `builtin/net.py`：`http_fetch`（host 侧、SSRF 校验、**域名 allowlist 来自 `tools.yaml`**、大小/重定向/超时、HTML→文本粗提取）。注意这是 **host 侧**工具，其 allowlist 是沙箱网络放开后我们仅剩的应用层控制点；`settings.sandbox.network_mode=per_user_bridge` 时容器内 `curl` 不受此 allowlist 约束（只能靠 §8.4 的部署前提兜底），这个不对称要写进 `docs/`（不能让文档暗示"http_fetch 有 allowlist ⇒ 出网受控"） | 单测：私有地址/元数据 IP/非 http scheme/allowlist 外域名被拒；本地 fixture 正常抓取；docker e2e：容器内可直连白名单外主机（记录为**已知不对称**，非缺陷） | ✅ |
 | T6.8 | loop 接入 tools：`TOOL_CALL_*` 事件（args 增量→完成→结果）、tool message 回灌、失败分类（`ToolOutcome.status`/`code` + `tool_call.*` 载荷类型化并进 `make gen-ts`）；装配注入 `BUILTIN_TOOL_SPECS`（`ToolRegistries` 每代一次）+ `ToolDispatcher` 每 run 一个 + `DockerSandbox` 生命周期（boot 探测/reconcile/housekeeping、reload 改限额）；`/capabilities` 改由 spec 派生（删 `TOOL_METADATA`）；`config-check` 加 registry 交叉核对；顺带定位并修掉 Q11（§13.2 第 11 条） | e2e：ScriptedModelClient 发一次 `read_file` → 前端出现工具卡片与结果 | ✅ |
+| T6.9 | 前端对话呈现收敛（纯展示层，不动 service/SSE/类型生成）：新增 `web/src/lib/transcript.ts` 折叠"行 + bubble → 卡片"，① 一次工具调用合成一张卡（按 `tool_call.payload.id` ↔ `tool_result.payload.call_id` 配对，历史里独立的 `role='tool'` 行不再自成一行，角色词前置成 `tool: <name>  <state>`）；② **一次用户输入 = 一张卡**（按 `message.run_id` 合并同一 run 的多个 assistant/tool 行与在飞 bubble；user 行强制断卡 —— `assembly.py` 给 user 行也打了同一个 `run_id`），卡内 `process` 折叠区按时间序放每轮 thinking / 中间文本 / 工具行，主体只留最终回答；③ run 终局结论只在卡头出现一次（重取历史后不再丢失）。流式展开、结束后全成功收起、有失败保持展开 | 纯函数单测（配对、分组、去重、孤儿结果、live/history **深度等价**）+ markup 用例；`make web-test`、`npm run build` | ✅ |
 
 ### M7 权限引擎（读配置，不写配置）
 

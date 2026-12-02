@@ -26,8 +26,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { MessageRow, fromBubble, fromHistory } from "@/components/MessageRow";
+import { MessageRow } from "@/components/MessageRow";
 import { setActiveThread } from "@/lib/activeThread";
+import { buildTranscript } from "@/lib/transcript";
 import { useChat } from "@/lib/useChat";
 import { useSession } from "@/lib/useSession";
 
@@ -59,22 +60,14 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
     }
   }, [threadId, chat.thread, router]);
 
-  const rows = useMemo(() => {
-    const persisted = new Set(chat.messages.map((message) => message.id));
-    const history = chat.messages.map(fromHistory);
-    const live = chat.liveRuns.flatMap((run) => {
-      const shown = run.bubbles.filter(
-        // The reducer reports the row id the moment the loop persisted it, so "already on
-        // screen" is an exact test rather than a guess about timing.
-        (bubble) =>
-          bubble.messageId === null || !persisted.has(bubble.messageId),
-      );
-      return shown.map((bubble, index) =>
-        fromBubble(run, bubble, index === shown.length - 1),
-      );
-    });
-    return [...history, ...live];
-  }, [chat.messages, chat.liveRuns]);
+  // One card per user input, not one per persisted row: `buildTranscript` groups a run's
+  // assistant/tool rows (and the live bubbles of the same run) into a single card and joins
+  // each tool call with the answer stored on its own `role='tool'` row, so the transcript
+  // does not re-flow when the terminal frame refetches history.
+  const rows = useMemo(
+    () => buildTranscript(chat.messages, chat.liveRuns),
+    [chat.messages, chat.liveRuns],
+  );
 
   // Auto-scroll to the newest content. `rows` changes on every streamed delta (the
   // last bubble's text grows) and on every persisted row, so following it is what
@@ -183,7 +176,7 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
             <ul className="flex flex-col gap-3">
               {rows.map((row) => (
                 <li key={row.key}>
-                  <MessageRow message={row} />
+                  <MessageRow item={row} />
                 </li>
               ))}
             </ul>

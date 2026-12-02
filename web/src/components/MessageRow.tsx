@@ -1,276 +1,38 @@
 import { Markdown } from "@/components/Markdown";
-import type { BubbleUi, RunUi } from "@/lib/reduce";
-import type { MessagePartView, MessageView } from "@/types/generated/api";
+import type {
+  PlainItem,
+  RenderedTool,
+  RenderedTurn,
+  TranscriptItem,
+  TurnItem,
+} from "@/lib/transcript";
+import type { ToolState } from "@/lib/transcript";
 
 /**
- * The one row shape the transcript renders, and the two normalizers that produce it.
+ * The transcript's two row shapes, and the markup only (T6.9).
  *
- * Why a common shape instead of two components: a message arrives either as a persisted
- * history row (`MessageView`, from `GET /threads/{id}/messages`) or as a live bubble (from
- * the event fold). They describe the same fact with different vocabulary — the row has
- * `parts`, the bubble has accumulated strings — and rendering them with two code paths is
- * how a frontend ends up showing the same answer two ways depending on whether the user was
- * watching when it was written. Normalizing here makes the *stream* the interesting case and
- * history the boring one, which is the direction the design wants.
+ * Why the normalizing lives in `lib/transcript.ts` and not here: a message arrives either
+ * as a persisted history row (`MessageView`, from `GET /threads/{id}/messages`) or as a
+ * live bubble (from the event fold), and joining a tool call to its answer and grouping a
+ * run's turns are rules, not layout. As rules they belong beside the reducer's rules —
+ * testable without a DOM, since this project renders in tests through `react-dom/server`
+ * and asserts on the markup string.
  *
- * Assistant text renders through `Markdown` (T5.5), user text does not: the model is the
- * markdown author of this conversation, and echoing a user's paste back through a parser
- * can promote their `# comment` line to a heading. There is still no
- * `dangerouslySetInnerHTML` in this file, and now no route to it — `react-markdown` drops
- * raw HTML unless `rehype-raw` is added, which it deliberately is not.
+ * Two shapes:
+ *
+ *   - **user / system** → a plain row. The user's own text is right-aligned, capped at 2/3
+ *     width, and never run through markdown: the model is the markdown author of this
+ *     conversation, and echoing a user's paste back through a parser can promote their
+ *     `# comment` line to a heading.
+ *   - **one assistant turn-group** → a card holding the whole reply to one input: a
+ *     collapsible `process` region (thinking, intermediate text, one line per tool call) and
+ *     the final answer in the card body.
+ *
+ * There is still no `dangerouslySetInnerHTML` in this file, and no route to it —
+ * `react-markdown` drops raw HTML unless `rehype-raw` is added, which it deliberately is not.
  */
 
-/** The states a tool card can show. `streaming` is the fold's own state (no terminal
- *  frame yet); the rest are the wire's `tool_call.*` payload `status`, which is why
- *  `denied` and `cancelled` are separate from `failed` rather than collapsed into it: a
- *  rule that stopped a call and a call that broke are different things to tell a user,
- *  and both arrive on the same event type. */
-export type ToolState =
-  "streaming" | "completed" | "failed" | "denied" | "cancelled";
-
-export interface RenderedTool {
-  /** The tool name, or a placeholder when the stream never carried one (a card
-   *  reconstructed from argument fragments below our resume cursor — reducer rule 3). */
-  label: string;
-  state: ToolState;
-  /** The arguments as JSON **text**, never parsed: a partial fragment is not a value, and
-   *  guessing at one here would mean the card and the model disagree about what was asked
-   *  for. */
-  args: string | null;
-  /** What it returned: the stream's bounded preview while the run is live, the persisted
-   *  part's content in history. `null` until either exists. */
-  result: string | null;
-  /** The whole result's length, when known — what makes a bounded `result` say so. */
-  chars: number | null;
-  /** Machine-readable reason for a non-success (`app.tools.base.ToolFailure`), shown next
-   *  to the state word so a `timeout` and a `sandbox_unavailable` are distinguishable
-   *  without reading prose. */
-  code: string | null;
-}
-
-export interface RenderedMessage {
-  key: string;
-  role: "user" | "assistant" | "tool" | "system";
-  text: string;
-  thinking: string;
-  tools: RenderedTool[];
-  /** A state word the row needs on screen: "interrupted", "failed: provider_error". */
-  note: string | null;
-  streaming: boolean;
-}
-
-export function fromHistory(message: MessageView): RenderedMessage {
-  const text: string[] = [];
-  const thinking: string[] = [];
-  const tools: RenderedTool[] = [];
-  for (const part of message.parts) {
-    appendPart(part, text, thinking, tools);
-  }
-  return {
-    key: message.id,
-    role: message.role,
-    text: text.join(""),
-    thinking: thinking.join("\n"),
-    tools,
-    note: null,
-    streaming: false,
-  };
-}
-
-function appendPart(
-  part: MessagePartView,
-  text: string[],
-  thinking: string[],
-  tools: RenderedTool[],
-): void {
-  // `payload` is `Record<string, unknown>` at the wire level (T5.3 left it open because the
-  // producers emit plain dicts), so every read here narrows rather than asserts. The keys
-  // are the ones `app/agent/loop.py` writes: `{text}` for text/thinking, `{id, name,
-  // arguments}` for a call, `{call_id, name, content, ok}` for a result.
-  const payload = part.payload;
-  const field = (key: string): string | null =>
-    typeof payload[key] === "string" ? (payload[key] as string) : null;
-
-  switch (part.type) {
-    case "text": {
-      const value = field("text");
-      if (value !== null) text.push(value);
-      return;
-    }
-    case "thinking": {
-      const value = field("text");
-      if (value !== null) thinking.push(value);
-      return;
-    }
-    case "tool_call": {
-      tools.push({
-        label: field("name") ?? "tool",
-        // History has no "in flight" state: a row exists, so the call ended. What it
-        // ended *as* comes from the matching `tool_result` part below, and until then
-        // "completed" is the honest default for a row the run managed to persist.
-        state: "completed",
-        args: field("arguments"),
-        result: null,
-        chars: null,
-        code: null,
-      });
-      return;
-    }
-    case "tool_result": {
-      const ok = payload["ok"];
-      const content = field("content");
-      tools.push({
-        label: field("name") ?? "tool result",
-        state: ok === false ? "failed" : "completed",
-        args: null,
-        result: content,
-        chars: content === null ? null : content.length,
-        // Not in the stored payload: the classification is the *event's* job (T6.8), and
-        // the row that keeps it is `tool_call` — read by the trace view (T10.4), not by a
-        // chat transcript that already shows the sentence.
-        code: null,
-      });
-      return;
-    }
-    default:
-      // image / file: attachments are rejected before M6 (§7's 422), so a row carrying one
-      // is from a future milestone. Ignoring it is better than rendering `undefined`.
-      return;
-  }
-}
-
-export function fromBubble(
-  run: RunUi,
-  bubble: BubbleUi,
-  isLast: boolean,
-): RenderedMessage {
-  const streaming = bubble.status === "open";
-  return {
-    key: bubble.key,
-    role: "assistant",
-    text: bubble.text,
-    thinking: bubble.thinking,
-    tools: bubble.toolCalls.map((call) => ({
-      label: call.name ?? "tool",
-      state: call.status,
-      args: call.args === "" ? null : call.args,
-      result: call.preview,
-      chars: call.resultChars,
-      code: call.code,
-    })),
-    note: noteFor(run, bubble, isLast),
-    streaming,
-  };
-}
-
-/**
- * The note is the reducer's judgement, not a string invented here.
- *
- * `abortedReason` is either a §4 error code (`provider_error`, `max_turns_exceeded`, …) or
- * the run's terminal status, and an `implicit` bubble is one whose `message.started` frame
- * was above our resume cursor — a partial view, worth saying so.
- *
- * The run-level outcome ("cancelled", "failed: provider_error") is annotated on the **last**
- * bubble only: a multi-turn run that stopped mid-way has three complete answers and one
- * outcome, and repeating the outcome under each reads like three failures.
- */
-function noteFor(run: RunUi, bubble: BubbleUi, isLast: boolean): string | null {
-  if (bubble.status === "aborted") {
-    const reason =
-      bubble.abortedReason ?? run.terminal?.errorCode ?? run.status;
-    return `interrupted (${reason})`;
-  }
-  if (bubble.implicit) return "partial view since reload";
-  if (!isLast || run.terminal === null || run.status === "completed")
-    return null;
-  const code = run.error?.code ?? run.terminal.errorCode ?? "";
-  // "cancelled" rather than "cancelled: cancelled" — the code repeats the status whenever
-  // the cancellation was requested rather than caused, and saying it twice is noise.
-  return code === "" || code === run.status
-    ? run.status
-    : `${run.status}: ${code}`;
-}
-
-export function MessageRow({ message }: { message: RenderedMessage }) {
-  // Two shapes, by role (the sidebar owns the "who am I talking to / what thread"
-  // chrome now, so rows carry no you/assistant label — the alignment says it):
-  //
-  //   - user → a right-aligned bubble capped at 2/3 width, like every chat app. The
-  //     cap is what keeps a long paste from spanning the whole column while still
-  //     reading as "the thing I said".
-  //   - everything else (assistant, and the rare system/tool row) → full width, left.
-  //     assistant renders markdown; system/tool keep a role label + plain text.
-  if (message.role === "user") {
-    return (
-      <div className="flex justify-end">
-        <article className="max-w-[66%] rounded-lg bg-stone-200/70 px-4 py-2.5">
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-            {message.text}
-            {message.streaming ? (
-              <span className="ml-0.5 animate-pulse">▍</span>
-            ) : null}
-          </p>
-        </article>
-      </div>
-    );
-  }
-
-  const showLabel = message.role !== "assistant";
-  return (
-    <article className="rounded-lg border border-stone-200 bg-white px-4 py-3">
-      {showLabel || message.note !== null ? (
-        <header className="mb-1 flex items-baseline gap-2">
-          {showLabel ? (
-            <span className="text-xs font-medium uppercase tracking-wide text-stone-500">
-              {message.role}
-            </span>
-          ) : null}
-          {message.note !== null ? (
-            <span className="text-xs text-amber-700">{message.note}</span>
-          ) : null}
-        </header>
-      ) : null}
-
-      {message.thinking !== "" ? (
-        <details className="mb-2 text-xs text-stone-500">
-          <summary className="cursor-pointer">thinking</summary>
-          <pre className="mt-1 whitespace-pre-wrap font-sans">
-            {message.thinking}
-          </pre>
-        </details>
-      ) : null}
-
-      {message.tools.length > 0 ? (
-        <ul className="mb-2 flex flex-col gap-1">
-          {message.tools.map((tool, index) => (
-            <li
-              key={`${message.key}:tool:${index}`}
-              className="rounded border border-stone-200 bg-stone-50 px-2 py-1 text-xs"
-            >
-              <ToolCard tool={tool} />
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
-      {message.role === "assistant" ? (
-        <div>
-          <Markdown text={message.text} />
-          {message.streaming ? (
-            <span className="animate-pulse text-stone-400">▍</span>
-          ) : null}
-        </div>
-      ) : (
-        <p className="whitespace-pre-wrap text-sm leading-relaxed">
-          {message.text}
-          {message.streaming ? (
-            <span className="ml-0.5 animate-pulse">▍</span>
-          ) : null}
-        </p>
-      )}
-    </article>
-  );
-}
+export type { ToolState, RenderedTool } from "@/lib/transcript";
 
 /** The state word a card shows. `code` rides along because "failed" alone does not
  *  distinguish a timeout from a deployment with no sandbox, and reading the tool's own
@@ -283,11 +45,231 @@ const STATE_WORDS: Record<ToolState, string> = {
   cancelled: "cancelled",
 };
 
+/** "1 tool call" / "4 tool calls": the region names its contents, so it has to count them
+ *  in the same number. */
+function plural(count: number, noun: string): string {
+  return count === 1 ? `1 ${noun}` : `${count} ${noun}s`;
+}
+
+export function MessageRow({ item }: { item: TranscriptItem }) {
+  return item.kind === "plain" ? (
+    <PlainRow item={item} />
+  ) : (
+    <TurnCard item={item} />
+  );
+}
+
+function PlainRow({ item }: { item: PlainItem }) {
+  // The sidebar owns "who am I talking to / what thread", so a user row carries no "you"
+  // label — the alignment says it. A system row keeps its label: it is not the reader's own
+  // words, and nothing about its position claims otherwise.
+  if (item.role === "user") {
+    return (
+      <div className="flex justify-end">
+        <article className="max-w-[66%] rounded-lg bg-stone-200/70 px-4 py-2.5">
+          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+            {item.text}
+            {item.streaming ? (
+              <span className="ml-0.5 animate-pulse">▍</span>
+            ) : null}
+          </p>
+        </article>
+      </div>
+    );
+  }
+  return (
+    <article className="rounded-lg border border-stone-200 bg-white px-4 py-3">
+      {item.note !== null ? (
+        <header className="mb-1 text-xs text-amber-700">{item.note}</header>
+      ) : null}
+      <p className="whitespace-pre-wrap text-sm leading-relaxed">{item.text}</p>
+    </article>
+  );
+}
+
+/**
+ * One card = one user input's whole reply.
+ *
+ * The answer is the last turn that has text; everything before it — every earlier turn's
+ * thinking, text, and tool calls, plus the answer turn's own thinking and calls — is
+ * process. That split is what keeps a three-turn tool run readable: the reader asked a
+ * question and gets an answer, and the work is one click away rather than three cards deep.
+ */
+function TurnCard({ item }: { item: TurnItem }) {
+  const turns = item.turns;
+  const answer = answerTurn(turns);
+  const toolCount = turns.reduce((total, turn) => total + turn.tools.length, 0);
+  const hasProcess = turns.some(
+    (turn) =>
+      turn.thinking !== "" ||
+      turn.tools.length > 0 ||
+      (turn !== answer && turn.text !== ""),
+  );
+  // A region earns its summary line only when there is more than one thing to summarize.
+  // A card whose whole process is one thinking block gets that block directly: wrapping a
+  // collapse inside a collapse reads as "process · 1 turns · 0 tool calls" over the same
+  // `thinking` the pre-T6.9 row already showed, which is chrome describing chrome.
+  const regioned = hasProcess && (turns.length > 1 || toolCount > 0);
+
+  if (!hasProcess && answer === null) {
+    // Nothing to show: an empty row the loop persisted (or an aborted turn with no text).
+    // The card's note, when there is one, is still worth a line — but not a frame around
+    // nothing, which reads as a broken message rather than an empty one.
+    return item.note === null ? null : (
+      <article className="rounded-lg border border-stone-200 bg-white px-4 py-3">
+        <header className="text-xs text-amber-700">{item.note}</header>
+      </article>
+    );
+  }
+
+  return (
+    <article className="rounded-lg border border-stone-200 bg-white px-4 py-3">
+      {item.note !== null ? (
+        <header className="mb-1 text-xs text-amber-700">{item.note}</header>
+      ) : null}
+
+      {regioned ? (
+        <ProcessRegion
+          item={item}
+          answer={answer}
+          toolCount={toolCount}
+          multiTurn={turns.length > 1}
+        />
+      ) : hasProcess ? (
+        <TurnProcess turn={turns[0]} isAnswer multiTurn={false} />
+      ) : null}
+
+      {answer !== null ? (
+        <div>
+          <Markdown text={answer.text} />
+          {answer.streaming ? (
+            <span className="animate-pulse text-stone-400">▍</span>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
+/**
+ * The turn whose text is the card's answer: the last one that said anything.
+ *
+ * Not simply "the last turn", because a run is mid-flight more often than it is finished:
+ * turn 1 has text and a tool call, turn 2 has opened and streamed only thinking so far.
+ * Taking the last *spoken* turn keeps that sentence in the body while the next one is
+ * written, instead of blanking the answer area every time a turn closes. When turn 2 does
+ * say something, it takes the slot and turn 1's line moves into the process region — one
+ * swap, in the direction the reader is already expecting.
+ */
+function answerTurn(turns: RenderedTurn[]): RenderedTurn | null {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    if (turns[i].text !== "") return turns[i];
+  }
+  return null;
+}
+
+function ProcessRegion({
+  item,
+  answer,
+  toolCount,
+  multiTurn,
+}: {
+  item: TurnItem;
+  answer: RenderedTurn | null;
+  toolCount: number;
+  multiTurn: boolean;
+}) {
+  // Open while the run is working and while anything went wrong, shut when it is over and
+  // clean: watching the tools fire is the point of a live transcript, and reading why a call
+  // was refused should not take a click. Nothing is withheld either way — only ordered.
+  //
+  // `open` is derived, so a reader who collapses the region mid-stream gets it reopened by
+  // the next delta. That is the cost of "close when it is done" being a rule instead of a
+  // click; the one-line change is to seed `useState` from this value and let the browser own
+  // it afterwards.
+  const open =
+    item.streaming ||
+    item.note !== null ||
+    item.turns.some(
+      (turn) =>
+        turn.note !== null ||
+        turn.tools.some((tool) => tool.state !== "completed"),
+    );
+  return (
+    <details open={open} className="mb-2 text-xs text-stone-500">
+      <summary className="cursor-pointer">
+        process · {plural(item.turns.length, "turn")} ·{" "}
+        {plural(toolCount, "tool call")}
+      </summary>
+      <div className="mt-1.5 flex flex-col gap-1.5 border-l border-stone-200 pl-3">
+        {item.turns.map((turn) => (
+          <TurnProcess
+            key={turn.key}
+            turn={turn}
+            isAnswer={turn === answer}
+            multiTurn={multiTurn}
+          />
+        ))}
+      </div>
+    </details>
+  );
+}
+
+/** One turn's contribution to the process region, in the order it happened. */
+function TurnProcess({
+  turn,
+  isAnswer,
+  multiTurn,
+}: {
+  turn: RenderedTurn;
+  isAnswer: boolean;
+  multiTurn: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-1.5">
+      {turn.note !== null ? (
+        <p className="text-xs text-amber-700">{turn.note}</p>
+      ) : null}
+
+      {turn.thinking !== "" ? (
+        <details className="text-xs text-stone-500">
+          <summary className="cursor-pointer">
+            {multiTurn ? `thinking · turn ${turn.turn}` : "thinking"}
+          </summary>
+          <pre className="mt-1 whitespace-pre-wrap font-sans">
+            {turn.thinking}
+          </pre>
+        </details>
+      ) : null}
+
+      {/* The model's own lead-in to a tool call stays readable but recedes: it is the same
+          kind of text as the answer, and rendering it at answer weight is what made a
+          multi-turn run read as several unrelated messages. */}
+      {!isAnswer && turn.text !== "" ? (
+        <div className="text-stone-600">
+          <Markdown text={turn.text} />
+        </div>
+      ) : null}
+
+      {turn.tools.length > 0 ? (
+        <ul className="flex flex-col gap-1">
+          {turn.tools.map((tool, index) => (
+            <li
+              key={`${turn.key}:tool:${index}`}
+              className="rounded border border-stone-200 bg-stone-50 px-2 py-1 text-xs"
+            >
+              <ToolCard tool={tool} />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 function ToolCard({ tool }: { tool: RenderedTool }) {
-  // Open when the call did not succeed, collapsed when it did: an unexplained refusal is
-  // what a user needs without clicking, while a row of successful `read_file` cards should
-  // not turn the transcript into a wall of output. Nothing is withheld either way — only
-  // ordered — since both bodies are one click away.
+  // One line per call, start to finish (T6.9): the role rides in front of the name, so the
+  // persisted `role='tool'` row needs no row of its own to be legible.
   const open = tool.state !== "completed";
   const bounded =
     tool.chars !== null &&
@@ -296,8 +278,11 @@ function ToolCard({ tool }: { tool: RenderedTool }) {
   return (
     <details open={open}>
       <summary className="flex cursor-pointer items-baseline gap-2">
-        <span className="font-mono font-medium text-stone-700">
-          {tool.label}
+        <span>
+          <span className="text-stone-400">tool:</span>{" "}
+          <span className="font-mono font-medium text-stone-700">
+            {tool.label}
+          </span>
         </span>
         <span
           className={

@@ -1,177 +1,239 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { MessageRow, fromBubble, fromHistory } from "@/components/MessageRow";
+import { MessageRow } from "@/components/MessageRow";
+import { buildTranscript } from "@/lib/transcript";
+import {
+  makeBubbleUi,
+  makeMessage,
+  makePart,
+  makeRunUi,
+  makeTextMessage,
+  makeToolCallUi,
+} from "@/lib/testing";
+import type { TranscriptItem } from "@/lib/transcript";
 import type { MessageView } from "@/types/generated/api";
-import type { BubbleUi, RunUi } from "@/lib/reduce";
 
 /**
- * Layout contract for transcript rows (T5.5 UI pass): the row itself carries no
- * "you"/"assistant" label (the sidebar owns identity), user messages are a right-aligned
- * bubble capped below full column width, and the rare system/tool row keeps its label.
- * Asserted on static markup — alignment is a class, not a computed style, so the string
- * is the right place to pin it (no jsdom).
+ * The transcript's markup contract (T5.5's row shapes, T6.9's merged card).
+ *
+ * What the grouping rules *mean* on screen — the data itself is pinned in
+ * `lib/transcript.test.ts`: a user row is a right-aligned bubble with no label, an assistant
+ * turn-group is one card whose body is the final answer and whose collapsed `process` region
+ * holds the thinking and one line per tool call, and a tool line says `tool: <name>` because
+ * the persisted `role='tool'` row no longer gets a row of its own.
+ *
+ * Asserted on static markup — alignment and open/closed are classes and attributes, not
+ * computed style, so the string is the right place to pin them (no jsdom).
  */
 
-function historyMessage(role: MessageView["role"], text: string): MessageView {
-  return {
-    id: `m-${role}`,
-    seq: 1,
-    role,
-    run_id: null,
-    client_msg_id: null,
-    created_at: "2026-01-01T00:00:00+00:00",
-    parts: [{ type: "text", payload: { text }, artifact_id: null }],
-  };
+function render(item: TranscriptItem): string {
+  return renderToStaticMarkup(<MessageRow item={item} />);
 }
 
-function makeRun(partial: Partial<RunUi> = {}): RunUi {
-  const bubble: BubbleUi = {
-    key: "run-1:1",
-    runId: "run-1",
-    seq: 1,
-    turn: 1,
-    model: "gpt-x",
-    text: "answer body",
-    thinking: "",
-    toolCalls: [],
-    status: "completed",
-    messageId: null,
-    stopReason: null,
-    abortedReason: null,
-    implicit: false,
-  };
-  return {
-    runId: "run-1",
-    status: "completed",
-    model: "gpt-x",
-    lastSeq: 1,
-    lastCursor: 1,
-    gap: false,
-    sawRunStarted: true,
-    bubbles: [bubble],
-    usage: null,
-    terminal: null,
-    error: null,
-    notes: [],
-    ignored: {},
-    ...partial,
-  };
+function historyItems(...messages: MessageView[]): TranscriptItem[] {
+  return buildTranscript(messages, []);
 }
 
-describe("MessageRow", () => {
+function cardOf(messages: MessageView[]): TranscriptItem {
+  const items = historyItems(...messages);
+  expect(items).toHaveLength(1);
+  return items[0];
+}
+
+/** One assistant row that called one tool and got one answer, as history stores it. */
+function callAndAnswer(ok = true): MessageView[] {
+  return [
+    makeMessage({
+      role: "assistant",
+      runId: "run-1",
+      id: "msg-a",
+      parts: [
+        makePart("thinking", { text: "let me look" }),
+        makePart("tool_call", {
+          id: "call_a",
+          name: "read_file",
+          arguments: '{"path": "notes/a.txt"}',
+        }),
+      ],
+    }),
+    makeMessage({
+      role: "tool",
+      runId: "run-1",
+      id: "msg-t",
+      parts: [
+        makePart("tool_result", {
+          call_id: "call_a",
+          name: "read_file",
+          content: ok ? "hello from the workspace" : "no such file",
+          ok,
+        }),
+      ],
+    }),
+    makeMessage({
+      role: "assistant",
+      runId: "run-1",
+      id: "msg-final",
+      parts: [makePart("text", { text: "It says hello." })],
+    }),
+  ];
+}
+
+describe("plain rows", () => {
   it("renders a user message right-aligned and width-capped, with no 'you' label", () => {
-    const html = renderToStaticMarkup(
-      <MessageRow
-        message={fromHistory(historyMessage("user", "my question"))}
-      />,
-    );
+    const html = render(cardOf([makeTextMessage("user", "my question")]));
     expect(html).toContain("justify-end");
     expect(html).toContain("max-w-[66%]");
     expect(html).toContain("my question");
-    // no role label at all
     expect(html).not.toMatch(/>\s*you\s*</i);
     expect(html).not.toMatch(/>\s*user\s*</i);
+    // The user's own text is never markdown: their `# comment` stays a comment.
+    expect(html).not.toContain("<h1>");
   });
 
-  it("renders an assistant message full-width, markdown, with no 'assistant' label", () => {
-    const html = renderToStaticMarkup(
-      <MessageRow
-        message={fromHistory(historyMessage("assistant", "# Head"))}
-      />,
-    );
-    expect(html).not.toContain("justify-end");
-    expect(html).toContain("<h1>Head</h1>");
-    expect(html).not.toMatch(/>\s*assistant\s*</i);
-  });
-
-  it("keeps the role label on a system row (unchanged) and does not right-align it", () => {
-    const html = renderToStaticMarkup(
-      <MessageRow
-        message={fromHistory(historyMessage("system", "a system note"))}
-      />,
-    );
+  it("keeps the role label on a system row and does not right-align it", () => {
+    const html = render(cardOf([makeTextMessage("system", "a system note")]));
     expect(html).toContain("system");
     expect(html).not.toContain("justify-end");
   });
+});
 
-  it("shows an assistant status note without a role label", () => {
-    const run = makeRun({
-      status: "failed",
-      terminal: {
-        type: "run.failed",
-        status: "failed",
-        turns: null,
-        messages: null,
-        totalTokens: null,
-        errorCode: "provider_error",
-        notes: [],
-      },
-    });
-    const rendered = fromBubble(run, run.bubbles[0], true);
-    expect(rendered.note).not.toBeNull();
-    const html = renderToStaticMarkup(<MessageRow message={rendered} />);
-    expect(html).toContain(rendered.note as string);
+describe("an answer with nothing behind it", () => {
+  it("is one card of markdown and no process region at all", () => {
+    const html = render(
+      cardOf([
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [makePart("text", { text: "# Head" })],
+        }),
+      ]),
+    );
+    expect(html).toContain("<h1>Head</h1>");
     expect(html).not.toMatch(/>\s*assistant\s*</i);
+    expect(html).not.toContain("process ·");
+    expect(html).not.toContain("justify-end");
+  });
+
+  it("collapses thinking into its own block, as it always did", () => {
+    const html = render(
+      cardOf([
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [
+            makePart("thinking", { text: "hmm" }),
+            makePart("text", { text: "yes" }),
+          ],
+        }),
+      ]),
+    );
+    expect(html).toContain("thinking");
+    expect(html).toContain("hmm");
+    expect(html).not.toContain("process ·");
   });
 });
 
-/**
- * The tool card (T6.8). What the row has to show, and why each piece is asserted here
- * rather than in the reducer: the reducer owns the fold (see reduce.test.ts), and this
- * owns the *sentence a user reads* — a refusal that renders as "failed", or a truncated
- * result that renders as if it were complete, are both bugs the fold cannot see.
- */
+describe("one card per user input (T6.9)", () => {
+  it("holds every turn of the run in a single card", () => {
+    const items = historyItems(
+      makeTextMessage("user", "read a.txt", { runId: "run-1" }),
+      ...callAndAnswer(),
+    );
+    // The user's own bubble is its own item; everything the run produced is one card.
+    expect(items).toHaveLength(2);
+    const html = render(items[1]);
+    expect(html).toContain("hello from the workspace");
+    expect(html).toContain("It says hello.");
+    expect(html).toContain("let me look");
+    expect(html).not.toContain("TOOL");
+  });
+
+  it("names the process region by what it contains, and keeps the answer outside it", () => {
+    const html = render(cardOf(callAndAnswer()));
+    expect(html).toContain("process · 2 turns · 1 tool call");
+    // One thinking block per turn, not one merged lump.
+    expect(html).toContain("thinking · turn 1");
+  });
+
+  it("is open while the run is working so the tools are visible, not promised", () => {
+    const run = makeRunUi({
+      status: "running",
+      terminal: null,
+      bubbles: [
+        makeBubbleUi({
+          status: "open",
+          text: "It says hello.",
+          toolCalls: [
+            makeToolCallUi({
+              status: "streaming",
+              preview: null,
+              resultChars: null,
+            }),
+          ],
+        }),
+      ],
+    });
+    const html = render(buildTranscript([], [run])[0]);
+    expect(html).toContain("running");
+    expect(html).toContain("<details open");
+  });
+
+  it("closes the process region once the run is over and everything worked", () => {
+    const html = render(cardOf(callAndAnswer(true)));
+    // Done and clean: the collapsed line still names the work, the answer is what shows.
+    expect(html).not.toContain("<details open");
+  });
+
+  it("leaves the process region open when a call went wrong", () => {
+    const html = render(cardOf(callAndAnswer(false)));
+    expect(html).toContain("<details open");
+    expect(html).toContain("no such file");
+  });
+});
+
 describe("tool cards", () => {
-  function bubbleWith(tool: BubbleUi["toolCalls"][number]): RunUi {
-    const run = makeRun();
-    return { ...run, bubbles: [{ ...run.bubbles[0], toolCalls: [tool] }] };
+  function liveTool(tool: Partial<ReturnType<typeof makeToolCallUi>>) {
+    const run = makeRunUi({
+      status: "running",
+      terminal: null,
+      bubbles: [makeBubbleUi({ toolCalls: [makeToolCallUi(tool)] })],
+    });
+    return render(buildTranscript([], [run])[0]);
   }
 
-  const base = {
-    index: 0,
-    callId: "call_a",
-    name: "read_file",
-    args: '{"path": "notes/a.txt"}',
-    resultChars: null,
-    code: null,
-    preview: null,
-    artifactId: null,
-  };
+  it("shows one line per call, from the role prefix through the result", () => {
+    const html = render(cardOf(callAndAnswer()));
+    // `tool: read_file  done` — the role word rides in front of the name so a single line
+    // carries what ran and how it ended.
+    expect(html).toContain("tool:");
+    expect(html).toContain("read_file");
+    expect(html).toContain("done");
+    // React escapes the quotes; the argument text is rendered verbatim, never parsed.
+    expect(html).toContain("&quot;path&quot;: &quot;notes/a.txt&quot;");
+    expect(html).toContain("hello from the workspace");
+  });
 
-  it("shows a completed call with its arguments and result, collapsed", () => {
-    const run = bubbleWith({
-      ...base,
+  it("shows arguments and result in the same card, collapsed when it worked", () => {
+    const html = liveTool({
       status: "completed",
       preview: "hello from the workspace",
       resultChars: 24,
     });
-    const html = renderToStaticMarkup(
-      <MessageRow message={fromBubble(run, run.bubbles[0], true)} />,
-    );
-    expect(html).toContain("read_file");
-    expect(html).toContain("done");
+    expect(html).toContain("arguments");
+    expect(html).toContain("result");
     expect(html).toContain("hello from the workspace");
-    // React escapes the quotes in the static markup; the argument text itself is
-    // rendered verbatim as text, never parsed or re-serialized.
-    expect(html).toContain("&quot;path&quot;: &quot;notes/a.txt&quot;");
-    // Collapsed: a row of successful calls must not become a wall of output. `open`
-    // absent (not `open="false"`) is what a browser needs to keep it shut.
     expect(html).not.toContain("<details open");
   });
 
   it("shows why a call did not run, with the code and the refusal open", () => {
-    const run = bubbleWith({
-      ...base,
+    const html = liveTool({
       name: "bash",
       status: "failed",
       code: "sandbox_unavailable",
       preview: "this build has no sandbox wired",
       resultChars: 29,
     });
-    const html = renderToStaticMarkup(
-      <MessageRow message={fromBubble(run, run.bubbles[0], true)} />,
-    );
     expect(html).toContain("bash");
     expect(html).toContain("failed");
     expect(html).toContain("sandbox_unavailable");
@@ -180,62 +242,60 @@ describe("tool cards", () => {
   });
 
   it("says denied rather than failed when a rule stopped the call", () => {
-    const run = bubbleWith({
-      ...base,
+    const html = liveTool({
       name: "write_file",
       status: "denied",
       code: "denied",
       preview: "tool write_file was not run",
       resultChars: 27,
     });
-    const html = renderToStaticMarkup(
-      <MessageRow message={fromBubble(run, run.bubbles[0], true)} />,
-    );
     expect(html).toContain("denied");
     expect(html).not.toContain(">failed<");
   });
 
   it("says how much of a long result it is showing", () => {
-    const run = bubbleWith({
-      ...base,
+    const html = liveTool({
       status: "completed",
       preview: "line 1",
       resultChars: 41902,
     });
-    const html = renderToStaticMarkup(
-      <MessageRow message={fromBubble(run, run.bubbles[0], true)} />,
-    );
     // 6 of 41,902: without the total, a bounded preview reads as the whole answer.
     expect(html).toContain("6 of 41902 characters");
   });
 
   it("renders a persisted tool result the same way as a live one", () => {
-    const message: MessageView = {
-      id: "m-tool",
-      seq: 2,
-      role: "tool",
-      run_id: "run-1",
-      client_msg_id: null,
-      created_at: "2026-01-01T00:00:00+00:00",
-      parts: [
-        {
-          type: "tool_result",
-          payload: {
-            call_id: "call_a",
-            name: "read_file",
-            content: "hello from history",
-            ok: true,
-          },
-          artifact_id: null,
-        },
+    // The equivalence that matters: two producers, one card, one sentence.
+    const history = render(cardOf(callAndAnswer()));
+    const run = makeRunUi({
+      status: "running",
+      terminal: null,
+      bubbles: [
+        makeBubbleUi({
+          thinking: "let me look",
+          toolCalls: [
+            makeToolCallUi({
+              preview: "hello from the workspace",
+              resultChars: 24,
+            }),
+          ],
+        }),
+        makeBubbleUi({ text: "It says hello." }),
       ],
-    };
-    const html = renderToStaticMarkup(
-      <MessageRow message={fromHistory(message)} />,
-    );
-    expect(html).toContain("hello from history");
-    expect(html).toContain("read_file");
-    // No bound line: history carries the whole result, so there is nothing to qualify.
-    expect(html).not.toContain("characters");
+    });
+    const live = render(buildTranscript([], [run])[0]);
+    for (const fragment of [
+      "tool:",
+      "read_file",
+      "done",
+      "hello from the workspace",
+      "It says hello.",
+      "process · 2 turns · 1 tool call",
+    ]) {
+      expect(history).toContain(fragment);
+      expect(live).toContain(fragment);
+    }
+    // No bound line either side: the stream's preview length equals the whole result here.
+    expect(history).not.toContain("characters");
+    expect(live).not.toContain("characters");
   });
 });

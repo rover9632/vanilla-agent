@@ -14,6 +14,7 @@
 
 > 只记**变更内容 + 落点**。决策理由与调查叙述属于会话/评审记录，不写进仓库。
 
+- **当前状态（2026-12-02，M6 追加一片）**：**T6.9 ✅**（前端对话呈现收敛：新增 `web/src/lib/transcript.ts` 把"持久行 + 在飞 bubble → 卡片"做成纯函数——一次工具调用按 `tool_call.id` ↔ `tool_result.call_id` 合成一张卡（历史里独立的 `role='tool'` 行不再自成一行，角色词前置成 `tool: <name>  <state>`），一次用户输入按 `run_id` 合成一张卡（user 行强制断卡），卡内 `process` 折叠区按时间序放每轮思考 / 中间文本 / 工具行、主体只留最终回答，run 终局结论只在卡头出现一次且重取历史后不再丢失。纯展示层，service / SSE 契约 / codegen 零改动，见 §2 与 `plan.md` r3.51 行）。下一项仍是 **T7.1**。
 - **当前状态（2026-12-02）**：**M6 收官**——**T6.8 ✅**（loop 接上 tools：`ToolOutcome.status`/`code` 失败分类 + `tool_call.*` 载荷类型化并进 codegen、`ToolRegistries`/`ToolDispatcher` 装配、`DockerSandbox` 生命周期与 `SANDBOX_MODE` 三档姿态、`/capabilities` 改由 spec 派生、前端工具卡片；顺带把 §13.2-Q11 的三副面孔定位并修掉，见 §2 与 `plan.md` r3.50 行）、**T6.7 ✅**（`tools/builtin/net.py`：host 侧 `http_fetch`——fail-closed 域名 allowlist（`*.` 含 apex 的匹配语义定稿）、逐跳重跑的 SSRF 地址闸（loopback/私有/link-local/metadata/multicast/reserved，allowlist 也救不了内网字面量）、手动重定向 + `max_redirects`、`max_response_bytes` 截断+标注、HTML 粗提取；不对称成文于 `docs/sandbox.md` §6 并由 docker e2e 执行成断言；httpx 升为 runtime 依赖，见 §2 与 `plan.md` r3.49 行）、**T6.6 ✅**（`tools/builtin/search.py` + `shell.py`：glob/grep 走容器内 fd/rg、bash 带 cwd 记账与双超时、网络失败按 `network_mode` 三档翻译，17 条 docker e2e，见 §2 与 `plan.md` r3.48 行）、**T6.5 ✅**（`tools/builtin/fs.py`：六个 host 侧 workspace 文件工具 + `WorkspacePaths` 的三种路径概念（target / entry / 原子写），见 §2 与 `plan.md` r3.47 行）、**T6.4 ✅**（`sandbox/docker.py`：label 对账的 ensure/exec/release + 三档网络 + 容量/LRU/reconcile + housekeeping + 启动探测；docker e2e 36 条含跨用户隔离三条硬断言，见 §2 与 `plan.md` r3.46 行）、**T6.3 ✅**（沙箱接缝 `app/sandbox/`（base+FakeSandbox+限额消费）+ 预烘焙镜像 `sandbox/image/Dockerfile` + `scripts/sandbox_build.py`/`make sandbox-build` + `docs/sandbox.md`，见 §2 与 `plan.md` r3.45 行）、**T6.2 ✅**（`tools/dispatcher.py`：段间有序的并发调度 + per-tool 超时 + 结果 spill + `tool_call` 行生命周期，见 §2 与 `plan.md` r3.44 行）、**T6.1 ✅**（工具声明面 `tools/base.py` + 由 snapshot 构建的 `tools/registry.py`，见 §2 与 `plan.md` r3.43 行）；此前 **M5 收官**——**T5.5 ✅**（thread 侧栏/切换/标题、markdown、capabilities 侧栏、注册页、错误/重连，见 r3.42 行）、**T5.4 ✅**（前端骨架 + 三条 lib + 登录页 + 流式面板 + 浏览器实跑，见 r3.41 行）、**T5.3 ✅**（线格式模型 → 一个生成的 TS 文件 + 漂移即失败 + 用真响应校验归一化，见 r3.40 行）、**T5.2 ✅ 收官**（入口切片 + a 装配层 + b REST 面 + c SSE 路由 + 评审轮）、**T5.1 ✅**（SSE 流门面，见 r3.34 行）。下一项 **T7.1**（M7 权限引擎：pattern grammar + deny > ask > allow）；`plan.md` §13.2 的 Q11 已随 T6.8 关闭，开放项剩 Q8（计费表）、Q9、Q10（公网注册门禁）等。
 
 ## 2. 已完成 TODO 的实现与验证记录（M6）
@@ -193,3 +194,72 @@
 - **顺带更正的文档事实**：ADR-005 的"启动探测不满足即 fail fast"改成三档姿态并把理由写进 `docs/sandbox.md` §5（含两处对 blanket 措辞的成文偏离：`none` 档不探测网络能力、`auto` 档降级不拒启动）；`.env.example` 说清 `ALLOW_LOCAL_SANDBOX` **只是被接受、没有任何实现**（此前那行注释写着"1 = 直接在宿主跑工具"，而 `LocalSandbox` 从未存在——一个承诺了不存在的逃生口的文档比没有更坏），并新增 `SANDBOX_MODE`；`config/tools.yaml` 六个未实现名字改 `enabled: false` 并写清各自随哪个里程碑翻回；`docs/architecture.md` §6.2 补工具事件的载荷合同（共用模型、按类型折叠会把 denied 渲染成 failed、`code` 与 `preview` 各自为谁存在）。
 
 - **交下去的账**：**M7 接 gate 时 `GateDecision.effect` 加 `ask` 一值即可**——`ToolOutcome.status` 已有 `denied`/`cancelled`，`tool_call` 行停在 `pending` 的机制 T6.2 就留好了，前端徽章也已认这四个值；`code="denied"` 与 `permission_effect`/`rule_source`/`grant_scope` 是同一件事的三种投影，M7 别再加第四种。`preview` 与 `code` 都进 §8.6 的 redaction（sink 拥有），M7/M13 若把 preview 上限做成配置项，记得它同时是 event_log 体积旋钮。沙箱侧剩两件事：`sandbox_mode=off` 时 glob/grep/bash 的拒绝文案说的是"这个 build 没接沙箱"，而 `off` 是"这台机器刻意没有"——两者对模型是同一条指令、对运维是两件事，若将来要分开，接缝是 `ToolContext` 带一个部署事实而非改文案。`workspace` 表（`root_path`/`container_ref`/`container_state`）至今**没有生产者**：ADR-005 选了 label 做重启对账，写一行只能半真的状态（容器在跑而表说 absent）比不写更坏，所以本片刻意不写；真要它就得连带把 `container_state` 的迁移责任定下来（T13.x 的运维视图或 T6.x 的后续）。`EnvironmentInfo.os_arch` 仍为 `None`——补它要在 boot 读镜像 fact（`probe()` 手里就有），而 prompt 的这一段现在由 `sandbox.network_mode` 决定，没有arch也自洽。
+
+
+### M6 T6.9：前端对话呈现收敛 —— 一次调用一行、一次提问一张卡
+
+- **任务要求**：① 单次工具调用从开始到结束合成一张卡（折叠是一行，点开是参数与结果），历史里
+  独立成行的 `role='tool'` 行不再自带卡片；② 一个用户问题的完整内容（多轮工具调用、每轮思考、
+  最终回答）落在同一张卡里，到下一次用户输入才断。验收：纯函数单测 + markup 用例 + `make web-test`
+  / `npm run build` 全绿，且**流式与刷新后的历史渲染同一张卡**。
+
+- **落点与边界**：新增 `web/src/lib/transcript.ts`（纯函数层），`components/MessageRow.tsx` 退化为
+  只管 markup，`components/ChatPanel.tsx` 的 `rows` 变成一次 `buildTranscript(messages, liveRuns)`。
+  **service、SSE 事件契约、`lib/reduce.ts` 的折叠语义、codegen 全未改动** —— 分组与配对需要的东西
+  早就在线上了：`MessageView.run_id`、`tool_call.payload.id` ↔ `tool_result.payload.call_id`、
+  `message.completed.message_id`、`BubbleUi.turn`。规则放在纯函数层而不是组件里，理由与
+  `reduce.ts` 同源：本仓库组件测试走 `react-dom/server` + 字符串断言（无 jsdom），而这里最难验的
+  三条规则都是**行的序列**性质（一行跟着另一行、历史尾巴接在飞气泡），只有拿到数据结构本身才断言得动。
+
+- **实现口径**：
+  - **配对键只有 `call_id`**。id 由 provider 铸、loop 原样透传，所以历史侧与流式侧说的是同一个名字；
+    位置匹配被明确拒绝——并行调用下 `tool_result` 的到达顺序与调用顺序无必然关系，按位置会把
+    A 的答案写到 B 的卡上，"错得整齐"比"少一格"更坏。`tool_call` 卡片永远在（哪怕结果没到），
+    结果只在命中时填进去；配不上的结果（历史页被 `HISTORY_PAGES` 截成前缀、或 `repair_history`
+    把答案插在没读到的行后面）**挂到它前面最近的那个 turn**，实在没有 turn 才开一张无头卡：
+    模型看过的东西不能因为前端读不到就消失。
+  - **分组键是 `run_id`，但 user 行无条件断卡**。`app/agent/assembly.py` 给触发 run 的那条 user
+    消息也打了同一个 `run_id`（幂等与重连要靠它对齐），所以纯按 `run_id` 分组的实现会把用户自己的
+    气泡吞进助手卡片里 —— 这是本片唯一的"看起来对、实际错"的写法，用例专门钉住。同理，一个 run
+    被 §4 的 `awaiting_input` 人工回复切成两张卡时，卡的键要带序号（它同时是 React key），且 run
+    的终局结论只写在最后一张上。
+  - **轮号用位置不用 `BubbleUi.turn`**。历史表没有 turn 列，只有事件载荷里有；用组内序号是唯一
+    两条路径都能算出同一个标签的量（`thinking · turn 2` 在直播与刷新后必须说同一个数）。
+  - **turn 的稳定键是 `messageId ?? bubble.key`**。终态帧触发历史重取时，同一轮从"来自 fold"变成
+    "来自行"，键不变才不会重挂载、才不会把用户已展开的折叠区冲掉。叠上原有的 `message_id` 去重，
+    `buildTranscript` 对"历史 + 在飞"混合输入的合并是原地续写而不是重排。
+  - **主体是"最后一个说了话的轮"**，不是"最后一个轮"：多轮 run 里 turn 2 刚开、只吐了思考时，
+    若按后者回答区会突然空掉。代价是最终回答开始吐字的那一刻，上一轮的中间文本会从主体移进
+    折叠区 —— 一次移动，且方向正是读者预期的（新话顶上来）。
+  - **折叠区的开合是派生值**：流式中展开、结束后全成功收起、有 failed/denied/cancelled 或断轮则保持
+    展开。已知代价是流式期间用户手动收起会被下一个增量重开；改成"挂载时取一次初值"是一行的事，
+    注释里写了，本片按选定口径保持派生。
+  - **单卡不套折叠区**：一轮 + 只有思考 + 无工具的普通问答，过程区里只有那个 `thinking` 块，套两层
+    `<details>` 是拿外壳描述外壳；这时直接把 `thinking` 块放在回答上方，视觉与 T5.5 之前一致。
+
+- **验证**：
+  - `web/src/lib/transcript.test.ts` **18 条**（纯数据）：调用与答案合一张卡、`ok:false` 走 failed、
+    并行两调用逆序到达仍按 id 对上、孤儿结果挂前一 turn / 无 turn 时开无头卡、run 合卡、
+    user 行断卡（含"user 行带同一个 run_id"这一条）、两个 run 两张卡、`run_id` 为空的行不互并、
+    一个 run 被人工回复切成两卡时键不同且结论只在末卡、`message_id` 去重、在飞轮接在已落盘轮之后、
+    终局结论 `failed: provider_error` 重取后仍在（此前会被去重掉，失败看起来像完成）、
+    取消不重复说 code。**核心一条是深比较**：把一段真实事件喂 `reduceAll` 折成 `RunUi`，与把同一个
+    run 的持久行喂 `buildTranscript`，两条路径的卡**逐字段相等**（含 turn 键、工具卡、轮号、note）。
+  - `web/src/components/messagerow.test.tsx` 重写为 11 条 markup 断言：user 行仍右对齐/限宽/不走
+    markdown、单轮纯问答不含 `process ·`、多轮合成一卡且 `TOOL` 标签彻底消失、
+    `tool: read_file  done` 一行带参数与结果、成功折叠 / 失败展开并显示 code、denied 不说 failed、
+    截断说"6 of 41902 characters"、以及历史与直播两段 markup 同时命中同一批片段。
+    `lib/testing.ts` 补 `makeMessage`/`makePart`/`makeBubbleUi`/`makeRunUi` 等行级 fixture 构造器
+    （payload 键与 `app/agent/loop.py` 的 `_persist_*` 对齐，避免 fixture 测一个服务端不发的形状）。
+  - 门：`npx tsc --noEmit`、`npx eslint .`、`npx prettier --check`、`npx vitest run` **157 passed
+    (11 files)**、`npm run build` 通过。
+  - 已知且成文的呈现差异（不是本片缺陷）：历史行只存 `call_id/name/content/ok`，失败 `code` 是事件
+    载荷，所以刷新后 `failed` 行少了 `timeout` 这类词；同理事件侧的 `chars` 是全文长度而历史侧的
+    `content` 就是全文，"N of M characters" 只在直播时出现。要补齐得动 `_persist_tool_result` 的
+    载荷，属后续 TODO，不在纯展示层里偷偷假造。
+
+- **交下去的账**：`docs/plan.md` §12 里"UI 丢字/重放"那几条风险现在的断言点从组件搬到了
+  `transcript.ts`，M8 的 human-in-the-loop 真把 `awaiting_input` 接上时，"一个 run 两张卡"的
+  键序号与结论落点需要一条真 e2e（本片只有构造出来的数据用例）；artifact 溢出（T6.2）的
+  "全文另存"目前仍只在 trace 视图（T10.4）有接缝，卡片上的 `N of M` 要变成"可展开全文"时，
+  接缝是 `MessagePartView.artifact_id` 而不是再抄一份正文。
