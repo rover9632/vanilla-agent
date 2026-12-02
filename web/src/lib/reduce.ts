@@ -26,10 +26,22 @@
  * Payload shapes are narrowed here and nowhere else: `Event.payload` is
  * `Record<string, unknown>` in the generated types (T5.3 left it that way because the
  * producers emit plain dicts), so the accessors below are the one place a payload change
- * turns into a compile error or a failing reducer test.
+ * turns into a compile error or a failing reducer test. Since T6.8 the four
+ * `tool_call.*` payloads are generated types as well — the loop builds them from
+ * pydantic models (`app.agent.events`), so `scripts/gen_typescript.py` exports the shape
+ * and the readers below return it. The accessors are still doing the runtime narrowing
+ * (an envelope is JSON from a socket); what changed is that a *renamed or dropped* field
+ * is now a compile error rather than a silently `null` card.
  */
 
-import type { Event, EventType, RunView } from "@/types/generated/api";
+import type {
+  Event,
+  EventType,
+  RunView,
+  ToolArgsDeltaPayload,
+  ToolCallOutcomePayload,
+  ToolCallStartedPayload,
+} from "@/types/generated/api";
 
 /** §4's state machine: `RUN_ACTIVE` then `RUN_TERMINAL`, six values, no `cancelling`. */
 export type RunStatus = RunView["status"];
@@ -49,7 +61,7 @@ export function isActiveStatus(status: string): boolean {
 /** §4's bubble states. `open` is the only one that is *not* a recorded fact. */
 export type BubbleStatus = "open" | "completed" | "aborted";
 
-/** One tool call, as far as M5 can see it (the cards themselves arrive with T6.8). */
+/** One tool call, as far as the stream shows it (T6.8 renders it as a card). */
 export interface ToolCallUi {
   index: number;
   callId: string | null;
@@ -57,9 +69,26 @@ export interface ToolCallUi {
   /** Arguments as **text**, never parsed (§4: "工具参数全程是 JSON 文本"). Broken JSON is
    *  a loop-level failure to classify, not something the renderer gets to guess about. */
   args: string;
-  status: "streaming" | "completed" | "failed";
-  /** Result size, from `tool_call.completed`/`failed` (`chars`). */
+  /** `streaming` is the reducer's own state (no terminal frame yet); the other three are
+   *  the wire's, and `denied`/`cancelled` are *not* `failed` — a call a rule stopped and a
+   *  call that broke are different sentences to show a user, so the distinction survives
+   *  the fold instead of collapsing at the event type. */
+  status: "streaming" | "completed" | "failed" | "denied" | "cancelled";
+  /** Result size, from `tool_call.completed`/`failed` (`chars`). The whole answer's
+   *  length, which is what makes `preview`'s bound legible ("2,000 of 41,902"). */
   resultChars: number | null;
+  /** Machine-readable reason for a non-success (`app.tools.base.ToolFailure`), e.g.
+   *  `timeout`, `disabled_tool`, `sandbox_unavailable`. `null` on success: the backend
+   *  refuses to emit a failure without a code, so a non-null-free failure means the wire
+   *  changed under us, which a renderer should show as-is rather than guess at. */
+  code: string | null;
+  /** The bounded head of the result, straight off the stream. A live card would otherwise
+   *  show nothing until the run's terminal frame triggers the history refetch — and a
+   *  multi-turn run can take minutes to get there. */
+  preview: string | null;
+  /** Set when the full output overflowed the tool's budget and was spilled (§T6.2), i.e.
+   *  when there is more to read than `preview` holds. */
+  artifactId: string | null;
 }
 
 /** One assistant message as the stream shows it, before it becomes a history row. */
@@ -166,6 +195,73 @@ function asStringArray(payload: Payload, key: string): string[] {
   const value = payload[key];
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string");
+}
+
+/**
+ * The four `tool_call.*` readers, each returning the *generated* payload type.
+ *
+ * Declaring the return type is the drift check: the literal below has to satisfy
+ * `ToolCallOutcomePayload` exactly, so renaming a field in `app.agent.events` and running
+ * `make gen-ts` becomes a compile error here instead of a card that silently renders
+ * `undefined`. The runtime narrowing stays, because a payload from a socket is JSON — an
+ * older server (or a frame this build does not model) may omit a field it declares.
+ */
+function startedPayload(payload: Payload): ToolCallStartedPayload {
+  return {
+    // `index` is the card's key; a frame without one can still be placed at the first
+    // slot, which is what a gateway that omits `index` means (the client normalizes it).
+    index: asNumber(payload, "index") ?? 0,
+    call_id: asString(payload, "call_id"),
+    name: asString(payload, "name"),
+  };
+}
+
+function argsDeltaPayload(payload: Payload): ToolArgsDeltaPayload {
+  return {
+    index: asNumber(payload, "index") ?? 0,
+    delta: asString(payload, "delta") ?? "",
+  };
+}
+
+function outcomePayload(
+  payload: Payload,
+  kind: "completed" | "failed",
+): ToolCallOutcomePayload {
+  return {
+    call_id: asString(payload, "call_id") ?? "",
+    name: asString(payload, "name") ?? "",
+    // The payload's own `status` wins (it is what separates `denied` from `failed`); the
+    // event type is only the fallback for a frame that carries none, which is what a
+    // server from before this field looked like. Defaulting to "completed" here would
+    // render an explicit `tool_call.failed` as a success — the one mistake this reader
+    // must not make.
+    status:
+      asCallStatus(payload, "status") ??
+      (kind === "completed" ? "completed" : "failed"),
+    chars: asNumber(payload, "chars") ?? 0,
+    // The generated type is a closed union, and a server ahead of this build may send a
+    // code this client has never seen. Rendering an unknown code verbatim beats dropping
+    // it — "failed: sandbox_capacity" is still a better card than "failed" — so the value
+    // is widened here and `ToolCallUi.code` stays `string | null`. The narrowing above
+    // (`status`) is *not* widened: the card's colour has to come from a known set.
+    code: asString(payload, "code") as ToolCallOutcomePayload["code"],
+    preview: asString(payload, "preview"),
+    artifact_id: asString(payload, "artifact_id"),
+  };
+}
+
+/** The four terminal statuses, narrowed from a string rather than trusted. */
+function asCallStatus(
+  payload: Payload,
+  key: string,
+): ToolCallOutcomePayload["status"] | null {
+  const value = payload[key];
+  return value === "completed" ||
+    value === "failed" ||
+    value === "denied" ||
+    value === "cancelled"
+    ? value
+    : null;
 }
 
 // —— the fold —————————————————————————————————————————————————————————————————
@@ -324,30 +420,49 @@ function applyToRun(run: RunUi, event: Event): RunUi {
       const bubbles = ensureBubble(base.bubbles, event);
       const open = lastOpen(bubbles);
       if (open === null) return base;
-      const index = asNumber(payload, "index") ?? open.toolCalls.length;
-      const card: ToolCallUi = {
-        index,
-        callId: asString(payload, "call_id"),
-        name: asString(payload, "name"),
-        args: "",
-        status: "streaming",
-        resultChars: null,
-      };
+      const started = startedPayload(payload);
+      const index =
+        payload["index"] === undefined ? open.toolCalls.length : started.index;
+      const known = open.toolCalls.find((c) => c.index === index);
       return {
         ...base,
         bubbles: patch(bubbles, open.key, (bubble) => ({
           ...bubble,
-          // One card per index (§4: the loop announces an index once); a repeat is the
-          // same call restated, so keep the args we already have.
-          toolCalls: bubble.toolCalls.some((c) => c.index === index)
-            ? bubble.toolCalls
-            : [...bubble.toolCalls, card],
+          // One card per index. A *second* `started` for the same index is not a
+          // duplicate the fold should drop: a gateway may open a slot with an argument
+          // fragment and send the id and name afterwards, and the loop then re-announces
+          // the identity as it arrives. Merging fills the card in instead of leaving it
+          // anonymous, and never resurrects a field an earlier frame already carried.
+          toolCalls: known
+            ? bubble.toolCalls.map((c) =>
+                c.index === index
+                  ? {
+                      ...c,
+                      callId: c.callId ?? started.call_id,
+                      name: c.name ?? started.name,
+                    }
+                  : c,
+              )
+            : [
+                ...bubble.toolCalls,
+                {
+                  index,
+                  callId: started.call_id,
+                  name: started.name,
+                  args: "",
+                  status: "streaming",
+                  resultChars: null,
+                  code: null,
+                  preview: null,
+                  artifactId: null,
+                } satisfies ToolCallUi,
+              ],
         })),
       };
     }
     case "tool_call.args_delta": {
-      const index = asNumber(payload, "index");
-      const delta = asString(payload, "delta") ?? "";
+      const delta = argsDeltaPayload(payload);
+      const index = payload["index"] === undefined ? null : delta.index;
       const bubbles = ensureBubble(base.bubbles, event);
       const open = lastOpen(bubbles);
       if (open === null || index === null) return base;
@@ -358,7 +473,7 @@ function applyToRun(run: RunUi, event: Event): RunUi {
           ...bubble,
           toolCalls: known
             ? bubble.toolCalls.map((c) =>
-                c.index === index ? { ...c, args: c.args + delta } : c,
+                c.index === index ? { ...c, args: c.args + delta.delta } : c,
               )
             : [
                 ...bubble.toolCalls,
@@ -369,33 +484,46 @@ function applyToRun(run: RunUi, event: Event): RunUi {
                   index,
                   callId: null,
                   name: null,
-                  args: delta,
+                  args: delta.delta,
                   status: "streaming",
                   resultChars: null,
-                },
+                  code: null,
+                  preview: null,
+                  artifactId: null,
+                } satisfies ToolCallUi,
               ],
         })),
       };
     }
     case "tool_call.completed":
     case "tool_call.failed": {
-      const callId = asString(payload, "call_id");
-      const chars = asNumber(payload, "chars");
+      const kind =
+        event.type === "tool_call.completed" ? "completed" : "failed";
+      const outcome = outcomePayload(payload, kind);
       const bubbles = base.bubbles;
+      // The frame's own `status`, not its type: there is no `tool_call.denied` event, so
+      // a denial arrives as `tool_call.failed` with `status: "denied"`, and folding on
+      // the type alone would render "a rule stopped this" as "this broke".
+      const status = kind === "completed" ? "completed" : outcome.status;
       return {
         ...base,
         bubbles: bubbles.map((bubble) => ({
           ...bubble,
           toolCalls: bubble.toolCalls.map((card) =>
-            card.callId !== null && card.callId === callId
+            // Addressed by call id, which the outcome always carries. A card that never
+            // learned its own (a stream resumed past the `started` frame, rule 3) cannot be
+            // matched and stays `streaming` — inventing a positional match instead would
+            // let one call's result land on a sibling's card, and a wrong answer shown as
+            // a different tool's answer is worse than an unfinished one.
+            card.callId !== null && card.callId === outcome.call_id
               ? {
                   ...card,
-                  status:
-                    event.type === "tool_call.completed"
-                      ? "completed"
-                      : "failed",
-                  resultChars: chars,
-                  name: card.name ?? asString(payload, "name"),
+                  status,
+                  resultChars: outcome.chars,
+                  name: card.name ?? (outcome.name || null),
+                  code: outcome.code,
+                  preview: outcome.preview,
+                  artifactId: outcome.artifact_id,
                 }
               : card,
           ),

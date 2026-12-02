@@ -154,7 +154,7 @@ async def _answer(
             ctx, argv, timeout_s=inner_timeout(ctx.limits.timeout_s, None)
         )
     except SandboxFault as fault:
-        return ToolResult.error(fault.message)
+        return ToolResult.error(fault.message, code=fault.code)
     except WorkspacePathError as exc:
         return ToolResult.error(_path_refusal(exc))
     return shape_for(ctx, args, result, rel)
@@ -163,7 +163,10 @@ async def _answer(
 def _search_root(ctx: ToolContext, value: Any) -> str:
     """Prove the search root is inside the workspace and spell it container-side."""
     if not isinstance(value, str):
-        raise SandboxFault("the search path must be a workspace-relative string.")
+        raise SandboxFault(
+            "the search path must be a workspace-relative string.",
+            "args_invalid",
+        )
     return inside_path(ctx.workspace, value)
 
 

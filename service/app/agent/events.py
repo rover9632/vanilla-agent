@@ -33,9 +33,11 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from app.tools.base import ToolCallStatus, ToolFailure
 
 
 class EventType(StrEnum):
@@ -60,7 +62,7 @@ class EventType(StrEnum):
     THINKING_DELTA = "thinking.delta"
     MESSAGE_COMPLETED = "message.completed"
 
-    # —— 工具调用（T6.8 起才有 COMPLETED/FAILED 的真实来源）——
+    # —— 工具调用（T6.8 起载荷类型化；completed/failed 共用一个模型）——
     TOOL_CALL_STARTED = "tool_call.started"
     TOOL_ARGS_DELTA = "tool_call.args_delta"
     TOOL_CALL_COMPLETED = "tool_call.completed"
@@ -129,3 +131,89 @@ class Event(BaseModel):
     source_run_id: str | None = None
     type: EventType
     payload: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Tool-call payloads (T6.8)
+# ---------------------------------------------------------------------------
+
+#: How much of a tool's answer rides on the event, in characters.
+#:
+#: The full text is already durable — once as the ``tool_result`` part and, when it
+#: overflowed the result budget, once as a ``tool_output`` artifact — so this is a
+#: deliberate *third* copy, priced in event_log bytes. It buys the one thing the
+#: other two cannot: a card that shows what the call returned while the run is
+#: still going, instead of a spinner that only fills in when the terminal frame
+#: triggers a history refetch. A multi-turn run would otherwise show every tool as
+#: "done, 12k chars" and never say what any of them said.
+#:
+#: Sized to a screenful of a terminal UI, not to the result budget (64 KiB default,
+#: :class:`app.tools.registry.ToolLimits`): past a few dozen lines the reader wants
+#: the whole thing, which is what the history row and the artifact are for.
+TOOL_RESULT_PREVIEW_CHARS: Final = 2000
+
+
+class ToolCallStartedPayload(BaseModel):
+    """A call the model has begun emitting.
+
+    ``index`` is the assistant turn's own ordering (0-based) and the only field
+    guaranteed on the first frame: a gateway may open a slot with an argument
+    fragment and send the id and name afterwards, which
+    :class:`app.agent.model.TurnFolder` tolerates until the turn is folded (it then
+    requires both, per slot). So a card is created on ``index`` and its identity
+    fills in as it arrives — and a reducer that keyed cards on ``call_id`` would
+    either drop those frames or invent a card per fragment.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index: int = Field(ge=0)
+    call_id: str | None = None
+    name: str | None = None
+
+
+class ToolArgsDeltaPayload(BaseModel):
+    """One fragment of the arguments JSON, appended to its card's buffer.
+
+    Still text, never an object (§4's "工具参数全程是 JSON 文本"): a partial JSON
+    document is not a value, and a reducer that tried to parse each fragment would
+    fail on every call with more than one chunk.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index: int = Field(ge=0)
+    delta: str
+
+
+class ToolCallOutcomePayload(BaseModel):
+    """How one call ended — the same model for ``tool_call.completed`` and
+    ``tool_call.failed``, because they are one fact with two spellings.
+
+    Published event values cannot be renamed (:class:`EventType`'s contract), and
+    ``tool_call.denied`` does not exist in the frozen vocabulary, so a denial and a
+    cancellation travel as ``failed`` with a ``status`` that says otherwise. That is
+    exactly why ``status`` and ``code`` are here: without them a card could not tell
+    "the tool broke" from "a rule stopped it", and the reader would have to parse
+    ``content`` to find out — text that is written for the model and reworded when
+    someone improves it.
+
+    ``chars`` is the *full* result length and ``preview`` the bounded head of it, so
+    a client can say "showing 2,000 of 41,902 characters" instead of implying the
+    call returned a sentence.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    call_id: str
+    name: str
+    status: ToolCallStatus
+    chars: int = Field(ge=0)
+    #: ``None`` exactly when ``status == "completed"`` (the loop's own guard: a
+    #: failure with no code is a gap in :data:`app.tools.base.ToolFailure`).
+    code: ToolFailure | None = None
+    preview: str | None = None
+    #: Set when the full output was spilled to an artifact (T6.2), i.e. when the
+    #: trace has a second file to fetch. Not a URL: §7's redaction and §8.2's
+    #: ownership both resolve an id against the caller's principal.
+    artifact_id: str | None = None

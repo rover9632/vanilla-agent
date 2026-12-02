@@ -80,7 +80,12 @@ import _ops
 
 _ops.bootstrap()
 
-from app.agent.events import Event
+from app.agent.events import (
+    Event,
+    ToolArgsDeltaPayload,
+    ToolCallOutcomePayload,
+    ToolCallStartedPayload,
+)
 from app.api import auth, capabilities, messages, runs, threads
 from app.core.errors import VALIDATION_FAILED_CODE, AppError
 
@@ -126,6 +131,16 @@ class Root:
 WIRE: tuple[Wire, ...] = (
     # The event envelope: §7's SSE `data:` and `GET /runs/{id}/events` share it.
     Wire(Event, "response"),
+    # Tool-call payloads (T6.8). `Event.payload` itself stays
+    # `Record<string, unknown>` — one envelope carries twenty-odd event types, and a
+    # discriminated union of all of them is a bigger change than this milestone. What
+    # these three give the client is the *shape* the loop actually emits, so the
+    # reducer narrows against a generated type instead of inventing keys: the
+    # producer and the client type are now one definition. Later payloads join here as
+    # their producers get typed (M8's permission/interrupt pair).
+    Wire(ToolCallStartedPayload, "response"),
+    Wire(ToolArgsDeltaPayload, "response"),
+    Wire(ToolCallOutcomePayload, "response"),
     # Threads.
     Wire(threads.ThreadView, "response"),
     Wire(threads.ActiveRunView, "response"),

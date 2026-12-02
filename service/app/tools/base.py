@@ -54,7 +54,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Final, Literal, Protocol, runtime_checkable
+from typing import Any, Final, Literal, Protocol, get_args, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
@@ -74,11 +74,16 @@ __all__ = [
     "ARGS_ERROR_MAX_ITEMS",
     "MCP_TOOL_PREFIX",
     "TOOL_ARGS_MODEL_CONFIG",
+    "TOOL_CALL_STATUSES",
+    "TOOL_FAILURE_CODES",
     "ArgsCode",
     "ArgsOutcome",
+    "LookupFailure",
     "PermissionTarget",
+    "ToolCallStatus",
     "ToolContext",
     "ToolContractError",
+    "ToolFailure",
     "ToolHandler",
     "ToolKind",
     "ToolLimits",
@@ -206,6 +211,78 @@ class ToolLimits:
             )
 
 
+# ---------------------------------------------------------------------------
+# The failure taxonomy (T6.8)
+# ---------------------------------------------------------------------------
+
+#: The three ways a *name* fails to resolve, spelled once here because two
+#: consumers need the same words: :meth:`app.tools.registry.ToolRegistry.validate_args`
+#: reports them as an :data:`ArgsCode`, and T6.8's failure taxonomy reports them on
+#: an outcome. "The tool is disabled" is one fact, and having ``disabled_tool`` in
+#: one list and ``disabled`` in the other is how a UI ends up showing two badges for
+#: it.
+LookupFailure = Literal["unknown_tool", "disabled_tool", "unimplemented_tool"]
+
+#: How a call ended, using the same four words as ``tool_call.status``
+#: (:mod:`app.db.tool_calls`). Not a new vocabulary on purpose: the audit row, the
+#: ``tool_call.*`` event payload and the frontend card must answer "how did this
+#: call end" with one set of spellings, or a trace shows a denial as a failure in
+#: one view and as a denial in another. ``cancelled`` is in the set because the row
+#: can hold it (M8's cancel closes a live row) even though the dispatcher
+#: re-raises :class:`asyncio.CancelledError` instead of returning an outcome — the
+#: loop's cancel path is what stamps it.
+#:
+#: A guard case pins this equal to ``app.db.tool_calls.TOOL_CALL_TERMINAL``, for the
+#: same reason ``ToolKind``/``ToolNamespace`` are pinned to their CHECK columns.
+ToolCallStatus = Literal["completed", "failed", "denied", "cancelled"]
+
+#: Why a call did not produce a result the model could use. ``code`` is for the
+#: trace, the log and the UI badge; ``content`` stays the model-facing sentence.
+#: The split exists because those two audiences need different things: a model
+#: recovers by reading an instruction, while an operator answering "which call was
+#: stopped, and by what" (T13.7's audit drill) must not have to parse prose — and
+#: prose changes whenever someone improves the wording.
+#:
+#: Grouped by the stage that owns it. The first group deliberately reuses
+#: :data:`ArgsCode`'s spellings: "the name is not in the catalog" and "its
+#: arguments were refused" are the same fact whether a reader found it in the
+#: registry or in the outcome, and inventing ``bad_name`` here would be a second
+#: word for one thing.
+ToolFailure = Literal[
+    # —— 声明/参数阶段（registry；``LookupFailure`` 那三个名字与 ArgsCode 同源）——
+    LookupFailure,
+    "args_not_json",
+    "args_not_object",
+    "args_too_large",
+    "args_invalid",
+    # —— 权限阶段（gate；M7 之前 ``denied`` 只能由测试 gate 产生）——
+    "denied",
+    "gate_error",
+    # —— 执行阶段（dispatcher 自己的账）——
+    "timeout",
+    "handler_error",
+    "dispatcher_error",
+    "not_pending",
+    "replayed_call",
+    "run_invisible",
+    # —— 接缝缺失（loop 合成，见 ``app.agent.loop``）——
+    "not_wired",
+    "missing_result",
+    # —— handler 自己声明的结构性原因（``ToolResult.code``）——
+    "sandbox_unavailable",
+    "sandbox_capacity",
+    "sandbox_daemon",
+]
+
+#: The runtime view of :data:`ToolFailure`, derived from it rather than restated: a
+#: code the validator accepts but the type does not list (or the reverse) is the
+#: kind of drift that only shows up when a real call takes the unlisted branch.
+TOOL_FAILURE_CODES: Final[frozenset[str]] = frozenset(get_args(ToolFailure))
+
+#: The terminal statuses, likewise derived from :data:`ToolCallStatus`.
+TOOL_CALL_STATUSES: Final[frozenset[str]] = frozenset(get_args(ToolCallStatus))
+
+
 @dataclass(frozen=True)
 class ToolResult:
     """One handler's answer (§4).
@@ -226,10 +303,27 @@ class ToolResult:
     content: str | Sequence[Mapping[str, Any]]
     artifact_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    #: Why it failed, when the *handler* is the one who knows (T6.8's failure
+    #: taxonomy). Optional and rarely set: the dispatcher classifies every stage
+    #: it owns itself (bad args, timeout, denial, its own plumbing), so a handler
+    #: only names a cause the pipeline cannot see — the standing example is
+    #: "this deployment has no sandbox wired", which reads as a plain
+    #: ``ok=False`` otherwise and would be diagnosed as a broken tool.
+    #: A code given on a successful result is a contract violation, not a no-op:
+    #: ``ok=True`` plus a failure reason is exactly the disagreement a trace
+    #: cannot render.
+    code: ToolFailure | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ok, bool):
             raise ToolSpecError(f"ToolResult.ok must be a bool (got {self.ok!r})")
+        if self.code is not None and self.code not in TOOL_FAILURE_CODES:
+            raise ToolSpecError(
+                f"ToolResult.code must be one of the published failure codes "
+                f"(got {self.code!r})"
+            )
+        if self.code is not None and self.ok:
+            raise ToolSpecError("ToolResult.code describes a failure; ok=True has none")
         if isinstance(self.content, str):
             if not self.content.strip():
                 # A failure the model cannot read is indistinguishable from a
@@ -269,11 +363,19 @@ class ToolResult:
         return cls(ok=True, content=content, metadata=dict(metadata))
 
     @classmethod
-    def error(cls, message: str, **metadata: Any) -> ToolResult:
+    def error(
+        cls, message: str, *, code: ToolFailure | None = None, **metadata: Any
+    ) -> ToolResult:
         """A failed call, explained. ``ok=False`` becomes
         ``tool_call.status='failed'`` plus a ``tool_call.failed`` event (T6.2);
-        the message is model-facing, so it names what to do differently."""
-        return cls(ok=False, content=message, metadata=dict(metadata))
+        the message is model-facing, so it names what to do differently.
+
+        ``code`` is optional and only for causes the pipeline cannot see for
+        itself (see :data:`ToolFailure`): a tool that refuses because the build
+        has no sandbox says so here, so the UI does not render a deployment fact
+        as a mysterious tool error.
+        """
+        return cls(ok=False, content=message, metadata=dict(metadata), code=code)
 
     def as_text(self) -> str:
         """Flat text for the loop's string-shaped ``ToolOutcome``.
@@ -705,9 +807,7 @@ class ToolSpec:
 #: is the bounded per-field detail for the trace row and the tool card.
 ArgsCode = Literal[
     "ok",
-    "unknown_tool",
-    "disabled_tool",
-    "unimplemented_tool",
+    LookupFailure,
     "args_not_json",
     "args_not_object",
     "args_too_large",
@@ -733,12 +833,47 @@ class ToolOutcome:
     rides into ``message_part.artifact_id``, whose column :mod:`app.agent.context`
     already reads. A runner may report only an artifact it actually stored — that
     column is a foreign key.
+
+    ``status``/``code`` (T6.8) are the exception to "structured evidence stays in
+    the row": the *event* needs them a moment later, in the same turn, and the loop
+    is the only writer of events. They are therefore copied from the row the
+    dispatcher just finished writing rather than computed twice — one decision, two
+    readers. The loop must not invent them either, so a runner that leaves
+    ``status`` at its default while reporting ``ok=False`` is rejected here instead
+    of quietly emitting a ``tool_call.completed`` for a failed call.
     """
 
     call: ModelToolCall
     content: str
     ok: bool = True
     artifact_id: str | None = None
+    #: T6.8: the same four words as ``tool_call.status``, so the loop can emit
+    #: ``tool_call.completed``/``tool_call.failed`` and let the card say *which*
+    #: kind of non-success this was (denied is not failed) without reading text.
+    #: Derived from the terminal row the dispatcher just wrote — which is why
+    #: ``ok`` and ``status`` must agree (checked below, not assumed).
+    status: ToolCallStatus = "completed"
+    #: Why it did not work, for the trace/UI badge. ``None`` only when
+    #: ``status == "completed"``: a call that failed with no classification is a
+    #: gap in this taxonomy, and a card that renders "failed" with no reason is
+    #: the thing this field exists to prevent.
+    code: ToolFailure | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in TOOL_CALL_STATUSES:
+            raise ToolSpecError(
+                f"ToolOutcome.status must be terminal (got {self.status!r})"
+            )
+        if self.code is not None and self.code not in TOOL_FAILURE_CODES:
+            raise ToolSpecError(
+                f"ToolOutcome.code must be a published failure code (got {self.code!r})"
+            )
+        if self.ok != (self.status == "completed"):
+            raise ToolSpecError(
+                f"ToolOutcome.ok={self.ok} contradicts status={self.status!r}"
+            )
+        if self.status != "completed" and self.code is None:
+            raise ToolSpecError("a failed ToolOutcome must name why it failed")
 
 
 @runtime_checkable

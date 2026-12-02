@@ -37,7 +37,7 @@
 
 | 想加什么 | 改动 | 关联校验 |
 |---|---|---|
-| 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（内置实现见 T6.5–T6.7，接入 loop 见 T6.8），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
+| 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（十个内置工具的实现与 loop 接线已在 T6.5–T6.8 落地；`config-check` 与装配两侧的 finding 同源），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
 | 一条新权限规则 | 只在 `permissions.yaml` 加（或走前端审批后的"建议片段"人工粘贴，T7.5）——运行时永远写不了这里 | T7.1 grammar、T7.3 溯源 |
 | 一个新技能 | 新建 `skills/<slug>/SKILL.md`（frontmatter 不许未知字段）；`allowed_tools` 只能引用已启用工具（收窄可以，越界在 config-check 报 error，T9.4） | T9.1–T9.4 |
 | 一个新子代理 | 新建 `agents/<name>.md`；`tools`/`exclude_tools`、`permission_mode` 需 ∈ 快照允许集（T10.1） | T10.1–T10.3 |
@@ -79,6 +79,15 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
 - `registration.open: true`：公网监听时 config-check 会报 error（§8.11），
   部署者必须显式处置；
 - 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）关闭；
+- 十个内置工具都已接入 loop（T6.8），模型可见的 catalog 由 `enabled` 位决定；
+  六个尚未实现的元工具（`ask_user`/`skill_load`/`task`/`todo_write`/
+  `enter_plan_mode`/`exit_plan_mode`）在这里写着 `enabled: false`，且
+  **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
+  带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
+  永远调不到的工具；实现落地的那个里程碑把对应行翻回来；
+- 沙箱容器不存在时（`SANDBOX_MODE=off`，或 `auto` 下探测失败）`glob`/`grep`/`bash`
+  仍然出现在 catalog 里但逐次回答 `sandbox_unavailable` —— 这是 fail-closed 的降级：
+  少的是能力，不是保证（`docs/sandbox.md` 第 5 节）；
 - `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；它是
   host 侧工具，这份 allowlist 与容器网络档互不覆盖——"allowlist 存在"不等于
   "出网受控"（不对称的成文与取证见 `docs/sandbox.md` 第 6 节）；

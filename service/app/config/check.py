@@ -29,14 +29,12 @@ adds the checks that are CHECK-time policy rather than boot-time schema
 - **§8.10b sizing** — ``max_live_containers × sandbox.memory`` against
   1/3 of host RAM: WARNING on overshoot or unresolvable RAM (CI machines
   are not deployment machines; this is deliberately not an error).
-- **tool-registry findings** — NOT here yet. T6.1's ``app.tools.registry``
-  produces exactly the kind of finding this audit exists to surface (a
-  ``tools.yaml`` value past a hard cap, an enabled tool nothing implements), but
-  it produces them per *spec*, and no builtin tool has an implementation until
-  T6.5–T6.7: building a registry here today would report one build fact ("nothing
-  is implemented yet") and no knob findings. The registry's warnings are therefore
-  surfaced by whoever builds it (T6.8's assembly, and the unit cases meanwhile).
-  TODO(T6.8): add the cross-check once a real spec set exists to check against.
+- **tool-registry findings** — the registry is built against the snapshot
+  (:func:`_tool_registry_issues`, T6.8), so a ``tools.yaml`` value past a hard cap
+  or an ``enabled`` tool this build has no handler for is reported here *and* when a
+  run starts. Both come from one :meth:`ToolRegistry.build`, so the two surfaces
+  cannot drift; only the audience differs (an operator about to apply a change,
+  versus whoever is watching when it lands).
 - **unknown files** — anything else directly in ``config/`` warns,
   including the ``*.local.yml`` near-miss suffix.
 - **``.env`` near-miss typos** (T0.2 review leftover 5): unknown dotenv
@@ -724,6 +722,37 @@ def _sizing_issues(
     return []
 
 
+def _tool_registry_issues(snapshot: ConfigSnapshot) -> list[ConfigIssue]:
+    """What :mod:`app.tools.registry` finds when it builds against this snapshot (T6.8).
+
+    The audit exists so an operator learns about a knob they set wrong *here*, in one
+    pass, rather than as a warning line in the service log the first time a run starts.
+    Two findings only this stage can produce, both invisible to the schema:
+
+    * an ``enabled: true`` tool this build has no handler for — the operator thinks they
+      switched a capability on, and the model never sees it (the shipped config has six
+      such names on purpose: they arrive with M8–M10);
+    * a per-tool value past a hard ceiling, which the registry clamps rather than honours
+      — a limit nobody applied is worse than a limit nobody set.
+
+    The same findings are surfaced by :class:`app.agent.assembly.ToolRegistries` when a
+    run starts, deliberately: this stage is for the operator before the change, that one
+    is for whoever is watching when it lands. Both read one registry build, so they cannot
+    disagree.
+    """
+    from app.tools.builtin import BUILTIN_TOOL_SPECS
+    from app.tools.registry import ToolRegistry, ToolRegistryError
+
+    try:
+        registry = ToolRegistry.build(snapshot, BUILTIN_TOOL_SPECS)
+    except ToolRegistryError as exc:
+        # Its issues are already ConfigIssues carrying their own source/path; only the
+        # refusal itself needs a line, and it must say which knob to look at rather than
+        # restating the exception class.
+        return [*exc.issues]
+    return [*registry.issues]
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -827,6 +856,7 @@ def run_config_check(
                 sandbox=snapshot.settings.sandbox, memory_bytes=host_memory()
             )
         )
+        issues.extend(_tool_registry_issues(snapshot))
     else:
         issues.append(
             ConfigIssue.warning(

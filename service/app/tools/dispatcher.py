@@ -62,8 +62,10 @@ from app.db._common import EntityId
 from app.db.artifacts import ArtifactRecord, ArtifactTooLargeError
 from app.db.tool_calls import ToolCallRepo
 from app.tools.base import (
+    ArgsCode,
     ToolContext,
     ToolContractError,
+    ToolFailure,
     ToolOutcome,
     ToolResult,
     ToolSpec,
@@ -168,6 +170,20 @@ def _failure_text(name: str, reason: str) -> str:
     preference).
     """
     return f"tool {name} was not run: {reason}"
+
+
+def _args_failure_code(code: ArgsCode) -> ToolFailure:
+    """Project an :data:`app.tools.base.ArgsCode` onto the failure taxonomy.
+
+    Total by construction rather than by trust: ``"ok"`` cannot reach a refusal,
+    but reading it as one would put ``code=None`` on a failed call, and the point
+    of the field is that a card never has to render a failure it cannot name. The
+    two vocabularies share their three lookup names (``ToolFailure`` nests
+    ``LookupFailure``), so this is a narrowing check, not a translation table.
+    """
+    if code != "ok":
+        return code
+    return "args_invalid"
 
 
 def _evidence(decision: GateDecision | None) -> dict[str, Any]:
@@ -323,6 +339,12 @@ class ToolDispatcher:
             call=call,
             content=_failure_text(call.name, f"the dispatcher failed: {exc}"),
             ok=False,
+            status="failed",
+            # Our plumbing, not the tool's answer — the one code in this set that
+            # means "read the log", and the reason the row is *not* written here:
+            # a fault at this level may have happened before ``start`` succeeded,
+            # and a row that claims a call ran when it did not is worse than none.
+            code="dispatcher_error",
         )
 
     # --- one call ---------------------------------------------------------
@@ -330,6 +352,12 @@ class ToolDispatcher:
     async def _execute(self, call: ModelToolCall) -> ToolOutcome:
         """One call, start to outcome. Never raises for an expected failure."""
 
+        # Validated before the name is resolved, not after: ``validate_args`` already
+        # distinguishes "no such tool" / "disabled" / "declared but unimplemented"
+        # (T6.1's four-way lookup), so asking it first hands the not-ready branch the
+        # registry's own code instead of a second mapping of the same three facts.
+        # The call is pure and cheap, and nothing is written before this point.
+        args_outcome = self._registry.validate_args(call.name, call.arguments)
         found = self._registry.lookup(call.name)
         if found.binding is None:
             # No row, on purpose: ``namespace``/``kind`` are NOT NULL CHECK
@@ -341,11 +369,12 @@ class ToolDispatcher:
                 call=call,
                 content=_failure_text(call.name, found.reason or "unknown tool"),
                 ok=False,
+                status="failed",
+                code=_args_failure_code(args_outcome.code),
             )
 
         binding = found.binding
         spec = binding.spec
-        args_outcome = self._registry.validate_args(call.name, call.arguments)
         refused = await self._start_row(call, spec)
         if refused is not None:
             # Two different reasons, both meaning "there is no row for us to
@@ -353,7 +382,14 @@ class ToolDispatcher:
             # no longer see (deleted mid-flight, or a wiring mistake). Naming them
             # separately is the point — the second is our bug, and a generic
             # "already dispatched" would hide it for a week.
-            return ToolOutcome(call=call, content=refused, ok=False)
+            refusal, refusal_code = refused
+            return ToolOutcome(
+                call=call,
+                content=refusal,
+                ok=False,
+                status="failed",
+                code=refusal_code,
+            )
 
         if not args_outcome.ok:
             await self._finish(
@@ -363,7 +399,13 @@ class ToolDispatcher:
                     args_outcome.message, ERROR_MESSAGE_MAX_CHARS
                 ),
             )
-            return ToolOutcome(call=call, content=args_outcome.message, ok=False)
+            return ToolOutcome(
+                call=call,
+                content=args_outcome.message,
+                ok=False,
+                status="failed",
+                code=_args_failure_code(args_outcome.code),
+            )
 
         ctx = ToolContext(
             principal=self._principal,
@@ -400,6 +442,8 @@ class ToolDispatcher:
                     f"the permission check failed ({type(exc).__name__})",
                 ),
                 ok=False,
+                status="failed",
+                code="gate_error",
             )
         if decision is not None and decision.effect == "deny":
             await self._finish(
@@ -419,6 +463,12 @@ class ToolDispatcher:
                     call.name, decision.reason or "a permission rule denies it"
                 ),
                 ok=False,
+                # ``denied``, not ``failed``: the call was refused by a rule, which
+                # is a different answer for a user reading the card ("the agent
+                # tried and something stopped it" vs "it broke") and a different
+                # question for T13.7's audit drill.
+                status="denied",
+                code="denied",
             )
 
         return await self._invoke(call, ctx, spec, args_outcome.args, decision)
@@ -447,6 +497,12 @@ class ToolDispatcher:
                     call.name, "its call row was no longer pending, so it was not run"
                 ),
                 ok=False,
+                # The row is already terminal because something else closed it — in
+                # this build only a cancel does that — so the outcome reports the
+                # same fact the row holds rather than inventing a failure the audit
+                # trail contradicts.
+                status="cancelled",
+                code="not_pending",
             )
 
         started = self._clock.monotonic()
@@ -456,6 +512,7 @@ class ToolDispatcher:
         except TimeoutError:
             return await self._fail(
                 call,
+                "timeout",
                 f"timed out after {ctx.limits.timeout_s:g}s "
                 f"(this build's limit for {spec.name})",
                 duration_ms=self._duration(started),
@@ -484,6 +541,7 @@ class ToolDispatcher:
         except Exception as exc:  # noqa: BLE001 - a handler error is a result
             return await self._fail(
                 call,
+                "handler_error",
                 f"{type(exc).__name__}: {exc}",
                 duration_ms=self._duration(started),
             )
@@ -547,7 +605,16 @@ class ToolDispatcher:
             ),
         )
         return ToolOutcome(
-            call=call, content=kept, ok=result.ok, artifact_id=artifact_id
+            call=call,
+            content=kept,
+            ok=result.ok,
+            artifact_id=artifact_id,
+            status="completed" if result.ok else "failed",
+            # The handler's own reason wins when it declared one: `handler_error`
+            # means "the tool ran and said no", which is a different badge from
+            # "the tool could not run because this deployment has no sandbox" —
+            # and only the second is worth an operator's attention.
+            code=None if result.ok else (result.code or "handler_error"),
         )
 
     async def _spill(self, text: str) -> str | None:
@@ -594,9 +661,19 @@ class ToolDispatcher:
         return max(0, int((self._clock.monotonic() - started) * 1000))
 
     async def _fail(
-        self, call: ModelToolCall, reason: str, *, duration_ms: int
+        self,
+        call: ModelToolCall,
+        code: ToolFailure,
+        reason: str,
+        *,
+        duration_ms: int,
     ) -> ToolOutcome:
+        """Refuse a call and close its row with the same reason.
 
+        ``code`` is a required argument rather than a default precisely so that
+        adding a failure path here forces the question "what is this one called" —
+        a call the UI cannot classify is the failure mode T6.8 exists to remove.
+        """
         await self._finish(
             call,
             status="failed",
@@ -604,12 +681,19 @@ class ToolDispatcher:
             duration_ms=duration_ms,
         )
         return ToolOutcome(
-            call=call, content=_failure_text(call.name, reason), ok=False
+            call=call,
+            content=_failure_text(call.name, reason),
+            ok=False,
+            status="failed",
+            code=code,
         )
 
-    async def _start_row(self, call: ModelToolCall, spec: ToolSpec) -> str | None:
-        """Register the call. Returns ``None`` on success, else the model-facing
-        refusal text.
+    async def _start_row(
+        self, call: ModelToolCall, spec: ToolSpec
+    ) -> tuple[str, ToolFailure] | None:
+        """Register the call. Returns ``None`` on success, else the refusal's
+        ``(model-facing text, code)`` pair — the text for the history, the code for
+        the row the trace reads.
 
         ``args_json`` is left at its ``'{}'`` default here: the model's verbatim
         JSON text is already preserved in the assistant part (T4.4), and this column
@@ -629,13 +713,20 @@ class ToolDispatcher:
                 args=None,
             )
         except sqlite3.IntegrityError:
-            return _failure_text(
-                call.name, f"call id {call.id!r} was already dispatched in this run"
+            return (
+                _failure_text(
+                    call.name,
+                    f"call id {call.id!r} was already dispatched in this run",
+                ),
+                "replayed_call",
             )
         except NotFoundError:
-            return _failure_text(
-                call.name,
-                "its run is no longer visible, so the call was not executed",
+            return (
+                _failure_text(
+                    call.name,
+                    "its run is no longer visible, so the call was not executed",
+                ),
+                "run_invisible",
             )
         return None
 

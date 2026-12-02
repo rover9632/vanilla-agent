@@ -8,7 +8,8 @@ hermetic reference implementation of the seam semantics;
 (compose build inputs, translate build failures). ``DockerSandbox``
 (:mod:`app.sandbox.docker`) is the production engine — the only module in
 here that touches the ``docker`` CLI, container labels, and network
-objects; its lifespan wiring (probe at boot, housekeeping) is T6.8's.
+objects; its lifespan wiring (probe at boot, ``reconcile(boot=True)``,
+housekeeping) landed with T6.8 and is gated by ``SANDBOX_MODE``.
 
 Import direction: this package reads ``app.config``/``app.core``/
 ``app.workspace`` and nothing above it. The tool layer consumes the seam

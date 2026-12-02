@@ -956,3 +956,32 @@ def test_full_realistic_capability_files() -> None:
         }
     )
     assert agent.permission_mode is PermissionMode.PLAN
+
+
+def test_default_disabled_names_are_exactly_the_unimplemented_ones() -> None:
+    """The catalog's ``enabled: false`` defaults and the spec set are one fact (T6.8).
+
+    Both directions matter and neither is obvious from either file alone:
+
+    * a name disabled by default that *does* have a handler would switch a working tool
+      off for every deployment that has no ``tools.yaml`` line for it — silent capability
+      loss, discoverable only by a user wondering where their ``grep`` went;
+    * a name enabled by default with no handler is the bug this rule exists to prevent:
+      ``config-check`` clean, ``GET /capabilities`` promising, the model unable to call.
+
+    The flip when M8/T9.2/M10 land is a one-line change *in the same commit as the
+    handler*, which is the point: the capability cannot turn itself on before it exists,
+    and it cannot sit implemented-but-hidden either.
+    """
+    from app.tools.builtin import BUILTIN_TOOL_SPECS
+
+    catalog = ToolCatalog()
+    implemented = {spec.name for spec in BUILTIN_TOOL_SPECS if spec.handler is not None}
+    disabled_default = {
+        name
+        for name in type(catalog).model_fields
+        if getattr(catalog, name).enabled is False
+    }
+    assert disabled_default == set(BUILTIN_TOOL_NAMES) - implemented
+    assert implemented.isdisjoint(disabled_default)
+    assert len(disabled_default) == 6, "M8–M10's set, no more and no fewer"

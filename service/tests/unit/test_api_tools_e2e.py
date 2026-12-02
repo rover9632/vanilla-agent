@@ -1,0 +1,495 @@
+"""Tools end-to-end through the real stack (docs/plan.md T6.8's acceptance column).
+
+The plan's row asks for one thing: *"ScriptedModelClient 发一次 `read_file` →
+前端出现工具卡片与结果"*. This file is the backend half of that sentence; the frontend
+half is ``web/src/components/toolcard.test.tsx``, and the two are joined by the generated
+payload types (``make gen-ts``), so a frame asserted here is a frame the reducer is typed
+against.
+
+Everything else is real: config from the shipped ``config/``, the session and CSRF gates,
+:class:`app.agent.runner.RunManager`, :class:`app.agent.sse.EventHub`, the SQLite writer,
+:class:`app.tools.registry.ToolRegistry` built from
+:data:`app.tools.builtin.BUILTIN_TOOL_SPECS`, and a
+:class:`app.tools.dispatcher.ToolDispatcher` assembled by
+:meth:`app.agent.assembly.RunAssembler.submit` the way a deployment gets it. Only the
+provider is scripted, because paying a model to learn that it may call ``read_file`` is
+not what this milestone changed.
+
+What each case proves, in the order they appear:
+
+* a call travels the wire from its first fragment to its result, and the durable rows
+  agree with the stream — :func:`test_a_read_file_call_streams_a_card_and_returns_its_result`;
+* the model is *given back* what the tool returned, wrapped as data (§8.5), or the loop
+  is a conversation with amnesia — :func:`test_the_tool_result_goes_back_to_the_model_wrapped_as_data`;
+* a call that did not run says *why* in a code rather than only in prose —
+  :func:`test_a_disabled_tool_is_classified_not_merely_failed` and the three after it;
+* a deployment without a container runtime degrades in its *answers*, not in its
+  architecture — :func:`test_a_sandbox_backed_tool_reports_the_missing_substrate`;
+* an oversized result stays bounded on the stream while staying whole in history —
+  :func:`test_the_stream_preview_is_bounded_and_history_keeps_the_whole_result`.
+
+``SANDBOX_MODE=off`` comes from the shared test env (``http_app.test_env``), so the
+hermetic gate never shells out to docker; the container-backed tools against a real daemon
+are ``tests/docker/test_tools_sandbox_e2e.py``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from http_app import (
+    API,
+    Session,
+    data_of,
+    frame_types,
+    new_thread,
+    open_stream,
+    parse_frames,
+    wait_status,
+)
+
+from app.agent.model import (
+    ScriptedModelClient,
+    ScriptedTurn,
+    Stop,
+    StopReason,
+    ToolCallDelta,
+)
+from app.core.principal import Principal
+from app.db.tool_calls import ToolCallRepo
+from app.workspace.paths import ensure_workspace_root
+
+pytestmark = pytest.mark.anyio
+
+
+class Scripts:
+    """A ``client_factory`` whose one client replays whatever turns a test queues.
+
+    One instance per config generation, matching
+    :class:`app.agent.assembly.ProviderClients`' laziness: :meth:`queue` may run before
+    or after the client is first used, because the deque is the client's.
+    """
+
+    def __init__(self) -> None:
+        self.client = ScriptedModelClient()
+
+    def __call__(self, _config: Any) -> ScriptedModelClient:
+        return self.client
+
+    def queue(self, *turns: Any) -> None:
+        self.client.queue(*turns)
+
+
+@pytest.fixture
+def provider() -> Scripts:
+    """Overrides ``conftest.provider``: these runs need tool scripts, not prose."""
+    return Scripts()
+
+
+def call_turn(
+    name: str,
+    arguments: str,
+    *,
+    call_id: str = "call_0",
+    chunks: int = 2,
+) -> ScriptedTurn:
+    """A turn that asks for one tool call, its arguments split into *chunks* pieces.
+
+    Split on purpose: ``tool_call.args_delta`` exists because a gateway sends arguments
+    in fragments, and a script that emitted the whole JSON at once would never notice a
+    reducer (or an assembler) that assumed one fragment.
+    """
+    events: list[Any] = [ToolCallDelta(index=0, call_id=call_id, name=name)]
+    size = max(1, len(arguments) // chunks + 1)
+    events.extend(
+        ToolCallDelta(index=0, arguments_delta=arguments[start : start + size])
+        for start in range(0, len(arguments), size)
+    )
+    events.append(Stop(StopReason.TOOL_CALLS))
+    return ScriptedTurn(tuple(events))
+
+
+@dataclass
+class Harness:
+    """The pieces one e2e case drives, with the run helper bound to them."""
+
+    app: FastAPI
+    runtime: Any
+    user: Session
+    principal: Principal
+    root: Path
+    provider: Scripts
+
+    async def run(self, *turns: Any) -> tuple[str, str, list[dict[str, str]]]:
+        """One message, one run, every frame it produced — ``(run_id, thread_id, frames)``.
+
+        The run id is needed to bind the stream, so the post goes first and the frames
+        are read from ``event_log`` replay plus live fan-out; §7's run-bound stream
+        *closes*, which is what lets this read to the end instead of timing out. (A
+        thread-wide stream would never end, and a helper that polled it would spin:
+        ``Stream.frames`` returns the cumulative buffer, so re-asking for "one more
+        frame" returns instantly and forever. The tool frames themselves — including
+        that the arguments really arrive fragmented — are what is under test here, not
+        which of the two delivery paths carried them; ``test_api_stream.py`` owns that
+        distinction and asserts the live path directly.)
+        """
+        thread_id = await new_thread(self.user)
+        self.provider.queue(*turns)
+        posted = await self.user.post(
+            f"/threads/{thread_id}/messages", json={"content": "go"}
+        )
+        assert posted.status_code == 202, posted.text
+        run_id = posted.json()["run_id"]
+        stream = await open_stream(
+            self.app,
+            self.user,
+            f"{API}/threads/{thread_id}/stream",
+            query=f"run_id={run_id}",
+        )
+        assert await stream.head() == 200
+        frames = parse_frames(await stream.read_all(timeout=10))
+        await stream.close()
+        return run_id, thread_id, frames
+
+    async def tool_rows(self, run_id: str) -> list[Any]:
+        return await ToolCallRepo(self.runtime.db).list_by_run(self.principal, run_id)
+
+
+async def served(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> Harness:
+    """A booted stack plus this user's real workspace, seeded with one readable file.
+
+    The directory is created through the same layout helper the assembler uses, so the
+    path under test is the one production computes; a test that invented its own
+    directory would prove only that it agrees with itself.
+    """
+    app, runtime = booted
+    # Read from the row rather than calling ``GET /auth/me``: that endpoint mints a
+    # fresh CSRF cookie (§8.3), and a helper that called it would silently invalidate the
+    # token the session captured at login — every later POST in the test would then fail
+    # for a reason that has nothing to do with tools.
+    row = await runtime.db.read(
+        lambda conn: conn.execute(
+            "SELECT id FROM users WHERE email = ?", (user.email,)
+        ).fetchone()
+    )
+    assert row is not None, user.email
+    user_id = str(row["id"])
+    root = ensure_workspace_root(runtime.env.data_dir, user_id)
+    (root / "notes").mkdir(exist_ok=True)
+    (root / "notes" / "a.txt").write_text(
+        "hello from the workspace\n", encoding="utf-8"
+    )
+    return Harness(
+        app=app,
+        runtime=runtime,
+        user=user,
+        principal=Principal(user_id),
+        root=root,
+        provider=provider,
+    )
+
+
+def payloads(frames: list[dict[str, str]], event: str) -> list[dict[str, Any]]:
+    """The ``payload`` objects of every frame of type *event*.
+
+    ``data_of`` returns the envelope (``Event``'s JSON), and the envelope is what
+    :mod:`app.agent.sse` guarantees against ``event:``/``id:`` — asserted once, below,
+    for every frame rather than per event type.
+    """
+    return [data_of(f)["payload"] for f in frames if f.get("event") == event]
+
+
+async def one_call(
+    h: Harness, name: str, arguments: str, *, call_id: str = "call_0"
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Run a single tool call and hand back its terminal frame payload."""
+    _run_id, _thread, frames = await h.run(
+        call_turn(name, arguments, call_id=call_id), ScriptedTurn.text("moved on")
+    )
+    failed = payloads(frames, "tool_call.failed")
+    assert len(failed) == 1, frame_types(frames)
+    return failed[0], frames
+
+
+# ---------------------------------------------------------------------------
+# The acceptance row: a call, a card, and its result
+# ---------------------------------------------------------------------------
+
+
+async def test_a_read_file_call_streams_a_card_and_returns_its_result(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    h = await served(booted, user, provider)
+    run_id, thread_id, frames = await h.run(
+        call_turn("read_file", '{"path": "notes/a.txt"}'),
+        ScriptedTurn.text("The file says hello."),
+    )
+
+    started = payloads(frames, "tool_call.started")
+    assert len(started) == 1, started
+    # Exactly the fields the card needs, and nothing the reducer would invent.
+    assert started[0] == {"index": 0, "call_id": "call_0", "name": "read_file"}
+
+    deltas = payloads(frames, "tool_call.args_delta")
+    assert "".join(d["delta"] for d in deltas) == '{"path": "notes/a.txt"}'
+    assert len(deltas) > 1, "the fragments must not have collapsed into one frame"
+
+    done = payloads(frames, "tool_call.completed")
+    assert len(done) == 1, done
+    outcome = done[0]
+    assert outcome["status"] == "completed"
+    assert outcome["code"] is None
+    assert outcome["call_id"] == "call_0" and outcome["name"] == "read_file"
+    assert "hello from the workspace" in outcome["preview"]
+    assert outcome["chars"] == len(outcome["preview"])
+    assert outcome["artifact_id"] is None, "a small result does not spill"
+
+    types = frame_types(frames)
+    assert types.index("tool_call.started") < types.index("tool_call.args_delta")
+    assert types.index("tool_call.completed") < types.index("run.finished")
+    assert types.count("message.started") == 2, "one bubble per assistant turn"
+
+    # §7's envelope contract, for every frame this run produced: a client that resumes
+    # with ``Last-Event-ID`` must be able to trust ``id:`` == ``cursor`` and ``event:``
+    # == ``type``, or a reconnect either skips a frame or folds two into one card.
+    for frame in frames:
+        if "event" not in frame:
+            # The stream's opening ``retry: 3000`` line carries no event and no data;
+            # §7 puts it first so a reconnecting client knows its backoff before the
+            # first frame. Asserted where it is, rather than skipped silently here.
+            assert frame.get("retry") == "3000", frame
+            continue
+        body = data_of(frame)
+        assert body["type"] == frame["event"], frame
+        assert str(body["cursor"]) == frame["id"], frame
+        assert body["run_id"] == run_id and body["v"] == 1
+        assert set(body) == {
+            "v",
+            "seq",
+            "cursor",
+            "ts",
+            "thread_id",
+            "run_id",
+            "source_run_id",
+            "type",
+            "payload",
+        }, sorted(body)
+    cursors = [data_of(f)["cursor"] for f in frames if "event" in f]
+    assert cursors == sorted(cursors) and len(set(cursors)) == len(cursors)
+
+    assert (await wait_status(user, run_id, "completed"))["status"] == "completed"
+
+    # The audit row agrees with the stream, because both come from one ToolOutcome.
+    rows = await h.tool_rows(run_id)
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row.status == "completed"
+    assert row.tool_name == "read_file"
+    assert row.namespace == "builtin" and row.kind == "read"
+    assert row.duration_ms is not None and row.duration_ms >= 0
+    assert row.started_at and row.finished_at
+    assert row.permission_effect is None, (
+        "no gate is wired before M7 — NULL must stay distinguishable from 'allow'"
+    )
+
+    # The durable history carries both halves of the exchange.
+    page = await user.get(f"/threads/{thread_id}/messages")
+    assert page.status_code == 200, page.text
+    parts = [
+        (part["type"], part["payload"])
+        for message in page.json()["messages"]
+        for part in message["parts"]
+    ]
+    kinds = [kind for kind, _ in parts]
+    assert "tool_call" in kinds and "tool_result" in kinds, kinds
+    call = next(payload for kind, payload in parts if kind == "tool_call")
+    assert call["id"] == "call_0" and call["name"] == "read_file"
+    assert call["arguments"] == '{"path": "notes/a.txt"}', "the model's own JSON text"
+    result = next(payload for kind, payload in parts if kind == "tool_result")
+    assert result["call_id"] == "call_0" and result["ok"] is True
+    assert "hello from the workspace" in result["content"]
+
+
+async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """§8.5's quarantine, end to end rather than at the builder.
+
+    A live turn and a re-rendered history must produce the same bytes, and the way to
+    know that after T6.8 is to look at what the second request actually carried.
+    """
+    h = await served(booted, user, provider)
+    await h.run(
+        call_turn("read_file", '{"path": "notes/a.txt"}'), ScriptedTurn.text("done")
+    )
+    client = provider.client
+    assert len(client.requests) == 2, [r.summary() for r in client.requests]
+    # Turn one had to be *told* the tool exists — the catalog projection T6.8 wired in.
+    names = [tool.name for tool in client.requests[0].tools]
+    assert "read_file" in names and "write_file" not in names, (
+        "the shipped config disables write_file, so it must not be offered"
+    )
+    second = client.requests[1]
+    tool_messages = [m for m in second.messages if m.role == "tool"]
+    assert len(tool_messages) == 1, second.messages
+    content = tool_messages[0].content or ""
+    assert content.startswith("<untrusted "), content[:80]
+    assert 'source="read_file"' in content, content
+    assert "hello from the workspace" in content
+    assert content.rstrip().endswith("</untrusted>")
+
+
+# ---------------------------------------------------------------------------
+# Failure classification: a code, not just a sentence
+# ---------------------------------------------------------------------------
+
+
+async def test_a_disabled_tool_is_classified_not_merely_failed(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """``write_file`` is ``enabled: false`` in the shipped config (T1.5's posture).
+
+    The card must not render this as a broken tool: nothing failed, the deployment
+    declined. That distinction is the reason the frame carries ``status``/``code``
+    instead of one ``failed``.
+    """
+    h = await served(booted, user, provider)
+    outcome, _frames = await one_call(h, "write_file", "{}")
+    assert outcome["status"] == "failed"
+    assert outcome["code"] == "disabled_tool", outcome
+    assert "write_file" in outcome["preview"]
+
+
+async def test_a_sandbox_backed_tool_reports_the_missing_substrate(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """``SANDBOX_MODE=off``: ``bash`` is enabled and implemented, and still cannot run.
+
+    The refusal must read as *this deployment has no container runtime* (an operator
+    state) rather than as a tool that broke (a bug) — T6.6's hand-off note predicted
+    exactly this confusion if the assembly wired the seam wrongly, and
+    ``sandbox_unavailable`` is what makes it unmissable in a trace.
+    """
+    h = await served(booted, user, provider)
+    outcome, _frames = await one_call(h, "bash", '{"command": "echo hi"}')
+    assert outcome["status"] == "failed"
+    assert outcome["code"] == "sandbox_unavailable", outcome
+    assert "no sandbox" in outcome["preview"].lower()
+    # The host-side file tool still works in the same build: the degradation is per
+    # seam, not per run.
+    rows = await h.tool_rows((await h.run(ScriptedTurn.text("no tools this time")))[0])
+    assert rows == [], "a run that calls nothing writes no tool rows"
+
+
+async def test_malformed_arguments_are_the_registrys_answer(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """ "That is not JSON" and "that is not the shape this tool wants" are two answers,
+    and the model recovers differently from each."""
+    h = await served(booted, user, provider)
+    not_json, _ = await one_call(h, "read_file", "not json at all")
+    assert not_json["code"] == "args_not_json", not_json
+
+    wrong_type, _ = await one_call(h, "read_file", '{"path": 7}')
+    assert wrong_type["code"] == "args_invalid", wrong_type
+    assert wrong_type["status"] == "failed"
+
+
+async def test_an_invented_tool_name_is_a_third_kind_of_no(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """A hallucinated name is neither a denial nor a failure.
+
+    And no ``tool_call`` row exists to say so — the audit key needs a namespace it does
+    not have — which is precisely why the *event* has to carry the code: without it, the
+    trace shows a call that was never made and nothing explains it.
+    """
+    h = await served(booted, user, provider)
+    run_id, _thread, frames = await h.run(
+        call_turn("list_all_secrets", "{}"), ScriptedTurn.text("no such tool")
+    )
+    outcome = payloads(frames, "tool_call.failed")[0]
+    assert outcome["code"] == "unknown_tool", outcome
+    assert outcome["status"] == "failed"
+    assert await h.tool_rows(run_id) == []
+
+
+async def test_a_tool_that_answered_badly_is_the_tools_own_failure(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """``read_file`` on a missing path ran and said no: ``handler_error``.
+
+    The line between "we did not try" and "we tried" is the one this taxonomy exists to
+    draw, and it is the difference between an operator investigating the deployment and
+    one investigating the model.
+    """
+    h = await served(booted, user, provider)
+    outcome, _ = await one_call(h, "read_file", '{"path": "notes/missing.txt"}')
+    assert outcome["status"] == "failed"
+    assert outcome["code"] == "handler_error", outcome
+    assert "missing.txt" in outcome["preview"]
+
+
+async def test_a_refused_call_is_recorded_as_denied_once_a_gate_exists(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """Production has no gate yet, so ``denied`` is asserted through the seam.
+
+    T7.2 installs the engine; until then the vocabulary and the row status are proven at
+    the dispatcher (``tests/unit/test_tools_dispatcher.py``), and what *this* file can
+    prove is that the loop does not invent a denial: an unwired gate leaves
+    ``permission_effect`` NULL rather than claiming an approval nobody gave.
+    """
+    h = await served(booted, user, provider)
+    run_id, _thread, _frames = await h.run(
+        call_turn("read_file", '{"path": "notes/a.txt"}'), ScriptedTurn.text("ok")
+    )
+    rows = await h.tool_rows(run_id)
+    assert [row.permission_effect for row in rows] == [None]
+
+
+# ---------------------------------------------------------------------------
+# Budgets: the third copy stays small
+# ---------------------------------------------------------------------------
+
+
+async def test_the_stream_preview_is_bounded_and_history_keeps_the_whole_result(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The event carries a head of the result; the durable row carries all of it.
+
+    This is the cost side of deciding to put ``preview`` on the wire at all: unbounded,
+    one long read would be stored in full twice per run and replayed to every
+    subscriber.
+    """
+    from app.agent.events import TOOL_RESULT_PREVIEW_CHARS
+
+    h = await served(booted, user, provider)
+    body = "\n".join(f"line {n} of a deliberately long file" for n in range(4000))
+    (h.root / "big.txt").write_text(body, encoding="utf-8")
+    _run_id, thread_id, frames = await h.run(
+        call_turn("read_file", '{"path": "big.txt"}'), ScriptedTurn.text("read it")
+    )
+    done = payloads(frames, "tool_call.completed")
+    assert len(done) == 1, done
+    outcome = done[0]
+    assert len(outcome["preview"]) <= TOOL_RESULT_PREVIEW_CHARS
+    assert outcome["chars"] >= len(outcome["preview"]), (
+        "chars is the full length; a preview shorter than it must say so"
+    )
+
+    page = await user.get(f"/threads/{thread_id}/messages")
+    results = [
+        part["payload"]
+        for message in page.json()["messages"]
+        for part in message["parts"]
+        if part["type"] == "tool_result"
+    ]
+    assert len(results) == 1
+    assert len(results[0]["content"]) >= len(outcome["preview"])

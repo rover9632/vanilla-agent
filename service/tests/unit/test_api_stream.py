@@ -281,6 +281,38 @@ async def test_hanging_up_does_not_cancel_the_run(
     assert (await user.get(f"/runs/{run_id}")).json()["status"] == "cancelled"
 
 
+async def test_the_cancel_response_itself_reports_the_terminal_row(
+    booted: tuple[FastAPI, Any], user: Session, provider: ProviderFactory
+) -> None:
+    """Q11's second face: the cancel answer must not contradict the act it performed.
+
+    ``request_cancel`` writes the durable flag and *interrupts* the task, then returns —
+    the terminal row is written afterwards, by the run's own ``except CancelledError``
+    handler, on a later turn of the event loop. Any read that lands in that window used to
+    see ``running``, and this endpoint's response is exactly such a read: the client that
+    pressed "stop" was told "still running" by the request that stopped it. The
+    supervisor now waits a bounded moment for the interrupted task to record itself
+    (:data:`app.agent.runner.DEFAULT_CANCEL_SETTLE_S`), which makes this a single-request
+    guarantee rather than a race a retry can paper over.
+    """
+    _app, _runtime = booted
+    thread_id = await new_thread(user)
+    provider.park = True
+    posted = await user.post(
+        f"/threads/{thread_id}/messages", json={"content": "stop me"}
+    )
+    run_id = posted.json()["run_id"]
+    await asyncio.sleep(0.05)  # the run is parked inside the stream by now
+
+    cancelled = await user.post(f"/runs/{run_id}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    body = cancelled.json()
+    assert body["status"] == "cancelled", body
+    assert body["requested"] is True and body["interrupted"] is True
+    # The row and the response agree without a second request, which is what the wait buys.
+    assert (await user.get(f"/runs/{run_id}")).json()["status"] == "cancelled"
+
+
 # ---------------------------------------------------------------------------
 # resume arguments, and the refusals
 # ---------------------------------------------------------------------------

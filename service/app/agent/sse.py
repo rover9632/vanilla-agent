@@ -966,6 +966,15 @@ class EventHub:
                         seen_terminal = True
                 if len(rows) >= limit:
                     continue  # a full page means more rows are already waiting
+                # A wakeup that arrived during this round means there are durable rows
+                # this replay did not see, so the next round must read them — checking
+                # this *before* the "is anyone still writing?" question below is the fix
+                # for Q11's third face: a terminal event can commit, signal this
+                # subscription and release its recorder in the window between the replay
+                # snapshot and that check, and ending there would drop frames that were
+                # already durable. Their flag being set is the proof; the row is not.
+                if sub.signalled:
+                    continue
                 # Only while no terminal frame has been seen: afterwards the row reads
                 # terminal precisely because frames may still be following it.
                 if not seen_terminal and await self._finished_quietly(

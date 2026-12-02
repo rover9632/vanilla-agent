@@ -81,6 +81,13 @@ class SighupReloader:
         # T2.6: audit sink (lifespan passes a closure over AuditRepo so
         # the config layer keeps not importing the db layer).
         self._audit = audit
+        #: Post-reload collaborators (T6.8: the sandbox's limits). Registered by the
+        #: assembly, never by the config layer — which is exactly why they exist: a
+        #: long-lived object that reads a per-generation value has to be *told* it
+        #: changed, and the reloader is the only component that knows a generation was
+        #: accepted. Like ``audit``, a failure here cannot flip the outcome (the new
+        #: snapshot is already serving); it is logged against the collaborator's name.
+        self._after: list[tuple[str, Callable[[ReloadReport], Awaitable[None]]]] = []
         self._task: asyncio.Task[ReloadReport] | None = None
         self._installed_loop: asyncio.AbstractEventLoop | None = None
         self.last_report: ReloadReport | None = None
@@ -100,6 +107,18 @@ class SighupReloader:
             self._installed_loop = None
 
     # -- signal path -----------------------------------------------------------
+
+    def add_after_reload(
+        self, hook: Callable[[ReloadReport], Awaitable[None]], *, name: str = "hook"
+    ) -> None:
+        """Register a collaborator to notify after an accepted reload.
+
+        Call it before :meth:`install` (the assembly's order): a signal that lands
+        while a hook is being added would otherwise notify a list the caller believes
+        is still empty. Nothing here is thread-safe by design — the reloader only ever
+        runs on the loop it was installed on.
+        """
+        self._after.append((name, hook))
 
     def _fire(self) -> None:  # loop signal callback: sync, must stay fast
         if self._task is not None and not self._task.done():
@@ -138,6 +157,17 @@ class SighupReloader:
                 len(self._store.current.sources),
                 sum(1 for i in report.issues if i.level == "warning"),
             )
+            for name, hook in self._after:
+                # Runs only on the accepted path: a refused reload left the old
+                # snapshot serving, so notifying collaborators would tell a long-lived
+                # object to adopt limits nobody approved. Same non-negotiable rule as
+                # the audit sink — a broken hook does not change the outcome, because
+                # the store already moved and rolling it back here would be a worse
+                # lie than one stale component plus an exception in the log.
+                try:
+                    await hook(report)
+                except Exception:
+                    log.exception("after-reload hook failed: %s", name)
         else:
             log.error(
                 "config reload REFUSED — still serving v%d; %d "

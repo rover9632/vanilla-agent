@@ -16,11 +16,12 @@ bookkeeps. That split is the reason the security-critical flags
 asserted byte-for-byte in hermetic tests *and* observed end-to-end in the
 docker suite — the flag list cannot drift from what the unit cases pin.
 
-Scope decisions (user, before work): this module is **not** wired into
-``app/main.py`` yet — boot probe + Runtime field + housekeeping start land
-with T6.8's assembly, because a service that fails boot on a docker-less
-dev box (and a full HTTP test suite that starts the real app) would pay
-for an engine no tool calls yet. Capacity policy follows §8.10b:
+Scope decisions: wired by T6.8 into ``app/main.py`` — ``Runtime.sandbox`` plus a
+boot probe and a housekeeping start — under an env-decided posture (``SANDBOX_MODE``:
+``auto`` degrades loudly when the probe fails, ``required`` aborts boot, ``off`` never
+shells out to docker) precisely because a service that died on a docker-less dev box
+(and a full HTTP test suite that starts the real app) would pay for an engine no tool
+called. See ``docs/sandbox.md`` §5. Capacity policy follows §8.10b:
 ``ensure`` refuses growth (SandboxCapacityError → the 429 path), the LRU
 lives only in :meth:`DockerSandbox.reconcile`.
 

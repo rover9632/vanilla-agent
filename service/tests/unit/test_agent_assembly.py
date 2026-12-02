@@ -516,6 +516,67 @@ async def test_a_double_release_cannot_touch_a_rebuilt_generation() -> None:
     assert clients.stats()["closed"] == 2
 
 
+def test_aclose_drains_closers_without_liveloading() -> None:
+    """Q11's first face, pinned as a regression rather than as a story.
+
+    The shape that wedged: :meth:`ProviderClients._retire` removes a closer from
+    ``_closers`` in a *done-callback*, and a finished task's callbacks are scheduled, not
+    run. When ``aclose`` was entered with a closer already done — which is the normal
+    shutdown case — ``await gather(all-done tasks)`` returned without ever suspending, so
+    the drain re-tested a set that nothing on that turn of the loop could empty. The
+    process sat at 100% of one core inside a ready-callback, and SIGINT could not end it,
+    because the callbacks that would have were the ones being starved.
+
+    Asserted on a **thread** with its own loop and a bounded join, because that is the
+    only honest way to test a livelock: an ``asyncio.wait_for`` around the same spinning
+    loop cannot fire either, so a "timeout" written the obvious way would hang the suite
+    instead of failing it. The main thread's timer is outside the starved loop, so the
+    join returns, the assertion says which case is broken, and the daemon thread dies with
+    the process if it somehow did not.
+    """
+    import threading
+
+    outcome: dict[str, Any] = {}
+
+    async def scenario() -> None:
+        clients = ProviderClients(factory=lambda _config: TrackedScript())
+        lease = clients.acquire(make_snapshot())
+        closer = asyncio.create_task(_noop())
+        lease.release()  # spawns the real closer, tracked in _closers
+        await closer  # now done, with its scheduled callbacks still unrun
+        # The state that mattered, stated directly instead of raced for: a tracked closer
+        # whose task is complete while its removal is still a queued callback. Reaching it
+        # by timing the release race is possible (that is how the suite hit it) and is not
+        # what this test is about — the drain's termination is.
+        for task in list(clients._closers):
+            if not task.done():
+                await task
+        assert clients._closers and all(t.done() for t in clients._closers)
+        await clients.aclose()
+        outcome["closed"] = clients.stats()["closed"]
+        outcome["remaining"] = len(clients._closers)
+
+    async def _noop() -> None:
+        return None
+
+    def runner() -> None:
+        try:
+            asyncio.run(scenario())
+        except BaseException as exc:  # noqa: BLE001 - reported to the asserting thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=runner, daemon=True)
+    thread.start()
+    thread.join(timeout=15.0)
+    assert not thread.is_alive(), (
+        "ProviderClients.aclose did not return: the closer drain is spinning again "
+        "(see docs/plan.md §13.2-Q11)"
+    )
+    assert "error" not in outcome, outcome["error"]
+    assert outcome["remaining"] == 0
+    assert outcome["closed"] >= 1
+
+
 async def test_a_client_without_a_release_method_is_still_released() -> None:
     """The ModelClient protocol does not require ``aclose`` (the scripted client owns
     nothing), so the lease must not assume the coroutine exists."""

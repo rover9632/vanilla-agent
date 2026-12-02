@@ -20,10 +20,32 @@ import type { MessagePartView, MessageView } from "@/types/generated/api";
  * raw HTML unless `rehype-raw` is added, which it deliberately is not.
  */
 
+/** The states a tool card can show. `streaming` is the fold's own state (no terminal
+ *  frame yet); the rest are the wire's `tool_call.*` payload `status`, which is why
+ *  `denied` and `cancelled` are separate from `failed` rather than collapsed into it: a
+ *  rule that stopped a call and a call that broke are different things to tell a user,
+ *  and both arrive on the same event type. */
+export type ToolState =
+  "streaming" | "completed" | "failed" | "denied" | "cancelled";
+
 export interface RenderedTool {
+  /** The tool name, or a placeholder when the stream never carried one (a card
+   *  reconstructed from argument fragments below our resume cursor — reducer rule 3). */
   label: string;
-  state: "streaming" | "completed" | "failed";
-  detail: string | null;
+  state: ToolState;
+  /** The arguments as JSON **text**, never parsed: a partial fragment is not a value, and
+   *  guessing at one here would mean the card and the model disagree about what was asked
+   *  for. */
+  args: string | null;
+  /** What it returned: the stream's bounded preview while the run is live, the persisted
+   *  part's content in history. `null` until either exists. */
+  result: string | null;
+  /** The whole result's length, when known — what makes a bounded `result` say so. */
+  chars: number | null;
+  /** Machine-readable reason for a non-success (`app.tools.base.ToolFailure`), shown next
+   *  to the state word so a `timeout` and a `sandbox_unavailable` are distinguishable
+   *  without reading prose. */
+  code: string | null;
 }
 
 export interface RenderedMessage {
@@ -83,17 +105,30 @@ function appendPart(
     case "tool_call": {
       tools.push({
         label: field("name") ?? "tool",
+        // History has no "in flight" state: a row exists, so the call ended. What it
+        // ended *as* comes from the matching `tool_result` part below, and until then
+        // "completed" is the honest default for a row the run managed to persist.
         state: "completed",
-        detail: field("arguments"),
+        args: field("arguments"),
+        result: null,
+        chars: null,
+        code: null,
       });
       return;
     }
     case "tool_result": {
       const ok = payload["ok"];
+      const content = field("content");
       tools.push({
         label: field("name") ?? "tool result",
         state: ok === false ? "failed" : "completed",
-        detail: field("content"),
+        args: null,
+        result: content,
+        chars: content === null ? null : content.length,
+        // Not in the stored payload: the classification is the *event's* job (T6.8), and
+        // the row that keeps it is `tool_call` — read by the trace view (T10.4), not by a
+        // chat transcript that already shows the sentence.
+        code: null,
       });
       return;
     }
@@ -118,7 +153,10 @@ export function fromBubble(
     tools: bubble.toolCalls.map((call) => ({
       label: call.name ?? "tool",
       state: call.status,
-      detail: call.args === "" ? null : call.args,
+      args: call.args === "" ? null : call.args,
+      result: call.preview,
+      chars: call.resultChars,
+      code: call.code,
     })),
     note: noteFor(run, bubble, isLast),
     streaming,
@@ -209,13 +247,7 @@ export function MessageRow({ message }: { message: RenderedMessage }) {
               key={`${message.key}:tool:${index}`}
               className="rounded border border-stone-200 bg-stone-50 px-2 py-1 text-xs"
             >
-              <span className="font-mono">{tool.label}</span>
-              <span className="ml-2 text-stone-500">{tool.state}</span>
-              {tool.detail !== null ? (
-                <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-600">
-                  {tool.detail}
-                </pre>
-              ) : null}
+              <ToolCard tool={tool} />
             </li>
           ))}
         </ul>
@@ -237,5 +269,79 @@ export function MessageRow({ message }: { message: RenderedMessage }) {
         </p>
       )}
     </article>
+  );
+}
+
+/** The state word a card shows. `code` rides along because "failed" alone does not
+ *  distinguish a timeout from a deployment with no sandbox, and reading the tool's own
+ *  sentence to find out is the thing the code exists to avoid. */
+const STATE_WORDS: Record<ToolState, string> = {
+  streaming: "running",
+  completed: "done",
+  failed: "failed",
+  denied: "denied",
+  cancelled: "cancelled",
+};
+
+function ToolCard({ tool }: { tool: RenderedTool }) {
+  // Open when the call did not succeed, collapsed when it did: an unexplained refusal is
+  // what a user needs without clicking, while a row of successful `read_file` cards should
+  // not turn the transcript into a wall of output. Nothing is withheld either way — only
+  // ordered — since both bodies are one click away.
+  const open = tool.state !== "completed";
+  const bounded =
+    tool.chars !== null &&
+    tool.result !== null &&
+    tool.result.length < tool.chars;
+  return (
+    <details open={open}>
+      <summary className="flex cursor-pointer items-baseline gap-2">
+        <span className="font-mono font-medium text-stone-700">
+          {tool.label}
+        </span>
+        <span
+          className={
+            tool.state === "streaming"
+              ? "text-stone-400"
+              : tool.state === "completed"
+                ? "text-stone-500"
+                : "text-amber-700"
+          }
+        >
+          {STATE_WORDS[tool.state]}
+        </span>
+        {tool.code !== null ? (
+          <span className="font-mono text-[11px] text-stone-500">
+            {tool.code}
+          </span>
+        ) : null}
+        {bounded ? (
+          <span className="text-[11px] text-stone-400">
+            {tool.result === null ? 0 : tool.result.length} of {tool.chars}{" "}
+            characters
+          </span>
+        ) : null}
+      </summary>
+      {tool.args !== null ? (
+        <div className="mt-1">
+          <div className="text-[11px] uppercase tracking-wide text-stone-400">
+            arguments
+          </div>
+          <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-600">
+            {tool.args}
+          </pre>
+        </div>
+      ) : null}
+      {tool.result !== null ? (
+        <div className="mt-1">
+          <div className="text-[11px] uppercase tracking-wide text-stone-400">
+            result
+          </div>
+          <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-stone-600">
+            {tool.result}
+          </pre>
+        </div>
+      ) : null}
+    </details>
   );
 }

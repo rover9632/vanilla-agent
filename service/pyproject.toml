@@ -77,3 +77,15 @@ markers = [
 ]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A hung case must fail loudly instead of hanging the gate (§13.2-Q11's first face was
+# a livelock: the process burned one core inside a ready-callback, and SIGINT could not
+# end it). `faulthandler` is a stdlib plugin, so this costs no dependency and no new
+# permission, and unlike a retry it leaves the evidence: a stack dump of the spinning
+# frame, which is how that bug was found in the first place.
+#
+# Deliberately the builtin timeout rather than `pytest-timeout`'s cooperative one: a
+# spin between event-loop callbacks never reaches a `sys.settrace` line in a *test*
+# function, so the method that matters here is the SIGSEGV-style dump. 600s is far
+# above the slowest legitimate case (the whole hermetic suite runs in minutes), so a
+# hit means "this test cannot finish", not "the machine was busy".
+faulthandler_timeout = 600

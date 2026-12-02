@@ -313,6 +313,99 @@ describe("tool calls (§4's tool_call vocabulary)", () => {
     expect(card.resultChars).toBe(42);
   });
 
+  it("keeps a denial distinct from a failure (T6.8's status/code)", () => {
+    // There is no `tool_call.denied` event — the vocabulary is frozen (§6.2) — so a
+    // denial arrives as `tool_call.failed` with a `status` that says otherwise. Folding
+    // on the event type would render "a rule stopped this" as "this broke".
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "tool_call.started",
+        payload: { index: 0, call_id: "call_a", name: "bash" },
+      }),
+      makeEvent({
+        type: "tool_call.failed",
+        payload: {
+          call_id: "call_a",
+          name: "bash",
+          status: "denied",
+          code: "denied",
+          chars: 60,
+          preview: "tool bash was not run: a permission rule denies it",
+          artifact_id: null,
+        },
+      }),
+    );
+    const card = runs(state)[0].bubbles[0].toolCalls[0];
+    expect(card.status).toBe("denied");
+    expect(card.code).toBe("denied");
+    expect(card.preview).toContain("permission rule");
+    expect(card.artifactId).toBeNull();
+  });
+
+  it("carries the preview and its bound so a cut result says so", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({
+        type: "tool_call.started",
+        payload: { index: 0, call_id: "call_a", name: "read_file" },
+      }),
+      makeEvent({
+        type: "tool_call.completed",
+        payload: {
+          call_id: "call_a",
+          name: "read_file",
+          status: "completed",
+          code: null,
+          chars: 41902,
+          preview: "line 1 of many",
+          artifact_id: "art_1",
+        },
+      }),
+    );
+    const card = runs(state)[0].bubbles[0].toolCalls[0];
+    expect(card.preview).toBe("line 1 of many");
+    expect(card.resultChars).toBe(41902);
+    expect(card.artifactId).toBe("art_1");
+    expect(card.resultChars).toBeGreaterThan(card.preview!.length);
+  });
+
+  it("fills in a card whose identity arrived after the slot opened", () => {
+    // A gateway may open a slot with an argument fragment and send `call_id`/`name`
+    // later; the loop then re-emits `started` for the same index. Merging is what lets
+    // the later outcome frame find the card by id at all.
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 0 } }),
+      makeEvent({ type: "tool_call.started", payload: { index: 0 } }),
+      makeEvent({
+        type: "tool_call.args_delta",
+        payload: { index: 0, delta: "{}" },
+      }),
+      makeEvent({
+        type: "tool_call.started",
+        payload: { index: 0, call_id: "call_late", name: "glob" },
+      }),
+      makeEvent({
+        type: "tool_call.completed",
+        payload: {
+          call_id: "call_late",
+          name: "glob",
+          status: "completed",
+          code: null,
+          chars: 8,
+          preview: "a.txt\n",
+          artifact_id: null,
+        },
+      }),
+    );
+    const cards = runs(state)[0].bubbles[0].toolCalls;
+    expect(cards).toHaveLength(1);
+    expect(cards[0].name).toBe("glob");
+    expect(cards[0].callId).toBe("call_late");
+    expect(cards[0].args).toBe("{}");
+    expect(cards[0].status).toBe("completed");
+  });
+
   it("keeps a card it only saw args for, with the name unknown", () => {
     // Resume above the announcement frame: better a card with a blank name than text
     // thrown away.

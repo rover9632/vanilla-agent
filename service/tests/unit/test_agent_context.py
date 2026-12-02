@@ -88,6 +88,26 @@ CONTEXT_SOURCE = Path(__file__).resolve().parents[2] / "app" / "agent" / "contex
 # ---------------------------------------------------------------------------
 
 
+#: ``skill_load`` is enabled by default **in this module only**. Since T6.8 the shipped
+#: catalog default for the six not-yet-implemented names is disabled, and this file's
+#: subject is prompt assembly: the skills section is gated on that bit, so nearly every
+#: case here needs it on. A per-module default is the honest place for that assumption —
+#: stated in one spot, overridable by name, and the two tests that assert the dropped
+#: index pass ``enabled: False`` themselves rather than inheriting a surprise.
+_SKILL_LOAD_ON: dict[str, Any] = {"tools": {"skill_load": {"enabled": True}}}
+
+
+def _merge_tools(tools: Mapping[str, Any] | None) -> dict[str, Any]:
+    """This module's default tool config, with a test's overrides applied last."""
+    if not tools:
+        return dict(_SKILL_LOAD_ON)
+    merged: dict[str, Any] = {
+        "tools": {**_SKILL_LOAD_ON["tools"], **dict(tools.get("tools", {}))}
+    }
+    merged.update({key: value for key, value in tools.items() if key != "tools"})
+    return merged
+
+
 def make_snapshot(
     *,
     provider: Mapping[str, Any] | None = None,
@@ -133,7 +153,14 @@ def make_snapshot(
         loaded_at=DEFAULT_FAKE_START,
         sources=(),
         settings=settings,
-        tools=ToolConfig.model_validate(dict(tools or {})),
+        # `skill_load` is enabled by default *here* only. Since T6.8 the shipped catalog
+        # default for the six not-yet-implemented names is disabled, and this module's
+        # subject is prompt assembly: the skills section is gated on that bit, so most
+        # cases need it on. The two tests that assert the dropped index say so explicitly
+        # (see test_skill_index_dropped_when_skill_load_is_disabled), which is the shape
+        # the whole module should have had — an assumption stated is an assumption a
+        # config change can break loudly instead of silently.
+        tools=ToolConfig.model_validate(_merge_tools(tools)),
         permissions=merged_permissions,
         hooks=HookConfig(),
         mcp=merged_mcp,

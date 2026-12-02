@@ -148,6 +148,12 @@ class Event(BaseModel):
 
 没有 `CONFIG_CHANGED` 一类事件 —— 配置变更走 SIGHUP，快照版本可从 `run.config_version` 与运维 CLI 对账。
 
+**工具事件的载荷是类型化的（T6.8）**：`tool_call.*` 四个事件的 payload 由 `app/agent/events.py` 里的 pydantic 模型构造（`ToolCallStartedPayload` / `ToolArgsDeltaPayload` / `ToolCallOutcomePayload`），经 `scripts/gen_typescript.py` 的 WIRE 注册生成前端类型 —— 生产侧与客户端是同一份定义，改字段必然出现在 `make gen-ts` 的 diff 里。三条要点：
+
+- **`completed` 与 `failed` 共用一个载荷模型**，字段 `status` 取 `tool_call.status` 的四个终态（守卫用例钉成相等）。词汇表里没有也不会有 `tool_call.denied`：事件值发布后不改（§6.2 开头），所以"被规则拦下"靠 `tool_call.failed` + `status: "denied"` 表达。**按事件类型折叠会把"被拒"渲染成"坏了"**，这正是这个字段存在的理由。
+- **`code` 是具名失败码**（`app.tools.base.ToolFailure`，21 个值，每个都在 `test_tools_base.py` 里钉住了产出方），给审计与 UI 徽章用；`content`/`preview` 才是给模型读的句子。T13.7 的审计演练要求"不解析文本就能回答哪一步被什么拦住"，靠的是这个字段。
+- **`preview` 是有上限的结果头部**（`TOOL_RESULT_PREVIEW_CHARS`），`chars` 是整个结果的长度。完整内容仍然只在 `message_part` 与（溢出时的）artifact 里 —— 事件带 preview 是为了让直播中的卡片能显示结果，不是为了第三份全文。
+
 ### 6.3 SSE 机制
 
 - `GET /threads/{id}/stream?run_id=`：`event:` / `id: <cursor>` / `data: <Event JSON>`；连接时按 `Last-Event-ID`（或 `?after=`）先重放缺口再进入 live fan-out（每 thread 一个 EventHub，多订阅者）。

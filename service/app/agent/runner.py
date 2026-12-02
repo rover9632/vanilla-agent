@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -126,6 +127,15 @@ NOTE_BOOT_RECLAIM: Final = "reclaimed_at_boot"
 #: interrupting them. A mechanism default, not a policy: T13.5's shutdown pass
 #: decides what a deployment promises and whether this becomes a setting.
 DEFAULT_DRAIN_GRACE_S: Final = 5.0
+
+#: How long :meth:`RunManager.cancel` waits for an interrupted task to record its own
+#: terminal row before answering. Same order as the drain grace and for the same
+#: reason: a turn boundary is normally immediate, and the only thing that takes longer
+#: is work this process is deliberately letting finish (a tool call, an in-flight
+#: stream). Bounded because an HTTP request must not become a hang because the run it
+#: cancelled is slow — the cancel already succeeded, and the row will be written
+#: whether or not anybody is still reading (§13.2-Q11's read-after-cancel race).
+DEFAULT_CANCEL_SETTLE_S: Final = 5.0
 
 #: User-safe sentences for the ``error`` events the supervisor produces. The loop
 #: owns the text for every code it can produce; these are the two codes only the
@@ -586,6 +596,24 @@ class RunManager:
         interrupted = (
             handle.request_cancel(interrupt=interrupt) if handle is not None else False
         )
+        if interrupted and handle is not None:
+            # Give the interrupted task its own bounded chance to write the terminal row
+            # before this call returns (docs/plan.md §13.2-Q11, face 2). Without it,
+            # ``POST /runs/{id}/cancel`` answers ``status: "running"`` about a run it just
+            # cancelled — because ``request_cancel`` interrupts the task and *returns*,
+            # while the loop's ``except CancelledError`` writes the row some event-loop
+            # ticks later, and any read that lands in between sees the old row. The
+            # endpoint's own contract is that ``status`` describes the run, so the
+            # response should not disagree with the act.
+            #
+            # Bounded and silent on purpose: the wait is a courtesy to the reader, not a
+            # new guarantee. A run inside a long tool call may not reach a boundary before
+            # the deadline, and the cancel is no less durable when that happens — the
+            # flag is already written, and ``interrupted=True`` still says what this call
+            # did. :meth:`RunHandle.wait` uses ``asyncio.wait`` rather than ``wait_for`` on
+            # the task, so a client hanging up on this request cannot kill the run.
+            with suppress(TimeoutError, RuntimeError):
+                await handle.wait(timeout=DEFAULT_CANCEL_SETTLE_S)
         already_terminal = False
         if not flipped and not interrupted:
             # Both "already asked" and "already ended" answer False here, and the

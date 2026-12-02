@@ -55,7 +55,12 @@ from typing import TYPE_CHECKING, Any
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
 
-from app.agent.assembly import ClientFactory, ProviderClients, RunAssembler
+from app.agent.assembly import (
+    ClientFactory,
+    ProviderClients,
+    RunAssembler,
+    ToolRegistries,
+)
 from app.agent.runner import RunManager
 from app.agent.sse import EventHub
 from app.api.auth import build_router as build_auth_router
@@ -69,12 +74,13 @@ from app.auth.csrf import CsrfMiddleware
 from app.auth.deps import SessionAuthMiddleware
 from app.auth.registration import RegistrationService
 from app.auth.sessions import SessionService
-from app.config.reload import SighupReloader
+from app.config.reload import ReloadReport, SighupReloader
 from app.config.snapshot import ConfigStore
 from app.core.env import EnvSettings, config_environ, load_env
 from app.core.errors import install_error_handlers
 from app.core.logging import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import RateLimiter
+from app.db.artifacts import ArtifactStore
 from app.db.audit import AuditAction, AuditRepo
 from app.db.event_log import EventLogRepo
 from app.db.messages import MessageRepo
@@ -82,7 +88,10 @@ from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
 from app.db.sqlite import SqliteDatabase
 from app.db.threads import ThreadRepo
+from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.sandbox.base import sandbox_limits
+from app.sandbox.docker import DockerSandbox, ProbeReport
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -135,6 +144,23 @@ class Runtime:
     #: per-thread concurrency guard, the run row, the user message, history, then
     #: supervision (T5.2a). The routes in T5.2b call `submit()`.
     assembler: RunAssembler
+    #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
+    #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
+    #: the assembler because T12.x's hooks and T13.x's export paths need the same one
+    #: instance (one process, one content-addressed store — ADR-014's reasoning).
+    artifacts: ArtifactStore
+    #: The container substrate for the sandbox-backed tools (T6.8), or ``None`` when
+    #: this deployment has none: ``SANDBOX_MODE=off``, or ``auto`` with a runtime that
+    #: failed its probe. Typed as ``object`` because :mod:`app.tools` may not import
+    #: :mod:`app.sandbox` (a guard case in ``tests/unit/test_tools_registry.py``), and
+    #: this field is a pass-through to ``ToolContext.sandbox``, never a consumer here.
+    #: ``None`` is a *decided* state, not a missing one — which is why the probe runs in
+    #: :func:`build_runtime` and not later: ``Runtime`` is frozen, so "we asked and the
+    #: answer was no" has to be settled before the value exists.
+    sandbox: object | None = None
+    #: The probe's outcome, kept for the log and (T13.5's health surface) for ops.
+    #: ``None`` whenever ``sandbox`` is.
+    sandbox_probe: ProbeReport | None = None
 
 
 async def build_runtime(
@@ -238,6 +264,22 @@ async def build_runtime(
         if client_factory is None
         else ProviderClients(factory=client_factory)
     )
+
+    # 5b. Tools and their substrate (T6.8). The registry is per config generation
+    # (:class:`ToolRegistries`); the sandbox is per process, because a container is
+    # state a reload cannot recreate; artifacts are per process, because the store is
+    # content-addressed under ``DATA_DIR``.
+    artifacts = ArtifactStore(db, env.data_dir)
+    tool_calls = ToolCallRepo(db)
+    registries = ToolRegistries()
+    sandbox, sandbox_probe = await _build_sandbox(env, store)
+
+    # 5c. The reload hook that keeps the sandbox honest (docs/sandbox.md §5): limits
+    # are read per generation elsewhere, so a ``SIGHUP`` that changes
+    # ``max_live_containers``/``idle_ttl_s``/``network_mode`` has to reach this object
+    # or the capacity gate and the reaper keep serving the boot-time numbers forever.
+    _wire_sandbox_reload(reloader, store, sandbox)
+
     assembler = RunAssembler(
         store,
         threads=ThreadRepo(db),
@@ -247,6 +289,11 @@ async def build_runtime(
         hub=events,
         runner=runner,
         clients=clients,
+        registries=registries,
+        tool_calls=tool_calls,
+        artifacts=artifacts,
+        sandbox=sandbox,
+        data_dir=env.data_dir,
     )
     return Runtime(
         env=env,
@@ -260,7 +307,119 @@ async def build_runtime(
         events=events,
         clients=clients,
         assembler=assembler,
+        artifacts=artifacts,
+        sandbox=sandbox,
+        sandbox_probe=sandbox_probe,
     )
+
+
+async def _build_sandbox(
+    env: EnvSettings, store: ConfigStore
+) -> tuple[DockerSandbox | None, ProbeReport | None]:
+    """Decide the container posture once, at boot (``SANDBOX_MODE``).
+
+    Three answers, and the distinction that matters is between the last two: a
+    deployment that *declared* no sandbox (``off``) is a normal configuration and logs
+    INFO, while one that asked for isolation and did not get it (``auto`` with a
+    failing probe) is a deployment not behaving as its operator intended and logs
+    ERROR with the reason. Both leave the service serving; the file tools work either
+    way, and :mod:`app.tools.builtin._exec` turns the missing seam into a sentence the
+    model can read rather than a host-side fallback (§8.4's fail-closed direction —
+    fewer capabilities, never fewer guarantees).
+
+    ``required`` is ADR-005's strict reading: no substrate, no service. It raises
+    rather than returning, because a boot that silently became tool-less in a
+    deployment that demanded isolation is precisely the failure that prose alone
+    cannot protect against.
+    """
+    mode = env.sandbox_mode
+    if mode == "off":
+        log.info(
+            "sandbox disabled (SANDBOX_MODE=off): glob/grep/bash will report that "
+            "no sandbox is wired; the workspace file tools are unaffected"
+        )
+        return None, None
+    limits = sandbox_limits(store.current)
+    sandbox = DockerSandbox(limits=limits)
+    try:
+        report = await sandbox.probe()
+    except Exception as exc:
+        if mode == "required":
+            # A plain ``RuntimeError``, not an :class:`app.core.errors.AppError`:
+            # boot failures have no HTTP envelope and no error code a client reads —
+            # they are the process declining to exist, and the message is read by
+            # whoever started it.
+            raise RuntimeError(
+                f"the container runtime is required (SANDBOX_MODE=required) but the "
+                f"probe failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        log.error(
+            "sandbox probe failed; serving without a container substrate",
+            exc_info=exc,
+            extra={
+                "network_mode": str(limits.network_mode),
+                "image": limits.image,
+                "hint": (
+                    "glob/grep/bash will refuse readably. Fix the runtime or set "
+                    "SANDBOX_MODE=off to make the state intentional."
+                ),
+            },
+        )
+        return None, None
+    log.info(
+        "sandbox ready: image %s (%s), network_mode=%s, max_live_containers=%d",
+        report.image,
+        report.network_capability,
+        limits.network_mode,
+        limits.max_live_containers,
+    )
+    return sandbox, report
+
+
+def _wire_sandbox_reload(
+    reloader: SighupReloader, store: ConfigStore, sandbox: DockerSandbox | None
+) -> None:
+    """Apply a reload's sandbox limits to the live substrate (docs/sandbox.md §5).
+
+    Deliberately *not* a replacement object: a container holds the user's cwd, their
+    environment and whatever the session installed (ADR-005's long-lived choice), and
+    rebuilding the handle would orphan them until the next boot's reconcile. Updating
+    ``limits`` changes what the capacity gate and the idle reaper do from the next
+    call, which is what a reload of those two knobs is supposed to mean.
+
+    A ``network_mode`` or ``image`` change cannot reach a container that already
+    exists — docker decides those at create time. That is reported rather than papered
+    over: the old containers keep their old substrate until the idle TTL reclaims
+    them, which is the documented cost of the long-lived choice.
+    """
+    if sandbox is None:
+        return
+
+    async def _apply(report: ReloadReport) -> None:
+        if not report.ok:
+            return  # the old generation is still in force, and said so already
+        limits = sandbox_limits(store.current)
+        if limits == sandbox.limits:
+            return
+        changed = sorted(
+            name
+            for name in sandbox.limits.__dataclass_fields__
+            if getattr(sandbox.limits, name) != getattr(limits, name)
+        )
+        sandbox.limits = limits
+        log.warning(
+            "sandbox limits changed on reload: %s",
+            ", ".join(changed),
+            extra={
+                "config_version": report.version,
+                "note": (
+                    "live containers keep the network mode and image they were "
+                    "created with until the idle TTL reclaims them"
+                ),
+            },
+        )
+
+    reloader.add_after_reload(_apply)
 
 
 async def create_app(
@@ -361,6 +520,30 @@ def _lifespan(
         # the only thing that can retire it. The runner logs what it reclaimed;
         # repeating the count here would be two lines about one fact.
         await runtime.runner.reclaim_dangling()
+        # Adopt the containers a previous process left behind *before* serving, for the
+        # same reason the run sweep above goes first: a container the process does not
+        # know about is capacity ``max_live_containers`` has no account of, and the
+        # first user to start a run would pay a capacity refusal caused by a restart.
+        # A failure here aborts boot (the sweep is what makes the ledger true), and a
+        # deployment that cannot reach docker has no sandbox at all — ``auto`` already
+        # downgraded it to ``sandbox=None`` in :func:`build_runtime`.
+        sandbox: DockerSandbox | None = (
+            runtime.sandbox if isinstance(runtime.sandbox, DockerSandbox) else None
+        )
+        if sandbox is not None:
+            report = await sandbox.reconcile(boot=True)
+            log.info(
+                "sandbox reconciled: adopted=%d idle_stopped=%d capacity_stopped=%d "
+                "networks_removed=%d",
+                len(report.adopted),
+                len(report.idle_stopped),
+                len(report.capacity_stopped),
+                len(report.networks_removed),
+            )
+            # Started here rather than in build_runtime: the interval is a real timer
+            # that only belongs on a running loop, and a probe-only process (the config
+            # CLI, a test that never serves) must not leak one.
+            sandbox.start_housekeeping()
         try:
             runtime.reloader.install()
         except (RuntimeError, ValueError, NotImplementedError) as exc:
@@ -368,6 +551,12 @@ def _lifespan(
         try:
             yield
         finally:
+            # Stopped first: a reaper that runs after the DB closes would read a dead
+            # handle, and its only job (reconcile) needs no user data anyway. The same
+            # local the boot path used, so an unreachable ``sandbox`` is one decision
+            # rather than two that could disagree.
+            if sandbox is not None:
+                await sandbox.stop_housekeeping()
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
             # Order: settle per-run cleanup (a recorder's last flush must beat the

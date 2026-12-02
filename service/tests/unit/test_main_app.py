@@ -48,6 +48,9 @@ def env(tmp_path: Path) -> EnvSettings:
         openai_api_key="test-key-not-a-secret",
         session_cookie_secure=False,  # http transport, no Secure attribute
         config_allow_local=True,  # §8.7: dev checkout owns config/ → demote trust
+        # Boot must not probe docker for these cases either: the app is under test, not
+        # the container runtime (see the same flag in `http_app.py`).
+        sandbox_mode="off",
     )
 
 

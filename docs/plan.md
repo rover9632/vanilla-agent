@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**42 / 81 TODO 完成**（r3.49）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**T6.1–T6.7 ✅**。下一项：**T6.8**（loop 接入 tools：`TOOL_CALL_*` 事件、tool message 回灌、失败分类；顺带装配注入 `DockerSandbox`/`BUILTIN_TOOL_SPECS` 并定位 Q11 flake）。十个内置工具已实现（fs 六 + glob/grep/bash + host 侧 http_fetch，不对称的合同在 `docs/sandbox.md` §6）。
+> 当前进度：**43 / 81 TODO 完成**（r3.50）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**M6 收官（T6.1–T6.8 全部 ✅）**。下一项：**T7.1**（权限引擎的规则装载与 `permissions.yaml` 收口，含 §13.2 遗留的两处 `default_mode` 双写）。十个内置工具已实现并**接进 loop**：`make dev FAKE_PROVIDER=1` 第一回合就会调一次 `read_file`，前端出现工具卡片（参数增量 + 结果预览 + 失败码）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -54,7 +54,7 @@
 | ADR-002 | **事件溯源为核心**：`event_log` 是唯一真相流 | SSE、持久化、HITL 等待、断线重放、subagent 事件转发、trace inspector、调试全部复用同一模型。代价：需要 retention/compact 策略。 |
 | ADR-003 | **SQLite + 手写迁移**（stdlib `sqlite3`，不引 Alembic） | WAL + `busy_timeout` + 单写者 executor 足够这个规模。要求 SQLite ≥ 3.37（UPSERT + JSON1），部署环境不满足即 fail fast。**入库的只有运行时事实**（对话、run、事件、工具调用、中断、用量、审计）。 |
 | ADR-004 | **多用户 + cookie session + 开放注册，且没有 admin 角色**（用户选定，r3 修订） | `users`/`sessions` 表、HttpOnly `SameSite=Lax` cookie + double-submit CSRF token、口令用 stdlib `hashlib.scrypt`（零依赖、memory-hard）。**`users.role` 取消**：能力全在文件里（ADR-015），应用内不存在"能改配置的角色"，所以 admin 是个空概念 —— 有 shell 的运维才是配置的唯一变更者，那是部署身份不是应用角色。`users.status`(active/disabled) 保留，只由运维 CLI 改（滥用注册时需要能关掉账号）。所有用户**共享同一份能力快照**，隔离的是 thread/消息/用量/workspace。<br>**连带后果（必须正视）**：开放注册 + 沙箱 bash + 只有一把 provider key ⇒ 任何互联网访客注册后就能消耗同一账户的钱与宿主的内存。护栏见 §8.10/§8.11（per-user 预算 + 全局容器上限 + 注册限速），默认值按部署环境的可用内存核定。 |
-| ADR-005 | **Docker 沙箱执行**（用户选定） | 每 workspace 一个**长生命周期**容器（保留 cwd/env/已装包等状态），命令走 `docker exec`；`--cap-drop ALL`、`no-new-privileges`、`--memory/--cpus/--pids-limit`、`--tmpfs /tmp`、idle TTL 回收；用 container **label** 而非 name 做重启对账。经 `asyncio` 子进程调 `docker` CLI，**不引入 docker-py**。要求 Docker Engine（支持 user-defined bridge 与 `--internal`）+ cgroup v2，启动探测不满足即 fail fast。<br>**网络（§13-D5 + D8 已决：默认最严）**：`settings.sandbox.network_mode` 三档 —— **`none`（默认，r3 改判：连内部 DNS 都不要，跨用户/网关/metadata 全部物理不可达）** / `internal`（自定义网络加 `--internal`，只能同网内）/ `per_user_bridge`（每用户一张自定义 bridge，可出网；部署者显式改配置 + `kill -HUP` 才生效）。两条验收要求：(1) 绝不用默认 `bridge` 网络 —— 同网段容器互通，会打破跨用户隔离；(2) 网络模式变更 = 配置变更（走文件 + reload），不做运行时协商。<br>**镜像源必须可配置**：不少部署环境需要 mirror 才能拉镜像/装包（dockerd `registry-mirrors`、`PIP_INDEX_URL`、apt mirror、uv `[[index]]`），因此 mirror 走 `settings.sandbox.*` 注入（T6.3），且构建失败的报错必须指名失败的源，而不是只抛 docker 退出码。<br>**缺省 `none` 的设计后果（不是小事，T6.3/T6.6 要落实）**：容器**运行时**完全无网 ⇒ agent 不能 `pip install`/`npm install`/`git clone` 任何东西 ⇒ 沙箱镜像必须**预烘焙**工具链（coreutils/git/rg/jq + 一组常用 Python 包），"加一个依赖"变成"改 Dockerfile + `make sandbox-build`"这一配置级动作。注意 **build 期与运行期是两件事**：`docker build` 走 dockerd 自己的网络，`--network none` 只约束运行期 —— 别把两者混在一条配置里。同时 `none` 下"网络不可达"是**预期行为而非故障**，bash 工具与错误信息必须能把它解释清楚（见 T6.6），否则用户只会看到一堆诡异的 socket 超时。<br>**放宽到出网档的已知代价（写成部署前提，应用层不假装解决）**：沙箱会落在部署环境的同一网段 ⇒ 可达路由器管理页、NAS、内网 HTTP 服务等；配合 prompt injection 即成内网 pivot 与数据外泄通道。云主机还需 route/防火墙挡 `169.254.169.254`。缺省 `none` 就是为了把这条整体移出默认状态；要放宽就是改配置 + `kill -HUP`，即"每一次开网络都是一次有记录的配置变更"。 |
+| ADR-005 | **Docker 沙箱执行**（用户选定） | 每 workspace 一个**长生命周期**容器（保留 cwd/env/已装包等状态），命令走 `docker exec`；`--cap-drop ALL`、`no-new-privileges`、`--memory/--cpus/--pids-limit`、`--tmpfs /tmp`、idle TTL 回收；用 container **label** 而非 name 做重启对账。经 `asyncio` 子进程调 `docker` CLI，**不引入 docker-py**。要求 Docker Engine（支持 user-defined bridge 与 `--internal`）+ cgroup v2。**启动姿态由 env `SANDBOX_MODE` 决定（T6.8 对 blanket 措辞的成形偏离，docs/sandbox.md §5）**：`auto`（缺省）探测失败即降级为"无沙箱"——服务照常起、容器类工具逐次回答 `sandbox_unavailable`、日志 ERROR 指名原因；这是 fail-closed 的降级（少的是能力不是保证：该在容器里跑的东西一个字节都不落宿主）。`required` 才是本节原话的"不满足即 fail fast"（隔离或不活）；`off` 连探测都不做（hermetic 测试门）。探测在 boot 完成（`Runtime` 是 frozen 值对象），lifespan 跑 `reconcile(boot=True)` + housekeeping。<br>**网络（§13-D5 + D8 已决：默认最严）**：`settings.sandbox.network_mode` 三档 —— **`none`（默认，r3 改判：连内部 DNS 都不要，跨用户/网关/metadata 全部物理不可达）** / `internal`（自定义网络加 `--internal`，只能同网内）/ `per_user_bridge`（每用户一张自定义 bridge，可出网；部署者显式改配置 + `kill -HUP` 才生效）。两条验收要求：(1) 绝不用默认 `bridge` 网络 —— 同网段容器互通，会打破跨用户隔离；(2) 网络模式变更 = 配置变更（走文件 + reload），不做运行时协商。<br>**镜像源必须可配置**：不少部署环境需要 mirror 才能拉镜像/装包（dockerd `registry-mirrors`、`PIP_INDEX_URL`、apt mirror、uv `[[index]]`），因此 mirror 走 `settings.sandbox.*` 注入（T6.3），且构建失败的报错必须指名失败的源，而不是只抛 docker 退出码。<br>**缺省 `none` 的设计后果（不是小事，T6.3/T6.6 要落实）**：容器**运行时**完全无网 ⇒ agent 不能 `pip install`/`npm install`/`git clone` 任何东西 ⇒ 沙箱镜像必须**预烘焙**工具链（coreutils/git/rg/jq + 一组常用 Python 包），"加一个依赖"变成"改 Dockerfile + `make sandbox-build`"这一配置级动作。注意 **build 期与运行期是两件事**：`docker build` 走 dockerd 自己的网络，`--network none` 只约束运行期 —— 别把两者混在一条配置里。同时 `none` 下"网络不可达"是**预期行为而非故障**，bash 工具与错误信息必须能把它解释清楚（见 T6.6），否则用户只会看到一堆诡异的 socket 超时。<br>**放宽到出网档的已知代价（写成部署前提，应用层不假装解决）**：沙箱会落在部署环境的同一网段 ⇒ 可达路由器管理页、NAS、内网 HTTP 服务等；配合 prompt injection 即成内网 pivot 与数据外泄通道。云主机还需 route/防火墙挡 `169.254.169.254`。缺省 `none` 就是为了把这条整体移出默认状态；要放宽就是改配置 + `kill -HUP`，即"每一次开网络都是一次有记录的配置变更"。 |
 | ADR-006 | **文件工具在 host 侧操作 bind mount 目录** | 与容器 `/work` 是同一份字节，host 侧 realpath 约束即可，比每次 `docker exec cat` 快且好测；bash/脚本类留在容器内。 |
 | ADR-007 | **MCP 用官方 `mcp` SDK**（用户选定）+ 自写 adapter | 协议生命周期（initialize / tools·list / tools·call / elicitation / sampling）由成熟实现负责；我们只做 `MCPBridge → ToolRegistry` 的命名与权限映射 `mcp__<server>__<tool>`。**server 清单来自 `config/mcp.yaml`，工具目录只在内存里**（启动时 connect + `tools/list`，不入库）。**依赖与导入面的既定事实**：`mcp` 拉入 `pyjwt[crypto]`→`cryptography`、`cffi`、`sse-starlette`、`python-multipart`、`jsonschema`、`mcp-types` 等（本仓库因此从 37 包增至 61 包）；且 SDK 的 client 包在模块级就 import 了 server 包（`mcp/client/client.py` → `client/_memory.py` → `from mcp.server import Server`），因此任何 client 用法都会把整个 `mcp.server` 代码树载入本进程。**结论**：不使用 server 侧的*功能*，但不要用 import 图去"证明"这一点（该约束不可执行，故不设守卫用例）；口径落在两条可评审的约定上 —— (1) 不实现、不挂载我们自己的 MCP server（真要写时另行评审：那时 `mcp.server.request_state` 的 AESGCM key 才成为我们要管理的密钥），(2) `cryptography` 只作传递依赖，不进 `pyproject` 的直接依赖列表、不被 `app/**` import。 |
 | ADR-008 | **Skills / Subagents = Markdown + YAML frontmatter，放在 `config/` 下** | 与 Claude Code 习惯一致，纯文本可版本管理；skill 正文按需注入（progressive disclosure），系统提示只带 name/description/when_to_use。 |
@@ -742,7 +742,7 @@ SSE 细节：
 | T6.5 | `builtin/fs.py`：read_file(offset/limit/行号)、write_file、edit_file(str_replace 精确+唯一性)、delete/move（仅 workspace 内 + 默认 ask）；host 侧 realpath。**范围含 `list_dir`**（同为 host 侧 workspace 读，与 fs 共用一套接缝；glob/grep 仍在 T6.6）。写类四个工具实现已落地但缺省仍 `enabled: false`（T1.5 决策不变，开不开是运维动作） | 单测：diff 正确、str_replace 不唯一拒绝、越界拒绝、二进制/编码检测 | ✅ |
 | T6.6 | `builtin/search.py`(glob/grep 沙箱内 fd/rg，输出限量) + `builtin/shell.py`(bash：默认 ask、cwd 持久、env 净化、硬超时)。**默认 `none` 档下必须把网络类失败翻译成人话**：捕获 `ENETUNREACH`/`EHOSTUNREACH`/`EAI_AGAIN`/DNS 解析失败，在 tool result 里明确"沙箱无网络（`network_mode: none`）；需要网络请改 `config/settings.yaml` 并 `kill -HUP <pid>`"，而不是把裸 traceback 丢给模型让它瞎猜下一步 | FakeSandbox argv 断言 + docker e2e：`git status` 类命令；**网络失败翻译用例**：默认档下容器内 `python -c "urllib.request.urlopen('https://example.com')"` → tool result 含上述指引且不含裸 traceback | ✅ |
 | T6.7 | `builtin/net.py`：`http_fetch`（host 侧、SSRF 校验、**域名 allowlist 来自 `tools.yaml`**、大小/重定向/超时、HTML→文本粗提取）。注意这是 **host 侧**工具，其 allowlist 是沙箱网络放开后我们仅剩的应用层控制点；`settings.sandbox.network_mode=per_user_bridge` 时容器内 `curl` 不受此 allowlist 约束（只能靠 §8.4 的部署前提兜底），这个不对称要写进 `docs/`（不能让文档暗示"http_fetch 有 allowlist ⇒ 出网受控"） | 单测：私有地址/元数据 IP/非 http scheme/allowlist 外域名被拒；本地 fixture 正常抓取；docker e2e：容器内可直连白名单外主机（记录为**已知不对称**，非缺陷） | ✅ |
-| T6.8 | loop 接入 tools：`TOOL_CALL_*` 事件（args 增量→完成→结果）、tool message 回灌、失败分类 | e2e：ScriptedModelClient 发一次 `read_file` → 前端出现工具卡片与结果 | ⬜ |
+| T6.8 | loop 接入 tools：`TOOL_CALL_*` 事件（args 增量→完成→结果）、tool message 回灌、失败分类（`ToolOutcome.status`/`code` + `tool_call.*` 载荷类型化并进 `make gen-ts`）；装配注入 `BUILTIN_TOOL_SPECS`（`ToolRegistries` 每代一次）+ `ToolDispatcher` 每 run 一个 + `DockerSandbox` 生命周期（boot 探测/reconcile/housekeeping、reload 改限额）；`/capabilities` 改由 spec 派生（删 `TOOL_METADATA`）；`config-check` 加 registry 交叉核对；顺带定位并修掉 Q11（§13.2 第 11 条） | e2e：ScriptedModelClient 发一次 `read_file` → 前端出现工具卡片与结果 | ✅ |
 
 ### M7 权限引擎（读配置，不写配置）
 
@@ -914,7 +914,24 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
 8. **`cost_usd` 是否需要单价表**（provider 定价随模型变化）；v1 可只报 token。→ 影响 T13.4；回答时机：做 `/usage/summary` 时。
 9. **公网部署时注册是否需要额外门禁**（邮箱验证 / 域名 allowlist / 手工审批首账号）。当前只有 per-IP 限速与每日配额（§8.11）——那是"减缓批量开号"，不是"只有真人能注册"。如果这服务会暴露到公网，这一条必须回答；只在受信任内网用可以先不答。→ 影响 T3.3/T3.4。
 10. ~~部署环境的内网信任度假设~~ **已由 D8 关闭**：缺省档定为 `none`，放宽需显式改配置 + SIGHUP。衍生事项 —— "哪些工具链必须预烘焙进镜像"变成 `docs/sandbox.md` 里一份要长期维护的清单（T6.3），不再是"agent 自己 pip install 就行"的乐观假设。
-11. **`test_api_stream.py` 的 flake（活锁/竞态两副面孔）**（T6.4 验证期发现，先于 T6.4 存在，已在其前后两个提交树各复现）：流式用例偶发**挂死**——单进程 ~100% CPU 空转、SIGINT 不可打断，特征像事件中枢唤醒风暴下的忙等；**并非套件顺序特异，单文件重跑也偶发挂死**。另一副面孔是 cancel 终态竞态失败（`POST /runs/{id}/cancel` 后立即读回 `running`）。→ 影响 T6.8（loop 接工具会改同一条 recorder/hub 唤醒路径，接线时必须一并定位）；在此之前全量门对该文件加超时护栏（pytest-timeout 或显式 deadline）而不是加重试——挂死形态下重试只会烧 CI 时间。
+11. ~~**`test_api_stream.py` 的 flake**~~ **已由 T6.8 关闭**（三副面孔，各自定位、各自修、各自有回归用例）：
+    ① **挂死 = `ProviderClients.aclose` 的活锁**，不是事件中枢的忙等：`while self._closers: await gather(...)`
+    的集合成员只由 **done-callback** 摘除，而回调是排度的不是即跑的——当所有 closer 已完成时
+    `gather` 走"全部已 done"快路径、**根本不挂起**，于是循环在同一个 ready-callback 里无限重检一个
+    没人在这一轮能清空的集合，连 timer 一起饿死（所以 SIGINT 也打不断）。修法是 `settle()` 早就在用的
+    批处理形状（取快照 → gather → `difference_update`）；回归用例把"closer 已完成"这个状态直接摆出来，
+    并在**独立线程 + 独立事件循环**里跑 `aclose` 后 `join(timeout)`——同一循环里的 `wait_for` 救不了自己
+    饿死自己的活锁，这一点值得记住。
+    ② **cancel 读回竞态**：`request_cancel` 写完成位并 `task.cancel()` 就返回，终态行由 run 任务自己在
+    `except CancelledError` 里稍后写；读走 WAL 只读池、写走单写者执行器，两者之间没有提交边界。
+    修法是 `RunManager.cancel` 在确实打断了本进程任务时**有界地**等它落终态
+    （`DEFAULT_CANCEL_SETTLE_S`），于是"按了停止的请求不会回答仍在运行"。护栏留在 ini 里而不是重试：
+    `faulthandler_timeout`（stdlib 插件，零新依赖，超时会把空转栈打在日志里）。
+    ③ 定位期间还抓出**第三副面孔**：run 绑定的流偶发丢收尾帧——`EventHub._items` 里"读到的行 + 没有
+    recorder 了"就结束，但终态事件完全可能在这两者之间提交并 signal 本订阅者，于是丢掉**已经耐久**的行。
+    修法是先看 `sub.signalled`：唤醒是"还有耐久行没读"的证据，行状态不是。
+    → 三条都属唤醒路径，T6.8 接工具确实把它们放大了（每调用多 3–5 帧边界事件），这也是它必须在这
+    一片被解决而不是排到后面的原因。
 
 ### 13.3 此前轮次已关闭（保留以便追溯编号）
 

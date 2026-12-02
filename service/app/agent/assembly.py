@@ -78,11 +78,33 @@ exists because a specific failure is otherwise possible:
    exception is the evidence.
 
 What is deliberately not here: no budget or quota gating (T13.4 decides before a
-run row exists), no tool or skill injection (T6.1's ``ToolRegistry.catalog`` is
-the projection that will fill that seam and T9.2's ``SkillIndex`` the other; both
-are passed to ``ContextBuilder`` by T6.8's wiring, so until then a run has no
-tools), no ``/steer`` and no ``/compact`` (M8 and M13), and no HTTP — the routes
-that call this live in :mod:`app.api` and translate its errors into envelopes.
+run row exists), no skill injection (T9.2's ``SkillIndex`` fills that seam, and
+until then a run's skill section is empty), no permission gate (T7.2 hands
+``ToolDispatcher`` its ``gate``; unwired means "everything the registry offered
+runs", which the audit row records as ``permission_effect IS NULL`` rather than as
+an approval), no ``/steer`` and no ``/compact`` (M8 and M13), and no HTTP — the
+routes that call this live in :mod:`app.api` and translate its errors into
+envelopes.
+
+Tools, since T6.8
+-----------------
+Two objects, one per lifetime:
+
+* :class:`ToolRegistries` — **per config generation**. :meth:`ToolRegistry.build`
+  reads the ``tools.yaml`` bits and derives each ``args_model`` into a JSON schema,
+  so building it per run would (a) log the same findings once per message and (b)
+  let two runs of one generation disagree if the derivation ever became
+  order-sensitive. The catalog it produces is what :class:`ContextBuilder` projects
+  into the prompt, so this cache is also what makes those prompt bytes a property of
+  the generation rather than of the run.
+* :class:`app.tools.dispatcher.ToolDispatcher` — **per run**, because it carries the
+  run's identity, its snapshot and its ``tool_call`` rows. It arrives as
+  ``LoopDeps.tools``, which is the seam T4.4 left open and :mod:`app.agent.loop`
+  still refuses honestly when unwired.
+
+Neither is reachable without ``app/main.py`` passing them (a caller that omits the
+wiring gets a tool-less run plus one INFO line), so the degraded case is loud at boot
+instead of surprising at the first ``read_file``.
 """
 
 from __future__ import annotations
@@ -97,6 +119,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final
 
 from app.agent.context import ContextBuilder, ContextError, ThreadParams, render_history
@@ -119,7 +142,13 @@ from app.core.principal import Principal
 from app.db.messages import Message, MessageRepo, PartInput
 from app.db.runs import Run, RunRepo
 from app.db.threads import Thread, ThreadRepo
+from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.tools.base import ToolSpec
+from app.tools.builtin import BUILTIN_TOOL_SPECS
+from app.tools.dispatcher import ArtifactWriter, ToolDispatcher
+from app.tools.registry import ToolRegistry, ToolRegistryError
+from app.workspace.paths import WorkspacePaths
 
 _logger = get_logger("vanilla.agent.assembly")
 
@@ -314,8 +343,20 @@ class ProviderClients:
             self._retired.append(gen.client)
         self._generations.clear()
         await self._drain_retired()
+        # The same batch-then-remove shape :meth:`settle` uses, and the reason it is not
+        # interchangeable with ``while self._closers: await gather(self._closers)``:
+        # membership is dropped by a *done-callback*, and a callback cannot run while this
+        # coroutine keeps the loop inside one ready-callback. When a closer had already
+        # finished — which is the normal case at shutdown, since :meth:`_drain_retired`
+        # just awaited the clients themselves — ``gather`` over all-done tasks returns
+        # without suspending, so the loop re-tests a set that nothing on this turn of the
+        # event loop can empty. The result is a livelock at 100% CPU that no signal
+        # interrupts, because the very callbacks that would end it are the ones being
+        # starved (docs/plan.md §13.2-Q11, face 1).
         while self._closers:
-            await asyncio.gather(*list(self._closers), return_exceptions=True)
+            batch = list(self._closers)
+            await asyncio.gather(*batch, return_exceptions=True)
+            self._closers.difference_update(batch)
 
 
 @dataclass
@@ -327,8 +368,88 @@ class _Generation:
 
 
 # ---------------------------------------------------------------------------
-# What a submit produced
+# Tool registry per config generation (T6.8)
 # ---------------------------------------------------------------------------
+
+#: Generations kept. A reload makes the previous one unreachable for *new* runs, so
+#: two would be enough; four leaves room for a submit that read ``store.current``
+#: just before the swap and builds its dispatcher just after, and costs nothing
+#: (a registry is a dict of specs, not a connection).
+REGISTRY_CACHE_GENERATIONS: Final = 4
+
+
+class ToolRegistries:
+    """:class:`ToolRegistry` builds, cached per config generation.
+
+    Not a ref count like :class:`ProviderClients`, because there is nothing to
+    close: a registry is a frozen value derived from a snapshot, and a run that keeps
+    one after a reload simply keeps using it (invariant #6). What the cache buys is
+    two properties the per-run alternative would lose:
+
+    * **One log per generation.** ``build`` collects findings — an enabled tool this
+      build does not implement, a ``tools.yaml`` timeout clamped to a hard cap. Once
+      per config change is an operator-visible fact; once per message is noise that
+      teaches people to ignore it, and the finding is then invisible anyway.
+    * **One catalog per generation.** The registry's ``catalog()`` is what
+      :class:`ContextBuilder` projects into the system prompt, and the builder sorts
+      by name for exactly this reason. Deriving it twice for the same generation would
+      put two prompts' correctness on the derivation being deterministic forever.
+    """
+
+    def __init__(self, specs: Sequence[ToolSpec] = BUILTIN_TOOL_SPECS) -> None:
+        self._specs = tuple(specs)
+        self._cache: dict[int, ToolRegistry] = {}
+        #: Generations whose buildability has already been reported, so a long-lived
+        #: process logs one refusal per version rather than one per run.
+        self._reported: set[int] = set()
+
+    def get(self, snapshot: ConfigSnapshot) -> ToolRegistry:
+        """This snapshot's registry, or an empty one it can be degraded to.
+
+        Returning no tools rather than raising is a deliberate asymmetry: a registry
+        that cannot be built means our invariants and the operator's file disagree
+        (names colliding, a budget the hard cap forbids) — which ``config-check``
+        reports as an error at boot and on reload, so by the time a run reaches here
+        the configuration was accepted. Reaching this branch anyway is a bug, and the
+        choice in front of it is a 500 on every message versus a run that can still
+        talk. The log line is ERROR with the version and the first finding, so the
+        degraded state is not the quiet kind.
+        """
+        version = snapshot.version
+        cached = self._cache.get(version)
+        if cached is not None:
+            return cached
+        try:
+            registry = ToolRegistry.build(snapshot, self._specs)
+        except ToolRegistryError as exc:
+            if version not in self._reported:
+                self._reported.add(version)
+                _logger.error(
+                    "the tool catalog could not be built; runs on this config "
+                    "generation get no tools",
+                    exc_info=exc,
+                    extra={"config_version": version, "issues": len(exc.issues)},
+                )
+            registry = ToolRegistry(config_version=version)
+        for stale in list(self._cache)[: -REGISTRY_CACHE_GENERATIONS + 1]:
+            del self._cache[stale]
+        self._cache[version] = registry
+        if version not in self._reported:
+            # Marked once per generation whether or not it had findings, so a clean
+            # version is not re-examined on every run; the findings themselves go one
+            # line each because a merged line is a list nobody reads.
+            self._reported.add(version)
+            for issue in registry.issues:
+                _logger.warning(
+                    f"tool registry finding: {issue.message}",
+                    extra={
+                        "config_version": version,
+                        "level": issue.level,
+                        "source": issue.source,
+                        "path": issue.path,
+                    },
+                )
+        return registry
 
 
 @dataclass(frozen=True)
@@ -484,7 +605,11 @@ class RunAssembler:
         hub: EventHub,
         runner: RunManager,
         clients: ProviderClients,
-        tools: Sequence[Any] = (),
+        registries: ToolRegistries | None = None,
+        tool_calls: ToolCallRepo | None = None,
+        artifacts: ArtifactWriter | None = None,
+        sandbox: object | None = None,
+        data_dir: Path | None = None,
         skills: Sequence[Any] = (),
         clock: clock_mod.Clock | None = None,
     ) -> None:
@@ -496,15 +621,64 @@ class RunAssembler:
         self._hub = hub
         self._runner = runner
         self._clients = clients
-        self._tools = tuple(tools)
+        #: The four pieces a run's tools need. All-or-nothing by construction
+        #: (:attr:`_tools_ready`), because "registry but no audit rows" would execute
+        #: calls nobody can account for, and "no registry" is the only state in which
+        #: a tool-less run is honest.
+        self._registries = registries
+        self._tool_calls = tool_calls
+        self._artifacts = artifacts
+        #: The container seam, typed ``object`` for the same reason
+        #: :class:`app.tools.base.ToolContext.sandbox` is: :mod:`app.tools` may not
+        #: import :mod:`app.sandbox` (a guard case pins that edge), and the assembly
+        #: is a pass-through, not a consumer. ``None`` means this deployment has no
+        #: runtime (``SANDBOX_MODE=off``, or a failed probe under ``auto``), which the
+        #: container tools turn into a readable refusal rather than a host-side
+        #: fallback.
+        self._sandbox = sandbox
+        self._data_dir = data_dir
         self._skills = tuple(skills)
         self._clock = clock
+        if not self._tools_ready:
+            # One INFO line, at boot, naming what is missing. The alternative — a
+            # silent tool-less run — is how T6.6's hand-off note predicted this would
+            # surface ("装配漏了就会表现为工具坏了"), and a log line is cheaper than that
+            # debugging session.
+            missing = [
+                name
+                for name, present in (
+                    ("registries", registries is not None),
+                    ("tool_calls", tool_calls is not None),
+                    ("data_dir", data_dir is not None),
+                )
+                if not present
+            ]
+            _logger.info(
+                "runs get no tools: the tool wiring is incomplete (%s)",
+                ", ".join(missing),
+                extra={"missing": missing},
+            )
         #: Cleanup tasks spawned from a run's done-callback (recorder drains).
         #: Tracked so :meth:`settle` can await them at shutdown instead of letting
         #: a final flush race the DB close.
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
         #: Serialises overlapping submits per thread (see :class:`_ThreadGate`).
         self._gate = _ThreadGate()
+
+    @property
+    def _tools_ready(self) -> bool:
+        """Every piece needed to hand a run a dispatcher is present.
+
+        Checked as one condition rather than at each use site: a half-wired assembly
+        is a bug, and the two possible readings of a missing piece ("no tools offered"
+        and "tools offered but unrecorded") must not be chosen independently in
+        different methods.
+        """
+        return (
+            self._registries is not None
+            and self._tool_calls is not None
+            and self._data_dir is not None
+        )
 
     # —— the HTTP entry point ——
 
@@ -609,9 +783,18 @@ class RunAssembler:
                         ),
                     },
                 )
-            # 6. one snapshot for the row, the builder and the credentials
+            # 6. one snapshot for the row, the builder, the credentials and the tools
             snapshot = self._store.current
-            builder = self._context(snapshot, thread)
+            # Read before the builder: the registry's catalog *is* part of the prompt,
+            # so the same generation has to answer both or a reload between the two
+            # reads would put one generation's tool list in another generation's
+            # request (invariant #6 again, one step further down the line than before).
+            registry = self._registries.get(snapshot) if self._registries else None
+            builder = self._context(
+                snapshot,
+                thread,
+                tools=registry.catalog() if registry is not None else (),
+            )
             # 7. the conversation so far, paged and refused at its bound *before* any
             #    write exists: an over-long history is a client-visible condition, and a
             #    run row created and then retired to explain it would be noise in the
@@ -673,6 +856,14 @@ class RunAssembler:
                 recorder = self._hub.recorder(
                     principal, thread_id=thread.id, run_id=run.id
                 )
+                # 9b. the run's tool runner. Built here rather than at step 6 because
+                # it is addressed to a run row that does not exist until step 8, and
+                # because creating the user's workspace directory is a side effect
+                # that belongs after every request-visible refusal (an over-long
+                # history or an archived thread must not have created anything).
+                tools = await self._runner_tools(
+                    principal, thread.id, run.id, snapshot, registry
+                )
                 spec = RunSpec(
                     identity=RunTarget(
                         principal=principal, thread_id=thread.id, run_id=run.id
@@ -684,6 +875,7 @@ class RunAssembler:
                         context=builder,
                         model=lease.client,
                         events=recorder,
+                        tools=tools,
                         clock=self._clock,
                     ),
                     # The rows render to what is already stored, and the message step 6
@@ -746,16 +938,69 @@ class RunAssembler:
 
     # —— pieces ——
 
-    def _context(self, snapshot: ConfigSnapshot, thread: Thread) -> ContextBuilder:
+    async def _runner_tools(
+        self,
+        principal: Principal,
+        thread_id: str,
+        run_id: str,
+        snapshot: ConfigSnapshot,
+        registry: ToolRegistry | None,
+    ) -> ToolDispatcher | None:
+        """This run's tool runner, or ``None`` when the build has no tool wiring.
+
+        Built per run and holding the run's snapshot: a ``SIGHUP`` between now and the
+        first tool call changes nothing the model was already told, which is the whole
+        point of invariant #6 applied one layer below the prompt.
+
+        The workspace directory is created here, on a thread, because it is the first
+        moment in the request that is allowed to have a side effect (see step 9b's
+        note in :meth:`submit`). ``ensure=True`` rather than a computed path: the
+        container bind-mounts this directory (ADR-006), and a missing source is a
+        docker error the model cannot read rather than an empty workspace.
+        """
+        if registry is None or not self._tools_ready:
+            return None
+        assert self._tool_calls is not None and self._data_dir is not None
+        workspace = await asyncio.to_thread(
+            WorkspacePaths.for_user, self._data_dir, principal.user_id
+        )
+        return ToolDispatcher(
+            principal=principal,
+            thread_id=thread_id,
+            run_id=run_id,
+            registry=registry,
+            tool_calls=self._tool_calls,
+            artifacts=self._artifacts,
+            workspace=workspace,
+            snapshot=snapshot,
+            sandbox=self._sandbox,
+            clock=self._clock,
+        )
+
+    def _context(
+        self,
+        snapshot: ConfigSnapshot,
+        thread: Thread,
+        *,
+        tools: Sequence[Any] = (),
+    ) -> ContextBuilder:
         """The thread's parameters resolved against this snapshot — see
         :func:`build_context`, the single place that translation happens for both
-        ``POST /threads`` and this path."""
+        ``POST /threads`` and this path.
+
+        ``tools`` is the run's projected catalog (T6.8: :meth:`ToolRegistry.catalog`),
+        not a constructor-time list: the set of tools a generation offers is a property
+        of that generation, and :class:`ContextBuilder` gates it again against the
+        snapshot's allowlist because a *thread* can be older than the config.
+        ``POST /threads`` passes nothing because it only asks the builder whether the
+        model and mode are allowed.
+        """
         return build_context(
             snapshot,
             model=thread.model,
             temperature=thread.temperature,
             permission_mode=thread.permission_mode,
-            tools=self._tools,
+            tools=tools,
             skills=self._skills,
             clock=self._clock,
         )

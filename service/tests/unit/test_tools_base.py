@@ -20,8 +20,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from pydantic import (
@@ -43,12 +44,19 @@ from app.tools.base import (
     ARGS_ERROR_MAX_ITEMS,
     MCP_TOOL_PREFIX,
     TOOL_ARGS_MODEL_CONFIG,
+    TOOL_CALL_STATUSES,
+    TOOL_FAILURE_CODES,
+    ArgsCode,
     ArgsOutcome,
+    LookupFailure,
+    ToolCallStatus,
     ToolContext,
     ToolContractError,
+    ToolFailure,
     ToolKind,
     ToolLimits,
     ToolNamespace,
+    ToolOutcome,
     ToolResult,
     ToolSpec,
     ToolSpecError,
@@ -826,3 +834,165 @@ def test_truncate_text_lives_with_the_contract_not_with_one_consumer() -> None:
 
     assert dispatcher.truncate_text is truncate_text
     assert dispatcher.__all__ is not None and "truncate_text" in dispatcher.__all__
+
+
+# --- the failure taxonomy (T6.8) ------------------------------------------------
+
+
+def _call(name: str = "read_file", cid: str = "call_1") -> agent_model.ModelToolCall:
+    return agent_model.ModelToolCall(id=cid, name=name, arguments="{}")
+
+
+def test_outcome_status_vocabulary_is_the_row_vocabulary() -> None:
+    """``tool_call.status`` and the event's ``status`` are one set of words.
+
+    The audit row, the SSE frame and the frontend card each answer "how did this
+    call end", and the moment two of them keep their own list, a denial is a
+    failure in one view and a denial in another. Same guard shape as
+    ``ToolKind``/``ToolNamespace`` against their CHECK columns.
+    """
+    from app.db.tool_calls import TOOL_CALL_TERMINAL
+
+    assert TOOL_CALL_STATUSES == set(TOOL_CALL_TERMINAL)
+    assert set(get_args(ToolCallStatus)) == TOOL_CALL_STATUSES
+
+
+def test_failure_codes_are_shared_with_the_argument_codes_where_they_mean_the_same() -> (
+    None
+):
+    """ "The tool is disabled" is one fact, so it has one spelling.
+
+    ``ArgsCode`` and :data:`ToolFailure` overlap on purpose (nested literals, one
+    definition of the three lookup names): a UI that sees ``disabled_tool`` from the
+    registry and ``disabled`` from an outcome would need a translation table nobody
+    maintains.
+    """
+    assert set(LookupFailure.__args__) <= TOOL_FAILURE_CODES  # type: ignore[attr-defined]
+    assert set(LookupFailure.__args__) <= set(ArgsCode.__args__)  # type: ignore[attr-defined]
+    arg_failure_codes = set(ArgsCode.__args__) - {"ok"}  # type: ignore[attr-defined]
+    assert arg_failure_codes <= TOOL_FAILURE_CODES
+    # …and the derivation stayed one-directional: the success marker is not a
+    # failure code, so no branch can report ``ok`` as a reason.
+    assert "ok" not in TOOL_FAILURE_CODES
+    assert set(get_args(ToolFailure)) == TOOL_FAILURE_CODES
+
+
+#: Which module is allowed to emit which code. Writing this out is the maintenance
+#: moment: adding a value to :data:`ToolFailure` without naming its producer fails
+#: here, so a code cannot enter the vocabulary (and a UI badge cannot be designed for
+#: it) while nothing can actually report it. The registry owns the seven
+#: name/argument-stage codes because ``validate_args`` is the only caller of
+#: :data:`LookupFailure`; ``args_invalid`` has two owners because the container tools
+#: also refuse a malformed argument they can only discover after resolution.
+CODE_PRODUCERS: dict[str, tuple[str, ...]] = {
+    "unknown_tool": ("app.tools.registry",),
+    "disabled_tool": ("app.tools.registry",),
+    "unimplemented_tool": ("app.tools.registry",),
+    "args_not_json": ("app.tools.registry",),
+    "args_not_object": ("app.tools.registry",),
+    "args_too_large": ("app.tools.registry",),
+    "args_invalid": ("app.tools.registry", "app.tools.builtin._exec"),
+    "denied": ("app.tools.dispatcher",),
+    "gate_error": ("app.tools.dispatcher",),
+    "timeout": ("app.tools.dispatcher",),
+    "handler_error": ("app.tools.dispatcher",),
+    "dispatcher_error": ("app.tools.dispatcher",),
+    "not_pending": ("app.tools.dispatcher",),
+    "replayed_call": ("app.tools.dispatcher",),
+    "run_invisible": ("app.tools.dispatcher",),
+    "not_wired": ("app.agent.loop",),
+    "missing_result": ("app.agent.loop",),
+    "sandbox_unavailable": ("app.tools.builtin._exec",),
+    "sandbox_capacity": ("app.tools.builtin._exec",),
+    "sandbox_daemon": ("app.tools.builtin._exec",),
+}
+
+
+def test_every_failure_code_has_a_named_producer() -> None:
+    """Both directions: no code without a producer, no producer outside the set."""
+    import inspect
+
+    modules = {m for group in CODE_PRODUCERS.values() for m in group}
+    sources = {name: inspect.getsource(import_module(name)) for name in modules}
+    assert set(CODE_PRODUCERS) == TOOL_FAILURE_CODES
+    for code, owners in CODE_PRODUCERS.items():
+        assert any(f'"{code}"' in sources[m] for m in owners), (
+            f"{code} is not emitted by any of {owners}"
+        )
+
+
+@pytest.mark.parametrize(
+    ("ok", "status", "code"),
+    [
+        # The disagreement this field exists to prevent: a completed frame for a
+        # call the runner reported as failed.
+        (False, "completed", "timeout"),
+        (True, "failed", None),
+        (True, "denied", None),
+        # A failure with no reason is exactly the card that says "failed" and
+        # nothing else.
+        (False, "failed", None),
+        (False, "denied", None),
+        (False, "cancelled", None),
+        # Not a published code (typo guard: the Literal and the runtime set are one
+        # definition, so both views must refuse it).
+        (False, "failed", "tool_broke"),
+        # Active, not terminal: `pending`/`running` are row states, never outcomes.
+        (False, "running", "timeout"),
+    ],
+)
+def test_outcome_rejects_inconsistent_classifications(
+    ok: bool, status: str, code: str | None
+) -> None:
+    with pytest.raises(ToolSpecError):
+        ToolOutcome(
+            call=_call(),
+            content="x",
+            ok=ok,  # type: ignore[arg-type]
+            # The whole point of the case is an invalid combination, so both arguments
+            # arrive typed as the wider ``str`` from the parametrize table.
+            status=status,  # type: ignore[arg-type]
+            code=code,  # type: ignore[arg-type]
+        )
+
+
+def test_outcome_accepts_each_consistent_shape() -> None:
+    for ok, status, code in (
+        (True, "completed", None),
+        (False, "failed", "timeout"),
+        (False, "denied", "denied"),
+        (False, "cancelled", "not_pending"),
+    ):
+        outcome = ToolOutcome(
+            call=_call(),
+            content="x",
+            ok=ok,  # type: ignore[arg-type]
+            status=status,  # type: ignore[arg-type]
+            code=code,  # type: ignore[arg-type]
+        )
+        assert outcome.status == status and outcome.code == code
+
+
+def test_result_code_describes_only_a_failure() -> None:
+    """A handler may name *why* it refused, but not while reporting success — and
+    not with a word outside the published set."""
+    with pytest.raises(ToolSpecError):
+        ToolResult(ok=True, content="fine", code="timeout")
+    with pytest.raises(ToolSpecError):
+        # "mystery" is outside the published set on purpose, which is why the call has to
+        # be typed as a plain str for the checker to let the case exist at all.
+        bad: Any = "mystery"
+        ToolResult(ok=False, content="no", code=bad)
+    assert ToolResult.error("no sandbox", code="sandbox_unavailable").code == (
+        "sandbox_unavailable"
+    )
+    assert ToolResult.error("plain").code is None
+
+
+def test_error_helper_keeps_metadata_separate_from_code() -> None:
+    """``ToolResult.error(msg, **metadata)`` is the existing spelling for exit codes
+    and friends; ``code`` is keyword-only so a metadata key called ``code`` cannot
+    silently become a classification (and vice versa)."""
+    result = ToolResult.error("denied", code="denied", exit_code=126)
+    assert result.code == "denied"
+    assert result.metadata == {"exit_code": 126}

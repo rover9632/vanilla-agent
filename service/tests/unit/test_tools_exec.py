@@ -448,14 +448,19 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
     )
 
 
-def test_capabilities_table_agrees_for_every_spec_landed_so_far() -> None:
-    """``/capabilities`` still derives its approval column from its own table (T6.8
-    deletes it), so every spec implemented to date must agree with it."""
-    from app.api.capabilities import TOOL_METADATA
+def test_capabilities_lists_exactly_the_implemented_builtins() -> None:
+    """T6.8 deleted ``/capabilities``' tool table, so the row set is now derived from
+    the specs: every builtin with a handler appears, and a name declared in
+    ``tools.yaml`` but not implemented anywhere (``ask_user`` until M8, ``skill_load``
+    until T9.2, ``task`` until M10) does not. The old table showed all sixteen and
+    promised six that could never run."""
+    from app.api.capabilities import implemented_tools
     from app.tools.builtin import BUILTIN_TOOL_SPECS
 
-    for spec in BUILTIN_TOOL_SPECS:
-        assert TOOL_METADATA[spec.name][1] is spec.read_only, spec.name
+    rows = implemented_tools()
+    assert set(rows) == {s.name for s in BUILTIN_TOOL_SPECS if s.handler is not None}
+    assert rows["bash"].read_only is False  # ADR-009: exec asks first
+    assert rows["glob"].read_only is True
 
 
 async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools() -> (
@@ -488,16 +493,50 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
         "read_file",
     )
     assert registry.unimplemented == ()
-    # The one finding left is the aggregate "enabled but nobody implements it yet",
-    # which now names only the tools still owed by M8–M10 — and must not name any
-    # of the ten landed by M6 (T6.7's http_fetch included, which is exactly why the
-    # shipped allowlist starts empty: enabled-but-denied is a config fact).
-    assert len(registry.issues) == 1
+    # Zero findings, because since T6.8 the six not-yet-implemented names default to
+    # *disabled* in the schema (``app.config.schema._unimplemented_entry``): the shipped
+    # config asks for ten tools, gets ten, and there is nothing to warn about. The
+    # aggregate "enabled but nobody implements it" finding is still reachable — an
+    # operator can switch one on early — and the next case drives it deliberately.
+    assert registry.issues == ()
+
+
+def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
+    """The registry's other half of the same rule (T6.1's finding, T6.8's config-check).
+
+    An ``enabled: true`` for a name with no handler must produce a finding rather than a
+    tool that quietly never appears: the operator's mental model is "I turned this on",
+    and the only wrong answer is silence. It also must not name any of the ten tools that
+    *are* implemented, which is what makes the finding actionable instead of noise.
+    """
+    snapshot = make_snapshot(
+        tools=tools_config(
+            {
+                "tools": {
+                    **{
+                        name: {"enabled": False}
+                        for name in (
+                            "write_file",
+                            "edit_file",
+                            "delete_file",
+                            "move_file",
+                        )
+                    },
+                    "ask_user": {"enabled": True},  # M8 has not landed it
+                }
+            }
+        )
+    )
+    from app.tools.builtin import BUILTIN_TOOL_SPECS
+    from app.tools.registry import ToolRegistry
+
+    registry = ToolRegistry.build(snapshot, list(BUILTIN_TOOL_SPECS))
+    assert len(registry.issues) == 1, registry.issues
     message = registry.issues[0].message
     assert "no implementation registered" in message
+    assert "ask_user" in message
     for name in (spec.name for spec in BUILTIN_TOOL_SPECS):
         assert name not in message, name
-    assert "ask_user" in message
 
 
 def test_a_truncated_traceback_still_folds() -> None:

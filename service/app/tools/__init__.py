@@ -8,7 +8,9 @@ and :mod:`app.tools.builtin` (what a call does — the workspace file tools of
 T6.5 today, search/shell in T6.6, net in T6.7).
 
 The dispatcher (:mod:`app.tools.dispatcher`, T6.2) executes what the registry
-allows, and T6.8 wires the result into the agent loop.
+allows, and :meth:`app.agent.assembly.RunAssembler.submit` hands one to every run
+(T6.8) — so a production run has a runner, and :mod:`app.agent.loop` still answers
+a call honestly when a build does not.
 
 Import direction is deliberate: ``app.tools`` may read
 ``app.agent.model`` (a leaf: ``ModelTool``/``TOOL_NAME_PATTERN``) and the

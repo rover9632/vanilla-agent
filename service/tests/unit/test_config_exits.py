@@ -36,7 +36,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api.capabilities import TOOL_METADATA, build_router
+from app.api.capabilities import build_router
 from app.config.reload import SighupReloader
 from app.config.schema import BUILTIN_TOOL_NAMES
 from app.config.snapshot import ConfigStore, ReloadReport
@@ -151,22 +151,31 @@ async def test_capabilities_response_respects_the_red_line(tmp_path: Path) -> No
     client = client_for(store, tree)
     for path in ("/capabilities", "/mcp/status"):
         raw = client.get(path).text
-        # §7's exact column: grep 不到 command/env/.yaml 路径
-        assert not re.search(r"\bcommand\b", raw, re.IGNORECASE), path
-        assert not re.search(r"\benv\b", raw, re.IGNORECASE), path
+        # §7's exact column: no config-shaped facts in the body. Since T6.8 the tool
+        # rows are derived from the specs' own descriptions, so a *word* ban is the
+        # wrong shape — `bash` legitimately describes itself as running a command. What
+        # must never appear is a launch configuration, which in JSON is a **key**: a
+        # body that leaked `command:` from mcp.yaml would carry `"command"` as an object
+        # key, and prose never does. The bare-word version of this check was stronger
+        # than needed and became wrong the moment a description was written for the
+        # model instead of for a sidebar.
+        assert not re.search(r'"(?:command|args|env|launch|token)"\s*:', raw), path
         assert ".yaml" not in raw, path
         assert "config/" not in raw, path
-    status_raw = client.get("/mcp/status").text
-    for leak in (
-        "fs-server-binary",
-        "--root",
-        "FS_TOKEN",
-        "Authorization",
-        "bearer-ish-value",
-        "mcp.example.com",
-        "Bearer",
-    ):
-        assert leak not in status_raw, leak
+        # The fixture's actual secrets, now scanned on *both* endpoints rather than
+        # only `/mcp/status`: a leak into a derived tool blurb would be the new failure
+        # mode, and the values are the ground truth no prose can excuse.
+        for leak in (
+            "fs-server-binary",
+            "--root",
+            "FS_TOKEN",
+            "Authorization",
+            "bearer-ish-value",
+            "mcp.example.com",
+            "Bearer",
+            "config/plugins",
+        ):
+            assert leak not in raw, f"{path} leaked {leak}"
 
 
 async def test_capabilities_follows_reload_generation(tmp_path: Path) -> None:
@@ -197,10 +206,35 @@ async def test_mcp_status_reports_roster_truth_only(tmp_path: Path) -> None:
     assert all(s["tool_count"] is None for s in data)
 
 
-def test_tool_metadata_table_is_the_migration_anchor() -> None:
-    # When T6.1 derives these rows from ToolSpec, deleting this table is
-    # the reminder that BUILTIN_TOOL_NAMES coverage must carry over.
-    assert set(TOOL_METADATA) == set(BUILTIN_TOOL_NAMES)
+def test_capability_tools_are_a_subset_of_the_catalog_names() -> None:
+    """T6.8 deleted the provisional table; this is what carried over from its anchor.
+
+    The old assertion was ``set(TOOL_METADATA) == BUILTIN_TOOL_NAMES`` — every catalog
+    name had a hand-written blurb, so a new builtin could not be added without deciding
+    what it says. Derived rows cannot fail that way (an implemented spec always has a
+    description), but they can fail the direction that still matters: no row may name
+    something the config layer has no ``enabled`` bit for, because then ``tools.yaml``
+    could not turn it off and ``config-check`` could not name it.
+    """
+    from app.api.capabilities import implemented_tools
+
+    assert set(implemented_tools()) <= BUILTIN_TOOL_NAMES
+    # And the reverse coverage, for the names that exist only as intent so far: the
+    # six unimplemented ones are deliberately absent (module docstring), not hidden
+    # behind a flag.
+    assert BUILTIN_TOOL_NAMES - set(implemented_tools()) == _NOT_YET_IMPLEMENTED
+
+
+_NOT_YET_IMPLEMENTED = frozenset(
+    {
+        "ask_user",  # M8's approval path
+        "skill_load",  # T9.2's SkillIndex
+        "task",  # M10's subagents
+        "todo_write",
+        "enter_plan_mode",
+        "exit_plan_mode",
+    }
+)
 
 
 # ---------------------------------------------------------------------------

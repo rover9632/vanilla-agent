@@ -32,6 +32,20 @@ REPO_ROOT = SERVICE_DIR.parent
 
 BIG_RAM = 128 * 1024**3
 
+#: The six builtin names this build declares but does not implement, so their catalog
+#: default is ``enabled: false`` (T6.8). ``test_config_schema.py`` pins this against
+#: ``BUILTIN_TOOL_SPECS``; here it is the expected shape of a default-catalog report.
+_UNIMPLEMENTED_NAMES = frozenset(
+    {
+        "ask_user",
+        "skill_load",
+        "task",
+        "todo_write",
+        "enter_plan_mode",
+        "exit_plan_mode",
+    }
+)
+
 SETTINGS_OK = """provider:
   base_url: https://llm.example.com/v1
   api_key: "${env:T6_KEY}"
@@ -619,7 +633,11 @@ def test_cli_dump_masks_secrets_and_lists_resources(tmp_path: Path) -> None:
     assert report["provider"]["api_key"] == "**********"
     assert [s["slug"] for s in report["skills"]] == ["demo"]
     assert [a["slug"] for a in report["agents"]] == ["helper"]
-    assert report["tools"]["disabled"] == []  # default catalog, nothing off
+    # The default catalog is not "nothing off" any more (T6.8): the six names with no
+    # handler in any build are disabled *by default*, so a tree that never mentions
+    # tools.yaml reports the truth — ten live tools, six waiting for their milestone.
+    assert set(report["tools"]["disabled"]) == _UNIMPLEMENTED_NAMES
+    assert "read_file" not in report["tools"]["disabled"]
     assert report["version"] == 1
     assert report["sources"][0]["file"] == "config/settings.yaml"
 

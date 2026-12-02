@@ -32,7 +32,6 @@ import httpx
 import pytest
 from tool_helpers import make_snapshot, sandbox_context, tools_config
 
-from app.api.capabilities import TOOL_METADATA
 from app.config.schema import BUILTIN_TOOL_NAMES
 from app.config.snapshot import ConfigSnapshot
 from app.tools.base import ToolContext, ToolKind, ToolResult, ToolSpec
@@ -748,8 +747,12 @@ class TestSpec:
         assert spec.implemented
 
     def test_metadata_table_agrees(self) -> None:
-        assert "http_fetch" in TOOL_METADATA
+        # T6.8 derives ``/capabilities`` from the specs, so the assertion is that the
+        # implemented name is both in the catalog's legal set and in the derived rows.
+        from app.api.capabilities import implemented_tools
+
         assert "http_fetch" in BUILTIN_TOOL_NAMES
+        assert "http_fetch" in implemented_tools()
 
     def test_permission_target_is_the_host(self) -> None:
         spec = SPECS["http_fetch"]

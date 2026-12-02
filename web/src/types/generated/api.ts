@@ -294,3 +294,47 @@ export interface TokenTotals {
   out_tok: number;
   cache_read_tok: number;
 }
+
+export interface ToolArgsDeltaPayload {
+  index: number;
+  delta: string;
+}
+
+export interface ToolCallOutcomePayload {
+  call_id: string;
+  name: string;
+  status: "completed" | "failed" | "denied" | "cancelled";
+  chars: number;
+  code:
+    | (
+        | "unknown_tool"
+        | "disabled_tool"
+        | "unimplemented_tool"
+        | "args_not_json"
+        | "args_not_object"
+        | "args_too_large"
+        | "args_invalid"
+        | "denied"
+        | "gate_error"
+        | "timeout"
+        | "handler_error"
+        | "dispatcher_error"
+        | "not_pending"
+        | "replayed_call"
+        | "run_invisible"
+        | "not_wired"
+        | "missing_result"
+        | "sandbox_unavailable"
+        | "sandbox_capacity"
+        | "sandbox_daemon"
+      )
+    | null;
+  preview: string | null;
+  artifact_id: string | null;
+}
+
+export interface ToolCallStartedPayload {
+  index: number;
+  call_id: string | null;
+  name: string | null;
+}

@@ -100,6 +100,12 @@ def test_env(tmp_path: Any) -> EnvSettings:
         openai_api_key="test-key-not-a-secret",
         session_cookie_secure=False,
         config_allow_local=True,
+        # The hermetic gate must not reach for a container runtime, so boot never
+        # probes docker: the workspace file tools (the ones these tests drive) are
+        # host-side by design (ADR-006), and a machine with no daemon has to produce
+        # the same result as one with a daemon that is merely busy. The sandbox-backed
+        # tools get their own suite under ``make test-docker``.
+        sandbox_mode="off",
     )
 
 

@@ -38,6 +38,17 @@ CONFIG_DIR = REPO_ROOT / "config"
 
 TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
 
+#: The ten builtin tools this build implements, and which of them the shipped config
+#: leaves on. Two groups are off for two different reasons, and the split is the review:
+#:
+#: * the four write-class tools exist and work — they are off because T1.5 decided an
+#:   open-registration first release reads, thinks and asks, but does not modify. Opening
+#:   one is an operator action (and, after M7, an approval posture).
+#: * the six interaction/meta tools are off because **no build has a handler for them
+#:   yet** (ask_user/todo_write/plan-mode pair with M8, skill_load with T9.2, task with
+#:   M10). Listing them as enabled made `config-check` clean and `GET /capabilities`
+#:   promise a call the model could never make. The schema default matches, so the
+#:   capability arrives in the same change as its code — see ``test_config_schema.py``.
 EXPECTED_ENABLED = {
     "read_file",
     "list_dir",
@@ -45,6 +56,12 @@ EXPECTED_ENABLED = {
     "grep",
     "bash",
     "http_fetch",
+}
+EXPECTED_DISABLED = {
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "move_file",
     "ask_user",
     "skill_load",
     "task",
@@ -52,7 +69,6 @@ EXPECTED_ENABLED = {
     "enter_plan_mode",
     "exit_plan_mode",
 }
-EXPECTED_DISABLED = {"write_file", "edit_file", "delete_file", "move_file"}
 
 
 def _frontmatter(path: Path) -> dict:

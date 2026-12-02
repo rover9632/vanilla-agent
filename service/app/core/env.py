@@ -31,7 +31,7 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError  # re-export home in pydantic v2
@@ -67,6 +67,10 @@ DEPLOY_ENV_VARS: frozenset[str] = frozenset(
         "ALLOW_LOCAL_SANDBOX",
         "CONFIG_ALLOW_LOCAL",
         "SANDBOX_IMAGE",
+        # How boot treats the container runtime (T6.8): ``auto`` probes it and
+        # degrades loudly when absent, ``required`` refuses to boot, ``off`` never
+        # touches docker. Hermetic tests use ``off``; see ``docs/sandbox.md``.
+        "SANDBOX_MODE",
         # Consumer: config-check's §8.11 open-registration listen gate
         # (T1.6). Deployment declares its bind address here (systemd unit,
         # T13.6, exports it next to uvicorn's --host) so the check can be
@@ -150,6 +154,35 @@ class EnvSettings(BaseSettings):
 
     # --- sandbox image reference ----------------------------------------------
     sandbox_image: str = DEFAULT_SANDBOX_IMAGE
+
+    # --- container runtime posture (T6.8; docs/sandbox.md §5) -------------------
+    # Which of three things a deployment promises about docker:
+    #   ``auto``     probe at boot. On success the sandbox-backed tools (glob/grep/
+    #                bash) run in containers; on failure the service still serves,
+    #                those tools answer "no sandbox is wired", and the log says so at
+    #                ERROR with the reason. Chosen because a daemon restarting for an
+    #                upgrade must not take the whole product down, and because the
+    #                degraded state is *fail-closed* (§8.4: fewer capabilities, never
+    #                fewer guarantees) — nothing runs on the host that was supposed to
+    #                run in a container.
+    #   ``required`` ADR-005's strict reading: no working runtime means no service.
+    #                For deployments that would rather be down than tool-less.
+    #   ``off``      never invoke docker, not even to probe. The hermetic test gate and
+    #                any machine that has no container runtime by design.
+    # Not in ``config/settings.yaml``: this is about the *host* the process lands on,
+    # which is the same class of fact as ``DATA_DIR`` (ADR-015 keeps config files about
+    # behaviour, env about assembly).
+    sandbox_mode: Literal["auto", "required", "off"] = "auto"
+
+    @field_validator("sandbox_mode")
+    @classmethod
+    def _sandbox_mode_known(cls, v: str) -> str:
+        if v not in ("auto", "required", "off"):
+            raise _env_error(
+                "SANDBOX_MODE must be one of auto|required|off "
+                f"(got a {len(v)}-character value)"
+            )
+        return v
 
     # --- listen surface (consumer: T1.6 config-check §8.11 gate) ---------------
     # Absent = "not declared": config-check warns (open registration is only

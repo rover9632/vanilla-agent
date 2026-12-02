@@ -10,16 +10,19 @@ pins that as a grep test over the raw response bodies.
 
 Provisional, flagged honestly:
 
-* tool blurbs/approval defaults come from ``TOOL_METADATA`` below, NOT from
-  T6.1's registry — deliberately, and now only partly: nine builtins have specs
-  (T6.5's file tools and T6.6's ``glob``/``grep``/``bash`` in
-  ``app/tools/builtin/``), the rest of the catalog still has none (T6.7, M8–M10),
-  and a registry-derived list would show users half a toolset. The table disappears when the last spec lands and T6.8 wires the
-  registry in. Until then the split is pinned two ways: the key set equals the
-  builtin catalog (so a migration cannot silently drop a tool), and for every tool
-  that *does* have a spec its ``read_only`` flag equals the `requires_approval`
-  promised here (``tests/unit/test_tools_fs.py``) — otherwise the sidebar would
-  advertise a posture the permission engine contradicts.
+* tools come from the specs themselves (T6.8): ``app/tools/builtin`` is the single
+  authority for a builtin's blurb and its approval posture, so the sidebar cannot
+  advertise a tool the runtime does not have or a posture the dispatcher contradicts.
+  The consequence is deliberate and worth stating: a name that ``tools.yaml`` enables
+  but this build has not implemented (``ask_user`` until M8, ``skill_load`` until T9.2,
+  ``task`` until M10) is **absent** here rather than listed-as-unavailable. This view
+  answers "what can I invoke", and six cards that all fail with "not wired in this
+  build" answer a different question badly.
+* the blurb is the spec's first sentence, which was written for a model rather than
+  for a user — short and accurate, occasionally imperative in voice ("Replace
+  old_string with new_string…"). Rewriting twelve blurbs is a copy task, not a second
+  source of truth; the alternative (a table of user prose beside the specs) is exactly
+  the drift this milestone removed.
 * skill/agent rows reuse the SAME frontmatter parser as config-check
   (`app.config.check.scan_resources`) — one grammar, two consumers. They
   are re-scanned per request from the config tree, because the snapshot
@@ -39,44 +42,53 @@ theirs (invariant #6).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.config.check import scan_resources
-from app.config.schema import BUILTIN_TOOL_NAMES
 from app.config.snapshot import ConfigStore
+from app.tools.base import ToolSpec
+from app.tools.builtin import BUILTIN_TOOL_SPECS
 
 # ---------------------------------------------------------------------------
-# Provisional builtin-tool metadata — replaced by the specs, one milestone at a
-# time: file tools (T6.5) and search/shell (T6.6) already have them; the rest
-# arrive with T6.7 and M8–M10, and T6.8 is when this table goes away entirely.
+# Builtin tools, derived from their specs (T6.8)
 # ---------------------------------------------------------------------------
 
-#: name -> (blurb for end users, read-only?). Approval posture follows
-#: ADR-009: read-only runs through, anything else asks first. Blurbs
-#: deliberately avoid the red-line words from the module docstring.
-TOOL_METADATA: dict[str, tuple[str, bool]] = {
-    "read_file": ("read a workspace text file", True),
-    "write_file": ("create or overwrite a workspace file", False),
-    "edit_file": ("apply an exact-text replacement in a file", False),
-    "delete_file": ("remove a workspace file", False),
-    "move_file": ("rename or move a workspace file", False),
-    "list_dir": ("list the entries of a workspace directory", True),
-    "glob": ("find files by name pattern", True),
-    "grep": ("search file contents by pattern", True),
-    "bash": ("run a sandboxed shell operation in the workspace", False),
-    "http_fetch": ("fetch a text response from an allowlisted site", False),
-    "ask_user": ("pause to ask you a structured question", True),
-    "skill_load": ("load a skill's full instructions by slug", True),
-    "task": ("delegate a scoped job to a subagent", False),
-    "todo_write": ("maintain the thread-level task list", False),
-    "enter_plan_mode": ("switch this thread into planning", True),
-    "exit_plan_mode": ("present the plan for approval", True),
-}
+#: How much of a spec description a capability row carries. The specs are written for
+#: the model and run to several sentences; a sidebar row is one. Cut at the first
+#: sentence end so the row is a clause rather than a word chopped in half.
+CAPABILITY_BLURB_MAX_CHARS: Final = 160
 
-assert set(TOOL_METADATA) == BUILTIN_TOOL_NAMES  # migration anchor (T6.5)
+
+def _blurb(description: str) -> str:
+    """The spec's first sentence, bounded — the tool's one-line summary for a human.
+
+    First *line* is not enough: a spec description is one wrapped paragraph, and the
+    line boundary is a source-formatting accident. A sentence is what the author meant
+    to be self-contained, which is the same reason the catalog projection
+    (``app.agent.context``) takes the first line of a *foreign* description: the leading
+    clause is the only part guaranteed to survive a rewrite of the detail below it.
+    """
+    first = description.strip().splitlines()[0].strip()
+    if len(first) <= CAPABILITY_BLURB_MAX_CHARS:
+        return first
+    window = first[:CAPABILITY_BLURB_MAX_CHARS]
+    cut = max(window.rfind(". "), window.rfind("? "), window.rfind("! "))
+    if cut <= 0:
+        return window.rstrip() + "…"
+    return window[: cut + 1]
+
+
+#: name -> spec, for every builtin this build can actually serve: the declared name
+#: plus a handler. Six of the sixteen catalog names are declared-but-unimplemented
+#: (M8–M10), and a tool nobody implements is not a capability.
+def implemented_tools() -> dict[str, ToolSpec]:
+    """The spec table, keyed by name. A function rather than a module constant so the
+    import of :mod:`app.tools.builtin` stays out of this module's import graph for the
+    CLI paths that build the router without ever calling it."""
+    return {spec.name: spec for spec in BUILTIN_TOOL_SPECS if spec.handler is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -137,13 +149,18 @@ def capabilities_view(
 ) -> CapabilitiesResponse:
     snapshot = store.current
     catalog = snapshot.tools.tools
+    specs = implemented_tools()
     tools = [
         CapabilityTool(
             name=name,
-            description=TOOL_METADATA[name][0],
-            requires_approval=not TOOL_METADATA[name][1],
+            description=_blurb(specs[name].description),
+            # ADR-009's posture, read off the spec that will be executed rather than
+            # restated here: read-only runs through, anything else asks. The engine
+            # (T7.2) consumes the same flag, so the sidebar and the gate cannot
+            # disagree about which tools a user is being asked to approve.
+            requires_approval=not specs[name].read_only,
         )
-        for name in sorted(TOOL_METADATA)
+        for name in sorted(specs)
         if getattr(catalog, name).enabled
     ]
     rows, _scan_issues = scan_resources(config_dir, repo_root=repo_root)

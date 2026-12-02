@@ -31,7 +31,9 @@ and `npm --prefix web run dev` on :3000 — the Next rewrite in `web/next.config
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -51,10 +53,12 @@ from app.agent.model import (
     Stop,
     StopReason,
     TextDelta,
+    ToolCallDelta,
     UsageDelta,
 )
 from app.core.env import EnvError, EnvSettings, config_environ, load_env
 from app.main import LazyApp, create_app
+from app.workspace.paths import workspace_root
 
 #: What the snapshot's `provider.api_key` expands to. Not a secret, not usable, and the
 #: reason this process cannot reach a provider even by accident.
@@ -64,6 +68,17 @@ DEFAULT_ANSWER = (
     "Hello — this reply is scripted, so no provider was called and nothing was spent. "
     "Everything you are watching is real: the run row, the event log, the SSE frames and "
     "the reducer that assembled them."
+)
+
+
+#: The file a demo run reads. Relative to the workspace root (ADR-006: the same bytes the
+#: container sees at ``/work``), and created on demand below so a scratch ``--data-dir``
+#: still produces a card with real content in it.
+DEMO_PATH = "notes/about.txt"
+DEMO_CONTENT = (
+    "vanilla-agent dev fixture.\n"
+    "If you can read this in a tool card, the loop, the dispatcher, the audit row and "
+    "the SSE frame all agreed.\n"
 )
 
 
@@ -78,17 +93,40 @@ class Typing(ScriptedModelClient):
 
     The turn still ends in exactly one :class:`Stop` (§4's stream contract), and the
     ``UsageDelta`` is the absolute total for that request, not an increment.
+
+    With ``tool_demo`` on (the default), the **first** request of each run asks for one
+    ``read_file`` call and the reply after it is the text — so ``make dev FAKE_PROVIDER=1``
+    shows T6.8's card without needing a real provider, an API key or a sandbox. Which is
+    also the honest way to see the difference between the two refusal shapes: with
+    ``SANDBOX_MODE=off`` a ``bash`` demo would answer ``sandbox_unavailable``, so this
+    script picks a host-side tool and always produces a *success*.
     """
 
-    def __init__(self, answer: str, chunk_delay_s: float) -> None:
+    def __init__(
+        self,
+        answer: str,
+        chunk_delay_s: float,
+        *,
+        tool_demo: bool = True,
+        data_dir: Path | None = None,
+    ) -> None:
         super().__init__(delay_s=chunk_delay_s)
         self._answer = answer
         # `\S+\s*` keeps the spaces attached to the word before them: splitting on " "
         # would stream the reply with its whitespace removed, and the transcript would
         # disagree with the persisted row.
         self._chunks = re.findall(r"\S+\s*", answer) or [answer]
+        self._tool_demo = tool_demo
+        self._data_dir = data_dir
+        self._awaiting_result = False
 
     async def stream(self, req: ModelRequest) -> Any:
+        if self._tool_demo and not self._awaiting_result and self._can_call(req):
+            self._awaiting_result = True
+            self.queue(ScriptedTurn(self._call_events(req)))
+            return await super().stream(req)
+        # Answering, so the next run of this process gets its own call.
+        self._awaiting_result = False
         events: list[Any] = [TextDelta(chunk) for chunk in self._chunks]
         events.append(
             UsageDelta(
@@ -99,6 +137,59 @@ class Typing(ScriptedModelClient):
         events.append(Stop(StopReason.STOP))
         self.queue(ScriptedTurn(tuple(events)))
         return await super().stream(req)
+
+    def _can_call(self, req: ModelRequest) -> bool:
+        """Only ask for a tool the request actually offered.
+
+        ``tools.yaml`` decides that, so a deployment that switched ``read_file`` off sees
+        the plain text reply rather than a card that fails with ``disabled_tool`` — the
+        dev server should demonstrate the wired path, not invent a configuration error.
+        """
+        return any(tool.name == "read_file" for tool in req.tools)
+
+    def _call_events(self, req: ModelRequest) -> tuple[Any, ...]:
+        self._seed_workspace()
+        arguments = json.dumps({"path": DEMO_PATH})
+        # Arguments in two fragments, deliberately: one fragment would exercise the easy
+        # path and never show what ``tool_call.args_delta`` is for.
+        half = len(arguments) // 2
+        return (
+            ToolCallDelta(index=0, call_id="call_dev_1", name="read_file"),
+            ToolCallDelta(index=0, arguments_delta=arguments[:half]),
+            ToolCallDelta(index=0, arguments_delta=arguments[half:]),
+            UsageDelta(input_tokens=len(req.messages), output_tokens=1),
+            Stop(StopReason.TOOL_CALLS),
+        )
+
+    def _seed_workspace(self) -> None:
+        """Make sure the file exists, so the card shows content rather than a refusal.
+
+        Written through the same layout helper the assembler uses (never a guessed path),
+        and the user is taken from the request's own workspace context rather than from an
+        assumption about who is signed in. Best-effort: a dev server that cannot write its
+        own data dir should still stream a card, just one that reads ``handler_error``.
+        """
+        if self._data_dir is None:
+            return
+        try:
+            # The dev server runs one user at a time in practice; the first user row is
+            # the one whose workspace the browser is looking at.
+            database = self._data_dir / "vanilla.db"
+            if not database.exists():
+                return
+            with sqlite3.connect(database) as conn:
+                row = conn.execute(
+                    "SELECT id FROM users ORDER BY rowid LIMIT 1"
+                ).fetchone()
+            if row is None:
+                return
+            root = workspace_root(self._data_dir, str(row[0]))
+            (root / "notes").mkdir(parents=True, exist_ok=True)
+            target = root / DEMO_PATH
+            if not target.exists():
+                target.write_text(DEMO_CONTENT, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001 - a dev convenience, never a failure
+            print(f"dev_fake_provider: could not seed the workspace: {exc}", flush=True)
 
 
 def resolve_env(args: argparse.Namespace) -> EnvSettings:
@@ -164,6 +255,11 @@ def main(argv: list[str] | None = None) -> int:
         help="pause between streamed deltas; 0 makes the reply arrive in one frame",
     )
     parser.add_argument(
+        "--no-tool-demo",
+        action="store_true",
+        help="answer directly instead of making one read_file call first (T6.8's card)",
+    )
+    parser.add_argument(
         "--secure-cookie",
         action="store_true",
         help="mark the session cookie Secure (only correct behind https)",
@@ -174,14 +270,26 @@ def main(argv: list[str] | None = None) -> int:
     environ = {**config_environ(), "OPENAI_API_KEY": PLACEHOLDER_KEY}
 
     def factory(_config: Any) -> Typing:
-        return Typing(args.answer, args.chunk_delay_s)
+        return Typing(
+            args.answer,
+            args.chunk_delay_s,
+            tool_demo=not args.no_tool_demo,
+            data_dir=env.data_dir,
+        )
 
     app = LazyApp(lambda: create_app(env=env, environ=environ, client_factory=factory))
     print(
         "dev_fake_provider: scripted provider, no provider call is possible\n"
         f"  data dir   {env.data_dir}\n"
         f"  listening  http://{args.host}:{args.port}  (API prefix /api/v1)\n"
-        "  frontend   http://127.0.0.1:3000  (next dev, proxies /api/v1 here)",
+        "  frontend   http://127.0.0.1:3000  (next dev, proxies /api/v1 here)\n"
+        f"  tools      {'first turn calls read_file (T6.8 card); --no-tool-demo to stop' if not args.no_tool_demo else 'off (--no-tool-demo)'}"
+        f"\n  sandbox    SANDBOX_MODE={env.sandbox_mode}"
+        + (
+            "  ← glob/grep/bash will answer 'no sandbox is wired'"
+            if env.sandbox_mode == "off"
+            else ""
+        ),
         flush=True,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

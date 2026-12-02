@@ -35,7 +35,12 @@ from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
 from app.config.schema import NetworkMode
-from app.tools.base import ToolContext, ToolContractError, truncate_text
+from app.tools.base import (
+    ToolContext,
+    ToolContractError,
+    ToolFailure,
+    truncate_text,
+)
 from app.workspace.paths import WorkspacePaths
 
 #: The workspace's mount point inside the container (docs/sandbox.md §5). A second
@@ -77,9 +82,22 @@ class SandboxFault(Exception):
     each tool's ``_answer`` turns it into ``ToolResult.error``.
     """
 
-    def __init__(self, message: str) -> None:
+    #: Declared rather than left to inference: :data:`ToolFailure` is a ``Literal``, and
+    #: an attribute assigned in ``__init__`` is inferred as its base ``str``, which would
+    #: make ``ToolResult.error(..., code=fault.code)`` a type error for carrying a
+    #: published code into a field that only accepts published codes.
+    code: ToolFailure
+
+    def __init__(self, message: str, code: ToolFailure) -> None:
         super().__init__(message)
         self.message = message
+        #: The published failure code for this refusal, carried through to
+        #: ``ToolResult.code`` by each tool's ``_answer``. A *structural* refusal
+        #: gets one because only the handler knows it happened: to the dispatcher
+        #: "no sandbox in this deployment" and "the search found nothing" both look
+        #: like ``ok=False``, and the first is an operator problem while the second
+        #: is an answer.
+        self.code = code
 
 
 class ExecOutcome(Protocol):
@@ -124,8 +142,8 @@ def sandbox_of(ctx: ToolContext) -> SandboxLike:
 
     Two very different answers, and telling them apart matters:
 
-    * ``ctx.sandbox is None`` — a deployment or a build that has no execution
-      substrate (T6.8 has not wired one, or docker is deliberately absent). That is
+    * ``ctx.sandbox is None`` — a deployment with no execution substrate
+      (``SANDBOX_MODE=off``, or ``auto`` after a failed probe; T6.8). That is
       a *configuration* fact, so it is reported to the model rather than raised, and
       there is deliberately **no host-side fallback**: a search that quietly changed
       engines would report a different result set depending on where it ran, and
@@ -140,7 +158,8 @@ def sandbox_of(ctx: ToolContext) -> SandboxLike:
         raise SandboxFault(
             "this build has no sandbox wired (no DockerSandbox), so the call was "
             "not run and there is deliberately no host-side fallback. The file "
-            "tools still work — use read_file/list_dir for what they cover."
+            "tools still work — use read_file/list_dir for what they cover.",
+            "sandbox_unavailable",
         )
     if not (hasattr(obj, "ensure") and hasattr(obj, "exec")):
         raise ToolContractError(
@@ -178,25 +197,35 @@ async def run(
     except RuntimeError as exc:
         # ``SandboxError`` and its subclasses (capacity, daemon) — recognized by
         # name because importing them would open the banned edge.
-        raise SandboxFault(_seam_refusal(exc)) from exc
+        text, code = _seam_refusal(exc)
+        raise SandboxFault(text, code) from exc
     except OSError as exc:
         raise SandboxFault(
             f"the sandbox could not be reached ({type(exc).__name__}: "
             f"{exc.strerror or 'no detail'}). This deployment runs commands through "
             "the docker CLI; if it is missing or the daemon is down, only the "
-            "host-side file tools are available."
+            "host-side file tools are available.",
+            "sandbox_daemon",
         ) from exc
 
 
-def _seam_refusal(exc: BaseException) -> str:
-    """Model-facing text for a seam that refused, by exception class name."""
+def _seam_refusal(exc: BaseException) -> tuple[str, ToolFailure]:
+    """Model-facing text *and* failure code for a seam that refused.
+
+    The code comes from the exception's class name for the same reason the text
+    does: importing ``app.sandbox`` to use ``isinstance`` would open the banned
+    edge, so the classification travels by name and is asserted by the docker suite.
+    """
     name = type(exc).__name__
     if name == "SandboxCapacityError":
         return (
-            "the sandbox is at capacity: every live container slot is taken "
-            "(`settings.sandbox.max_live_containers`), so this command was not "
-            "started. Retry in a moment — idle containers are reclaimed "
-            "automatically."
+            (
+                "the sandbox is at capacity: every live container slot is taken "
+                "(`settings.sandbox.max_live_containers`), so this command was not "
+                "started. Retry in a moment — idle containers are reclaimed "
+                "automatically."
+            ),
+            "sandbox_capacity",
         )
     detail = first_line(str(exc))
     if name == "SandboxDaemonError":
@@ -204,9 +233,13 @@ def _seam_refusal(exc: BaseException) -> str:
             "the container runtime refused the command"
             + (f": {detail}" if detail else "")
             + ". Nothing was executed; this is an infrastructure failure, not a "
-            "problem with the command."
+            "problem with the command.",
+            "sandbox_daemon",
         )
-    return "the sandbox refused the call" + (f": {detail}" if detail else "") + "."
+    return (
+        "the sandbox refused the call" + (f": {detail}" if detail else "") + ".",
+        "sandbox_daemon",
+    )
 
 
 def first_line(text: str, limit: int = 200) -> str:

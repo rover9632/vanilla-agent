@@ -111,9 +111,33 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**
   以及 reload 调小 cap 后的收敛（先闲后活、按最久未用）。网络对象
   （`va-net-<hash>`，`internal` 档带 `--internal`）与容器同生命周期创建/销毁，
   默认 `bridge` 永不出现。
-- **启动探测**（接线在 T6.8）：daemon、cgroup v2、镜像在位、（非 `none` 档时）
-  user-defined bridge + `--internal` 能力；不满足即 fail fast。`none` 档不探测网络
-  能力——那是本切片对 ADR-005  blanket 措辞的有意偏离：不为进程永远不会用的能力拒启动。
+- **启动探测（T6.8 已接线）**：daemon、cgroup v2、镜像在位、（非 `none` 档时）
+  user-defined bridge + `--internal` 能力。`none` 档不探测网络能力——那是本切片对
+  ADR-005 blanket 措辞的有意偏离：不为进程永远不会用的能力拒启动。
+- **探测不过 ≠ 服务不起（T6.8 对 ADR-005 的第二处偏离，成文在此）**：姿态由
+  `SANDBOX_MODE` 决定（env，不在 `settings.yaml`——它是"进程落在哪台机器上"的事实，
+  与 `DATA_DIR` 同类，ADR-015 把这类留给 env）：
+  - `auto`（缺省）：探测失败 → 服务照常起，容器类工具（glob/grep/bash）逐次回答
+    `sandbox_unavailable`（§6 的拒绝文案），日志 **ERROR** 指名原因。这是
+    **fail-closed 的降级**：少的是能力，不是保证——本来该在容器里跑的东西一个字节都不
+    会落到宿主上（§8.4 的方向）。选它而不是拒启动的理由是运维现实：daemon 例行升级
+    重启不该把整个产品带下线，包括完全不需要容器的对话。
+  - `required`：ADR-005 的严格读法——没有可用运行时就没有服务（boot 抛错）。要"隔离或
+    不活"的部署显式选这个。
+  - `off`：连探测都不做（hermetic 测试门与天生没有容器的机器）。
+  `off` 与 `auto`-探测失败是**两个不同事实**，所以日志级别不同（INFO vs ERROR）：前者
+  是部署者的决定，后者是部署没按意图运行。
+- **生命周期（T6.8）**：`build_runtime` 决定有没有沙箱对象（`Runtime.sandbox` 是 frozen
+  值对象的一个字段，所以探测必须在 boot 里做完）；lifespan 在 `reclaim_dangling` 之后跑
+  `reconcile(boot=True)`（收养上次进程留下的容器与孤儿网络——不然 `max_live_containers`
+  的账是假的，第一个用户会替一次重启付容量拒绝），随后 `start_housekeeping()`；关闭时
+  先 `stop_housekeeping()` 再动 DB。
+- **reload 改的是限额，不是容器**：`SighupReloader.add_after_reload` 上挂了沙箱钩子，
+  成功 reload 后把新的 `SandboxLimits` 写回**同一个对象**（不换对象：换句柄会把活容器变
+  成孤儿，而 ADR-005 的长生命周期容器装着用户的 cwd/env/已装包）。容量闸与 idle 回收从
+  下一次调用起按新数走。**已存在的容器不可能改网络档或镜像**——那是 docker 在 create
+  时定死的事，所以这两项变更只影响此后新建的容器，旧容器等 idle TTL 收；变更被
+  WARNING 记下来，不会假装已全面生效。
 
 ## 6. host 侧出网：`http_fetch` 与容器网络档的不对称（T6.7）
 

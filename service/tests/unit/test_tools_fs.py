@@ -32,7 +32,7 @@ from pydantic import ValidationError
 from tool_helpers import make_snapshot, tools_config
 
 from app.agent.model import ModelToolCall
-from app.api.capabilities import TOOL_METADATA
+from app.api.capabilities import CAPABILITY_BLURB_MAX_CHARS
 from app.config.schema import BUILTIN_TOOL_NAMES
 from app.core.clock import FakeClock
 from app.core.principal import Principal
@@ -1053,14 +1053,25 @@ def test_registry_with_writes_enabled_offers_all_six() -> None:
     assert not refused.ok and refused.code == "args_invalid"
 
 
-def test_capabilities_table_agrees_with_the_new_flags() -> None:
-    """``/capabilities`` still carries its provisional table (T6.8 replaces it with
-    the specs), so the approval posture it promises must match what these specs
-    declare — the one fact in that table an engine could contradict."""
+def test_capabilities_rows_are_the_specs_themselves() -> None:
+    """T6.8 deleted ``/capabilities``' tool table, so the view is derived: a row's
+    approval column *is* the spec's ``read_only`` flag and its blurb is a non-empty
+    sentence of the description the model is given. One authority, two readers."""
+    from app.api.capabilities import _blurb, implemented_tools
+
+    specs = implemented_tools()
     for spec in FS_TOOL_SPECS:
-        blurb, read_only = TOOL_METADATA[spec.name]
-        assert read_only is spec.read_only, spec.name
+        assert specs[spec.name] is spec, spec.name
+        blurb = _blurb(spec.description)
         assert blurb.strip(), spec.name
+        # Bounded: the row goes in a sidebar, the description is a paragraph written
+        # for a model.
+        assert len(blurb) <= CAPABILITY_BLURB_MAX_CHARS, spec.name
+        # Not invented prose: the blurb is a prefix of the description, so editing the
+        # spec edits the sidebar too and the two cannot drift apart.
+        assert spec.description.strip().startswith(blurb.rstrip("…")), spec.name
+        # The posture ADR-009 promises is the flag the engine will read.
+        assert (spec.name in ("read_file", "list_dir")) is spec.read_only
 
 
 # ---------------------------------------------------------------------------

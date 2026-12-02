@@ -111,7 +111,13 @@ from app.agent.context import (
     ContextError,
     wrap_untrusted,
 )
-from app.agent.events import EventType
+from app.agent.events import (
+    TOOL_RESULT_PREVIEW_CHARS,
+    EventType,
+    ToolArgsDeltaPayload,
+    ToolCallOutcomePayload,
+    ToolCallStartedPayload,
+)
 from app.agent.model import (
     ModelClient,
     ModelMessage,
@@ -151,13 +157,17 @@ MAX_TURNS_EXCEEDED: Final = "max_turns_exceeded"
 WALL_CLOCK_EXCEEDED: Final = "wall_clock_exceeded"
 INTERNAL_ERROR: Final = "internal_error"
 
-#: What the loop answers a tool call with while no dispatcher is wired (M4).
-#: Honest and paired: the model is told the truth, and the call is not left
-#: unanswered (which the provider would reject on the next turn).
+#: What the loop answers a tool call with when a run was assembled without a
+#: dispatcher. Since T6.8 production runs have one (``app.agent.assembly``), so this
+#: branch is a sub-build or a test double — and it stays reachable rather than
+#: becoming an assertion, because the failure mode it guards is a model that asked
+#: for work and got silence: an unanswered call makes every later request for this
+#: thread invalid for the provider (§4), so honesty here is a correctness property,
+#: not a courtesy.
 TOOLS_UNWIRED_MESSAGE: Final = (
-    "Tool execution is not wired in this build (milestone M4 covers the model "
-    "loop only). This call did not run and produced no result. Do not retry "
-    "it; answer from what you already have, or say what you would have done."
+    "Tool execution is not wired in this build: this run has no tool dispatcher, "
+    "so the call did not run and produced no result. Do not retry it; answer from "
+    "what you already have, or say what you would have done."
 )
 
 #: What the loop answers a call with when the runner forgot it.
@@ -684,14 +694,18 @@ async def _one_turn(
     )
     folder = TurnFolder()
     stream = await deps.model.stream(built.request)
-    announced: set[int] = set()
+    #: index -> (call_id, name) already announced, so a slot whose identity arrives
+    # late gets a second ``started`` frame instead of staying anonymous.
+    announced: dict[int, tuple[str, str]] = {}
     async for event in stream:
         folder.feed(event)
         await _forward(deps, event, announced=announced)
     return folder.finish()
 
 
-async def _forward(deps: LoopDeps, event: Any, *, announced: set[int]) -> None:
+async def _forward(
+    deps: LoopDeps, event: Any, *, announced: dict[int, tuple[str, str]]
+) -> None:
     """Translate one seam event into its wire event (§4's mapping).
 
     ``UsageDelta`` is not forwarded inline: the ledger row and the ``usage``
@@ -703,18 +717,36 @@ async def _forward(deps: LoopDeps, event: Any, *, announced: set[int]) -> None:
     elif isinstance(event, ReasoningDelta):
         await _emit(deps, EventType.THINKING_DELTA, {"text": event.text})
     elif isinstance(event, ToolCallDelta):
-        if event.index not in announced:
-            announced.add(event.index)
+        # ``announced`` records the identity a client was last told about, not merely
+        # "a frame for this index went out": a gateway may open a slot with an
+        # argument fragment and send the id and name afterwards, so the card is
+        # created on ``index`` and its identity fills in when it arrives. Re-emitting
+        # ``started`` is idempotent for a reducer that folds by ``index`` — which is
+        # the published contract, and the reason the second frame is cheaper than a
+        # card stuck showing "tool" for the rest of the run.
+        known = announced.get(event.index, ("", ""))
+        merged = (
+            event.call_id or known[0],
+            event.name or known[1],
+        )
+        if event.index not in announced or merged != known:
+            announced[event.index] = merged
             await _emit(
                 deps,
                 EventType.TOOL_CALL_STARTED,
-                {"index": event.index, "call_id": event.call_id, "name": event.name},
+                ToolCallStartedPayload(
+                    index=event.index,
+                    call_id=merged[0] or None,
+                    name=merged[1] or None,
+                ).model_dump(),
             )
         if event.arguments_delta:
             await _emit(
                 deps,
                 EventType.TOOL_ARGS_DELTA,
-                {"index": event.index, "delta": event.arguments_delta},
+                ToolArgsDeltaPayload(
+                    index=event.index, delta=event.arguments_delta
+                ).model_dump(),
             )
 
 
@@ -737,7 +769,13 @@ async def _answer_calls(
     if deps.tools is None:
         notes.append("tools_unwired")
         outcomes = [
-            ToolOutcome(call=call, content=TOOLS_UNWIRED_MESSAGE, ok=False)
+            ToolOutcome(
+                call=call,
+                content=TOOLS_UNWIRED_MESSAGE,
+                ok=False,
+                status="failed",
+                code="not_wired",
+            )
             for call in calls
         ]
     else:
@@ -763,7 +801,13 @@ async def _answer_calls(
         if missing:
             notes.append(f"tool_runner_missing_results:{len(missing)}")
             kept.extend(
-                ToolOutcome(call=call, content=NO_TOOL_RESULT_MESSAGE, ok=False)
+                ToolOutcome(
+                    call=call,
+                    content=NO_TOOL_RESULT_MESSAGE,
+                    ok=False,
+                    status="failed",
+                    code="missing_result",
+                )
                 for call in missing
             )
         outcomes = kept
@@ -775,14 +819,32 @@ async def _answer_calls(
         await _emit(
             deps,
             EventType.TOOL_CALL_COMPLETED if outcome.ok else EventType.TOOL_CALL_FAILED,
-            {
-                "call_id": outcome.call.id,
-                "name": outcome.call.name,
-                "chars": len(outcome.content),
-            },
+            ToolCallOutcomePayload(
+                call_id=outcome.call.id,
+                name=outcome.call.name,
+                status=outcome.status,
+                chars=len(outcome.content),
+                code=outcome.code,
+                preview=_preview(outcome.content),
+                artifact_id=outcome.artifact_id,
+            ).model_dump(),
         )
         context.append(_tool_message(outcome))
     return context, tuple(notes)
+
+
+def _preview(content: str) -> str | None:
+    """The bounded head of a result, for the live card.
+
+    ``None`` rather than ``""`` when there is nothing to show: an empty string is a
+    result the tool returned, and a card cannot render "no preview" and "returned
+    nothing" from the same value. Truncation is by characters, not bytes — the byte
+    arithmetic already happened in the dispatcher's budget, and this slice is going
+    to a screen.
+    """
+    if not content:
+        return None
+    return content[:TOOL_RESULT_PREVIEW_CHARS]
 
 
 def _tool_message(outcome: ToolOutcome) -> ModelMessage:

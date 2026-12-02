@@ -163,7 +163,7 @@ async def bash(ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
     try:
         return await _run(ctx, args, command)
     except SandboxFault as fault:
-        return ToolResult.error(fault.message)
+        return ToolResult.error(fault.message, code=fault.code)
     except WorkspacePathError as exc:
         return ToolResult.error(_path_refusal(exc))
 
