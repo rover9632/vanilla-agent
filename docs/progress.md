@@ -18,7 +18,9 @@
 
 - **2026-12-03 r3.53**：`app/permissions/modes.py` 落地模式合成：policy 闸 → 规则并集（operator ∪ `mode_presets[mode]`，preset 用合成 provenance 标签）→ plan 地板（副作用 kind 无条件 deny）→ bypass 降级（deny 仍硬）→ 属性表；`write_file`/`edit_file` 重归因 `destructive=False`（destructive 从此 = 毁数据），acceptEdits 的"编辑预批"界线改为纯属性表达。见 §2 T7.2 行。
 
-- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**。下一项 **T7.3**（`permissions/engine.py`：ToolGate 接线、`GateDecision.ask`、`PermissionResult` 组装）。
+- **2026-12-03 r3.54**：`app/permissions/engine.py` 落地并**接进生产**——`PermissionEngine` 实现 dispatcher 的 `ToolGate`，每条 run 由快照+线程模式构造注入；`GateDecision.effect` 加 `ask`（M8 前终局拒绝，行 `denied` + `permission_effect='ask'`，不加新线格式码）；loader 新增 permissions 文档的 `yaml.compose` 行号定位 → `Origin.line` → `rule_source` 真 `file:line`（无行号来源退 `#index`）；`PermissionResult` 落 types.py（frozen dataclass，suggested_* 恒 None 待 T7.4/T7.5）。见 §2 T7.3 行。
+
+- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**。下一项 **T7.4**（`permissions/grants.py`：进程内 `SessionGrantStore`，key=user+thread+pattern，命中即免询问）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M7）
 
@@ -66,3 +68,29 @@
   - **merge 层 preset Origin stamping**：modes.py 的合成标签是 interim——若将来 local overlay 替换 permissions.yaml，preset 标签的 base source 要随 `source_for()` 指回真正生效文档（现在由调用方传 `presets_source`，接 engine 时从 snapshot 取）。
   - **M8**：plan 模式 meta/interactive 的 allow 复核（`ask_user`/`todo_write` 真落地时）；**T10.3**：plan 对 `task`(agent kind) 的 deny 在子 run mode 继承落地后重估。
   - **非目标（成文）**：本片不做 grants（T7.4）、不做 gate 接线（T7.3）；`_PLAN_OK_KINDS`/`_PLAN_FLOOR_KINDS` 是 modes.py 内的模块常量，不外露为配置面。
+
+### M7 T7.3：PermissionEngine 落地并接进生产 + rule_source 真行号
+
+- **任务要求**：`permissions/engine.py`——以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call`。验收：集成 allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致、跨 thread 不串）。
+
+- **范围决定（开工前用户选定，两问）**：① **本片就把引擎接进生产 run 路径**（不等 T8.2）。接受的后果：default 模式下 `bash`/`http_fetch` 每次命中 ask，而 M8 审批通道未开——ask 按**终局拒绝**处理，`bash` 因此在生产暂不可用（write 工具本就 `enabled:false`，http_fetch 无 allowlist 也调不通，净影响面只有 bash）。取向是 fail-closed："先落闸再开门"，而不是留 gate=None 让出厂 deny 规则继续形同虚设（此前 `permission_effect` 恒 NULL = "没人查过"）。② **`rule_source` 做真 `file:line`**——给 loader 加一道 `yaml.compose` 行号定位，`Origin` 加可选 `line`，ref 标签优先 `file:line`、无行号来源（插件贡献、`mode_presets`、手工 Origin）退 `#index`。行号先例已在 loader 里（duplicate-key / YAML 报错都用 `source:line`）。放弃的方案：只在计划里把 `file:line` 记为偏离、维持 `#index`——但 §6 列注释、`GateDecision` docstring 的例子、`rule_source` 的运维用途（"点卡片跳到配置文件那一行"）都在指向真行号，退让会让三处文档各自改写。
+
+- **实现口径**：
+  - **行号管道**（loader→merge→snapshot→types，四段各改一处）：`compose_permission_rule_lines(text)` 用 `yaml.compose_all`（**只建节点、不跑构造器**，所以 `_ConfigLoader` 的 dup-key 检查在此不触发，`compose` 永不因内容抛错）取根 mapping 的 `rules` 序列，逐项 `start_mark.line + 1`；`${env:}` 展开不移动行号，故 marks 对**展开前**原文有效。`_ingest_document` 返回值加第 4 元 `marks`（仅 PermissionsConfig 且校验通过才算，其余路径 None）；`LoadedConfig`/`OverlayBundle` 各带 `permission_marks`；`assemble_snapshot` **winner-aware** 取（`permissions.local.yaml` 胜出时用它的 marks，与"取它作模型"同一逻辑，否则 base 的）；`merge_contributions(permission_marks=…)` 按 index 对位打进 `Origin(source,index,line)`，越界/缺省 → `line=None`。`Origin`/`PermissionRuleRef` 的 `label` 从此两形态。
+  - **engine 是 dispatcher 接缝的实现者，不是新调用方**：`PermissionEngine(snapshot, mode)` 结构化满足 `ToolGate`（dispatcher 的 `_decide` 在 args 校验后、handler 前 await 它）。`evaluate(ctx, spec, args)` 是同步纯核——`spec.target_for(args)` 取目标（异常上抛，T6.1 的"不许为 bug 编造权限判定"经此继承）、`modes.decide(...)` 合成、组 `PermissionResult`；`async decide()` 只是 `project(evaluate(...))` 的异步壳（await 为 T8.2 在这里 Future 等待预留，接缝形状不变、只换 body）。**`ctx` 收下但一字不读**（`del ctx`）：用户隔离是构造性事实而非测试结论，测试仍用两个不同 principal 的 ctx 逼出这条（frozen dataclass 逐字段相等 + 两次 `decide` 的 GateDecision 相等）。
+  - **ask 的落库语义复用 denied，不新增码**：行 `status="denied"`、`started_at` 恒 NULL（从不 `mark_running`，与 deny 同）、outcome `status/code = "denied"`；ask 与 deny 的**区分住在 `permission_effect` 列**（`0001_init.sql` 的 CHECK 早已允许 `'ask'`，零迁移）。刻意不加第 21 个 `ToolFailure` 码：模型的下一步动作（改approach / 问用户）对 deny 和"无法审批的 ask"是同一个，为一句文案去动线格式码、TS 类型和前端徽章不值得；"M8 前无通道"这句话属于 dispatcher 的 content 文案（`needs user approval … not wired yet (M8)`），**不进 engine 的 reason**（reason 保持部署无关，T8.2 原样复用引擎）。不用 `pending` 驻留：被调度的调用必须到终态，否则在没有 interrupt owner 的情况下会一直挂到下次开机 reclaim。
+  - **三类 raise 一律 fail-closed**（`ModePolicyError`、脏原语、`target_for` 异常）：穿透到 dispatcher 的 `gate_error` 分支（`status=failed`），**不写** permission 列——"检查坏了"既不是 allow 也不是 deny，写任何 `permission_effect` 都是让审计说谎；error_message 指名异常类型。这是 T6.2 既有分支，本片只是第一次让真引擎去触发它。
+  - **`PermissionResult` 落 types.py 为 frozen dataclass**（非 §4 草图的 BaseModel——无序列化消费者，本包一致用 dataclass）；`suggested_grant`/`suggested_rule_yaml` 字段就位但恒 None（生产者 T7.4/T7.5）——与 T7.1"不造无生产者字段"的口径有一处**受控松动**：这两个是计划行点名 + §4 契约 + T8.2 审批卡要一次读全的形状，故以"契约字段 + 文档化 None + 各自 TODO"落地，而非让 T8.2 的 diff 现场加字段打断接缝。
+  - **接线注入用 `gate_factory(snapshot, mode) → ToolGate|None`**（`RunAssembler.__init__`，默认 None → 构造引擎）：main.py 不动；需要观察无 gate 语义（或替换脚本 gate）的测试传 factory，不改生产行为。submit 里 `_runner_tools` 多收一个 `mode` 参数——已解析模式在 `builder.params.permission_mode` 手里（`_context` 先于 `_runner_tools`），gate 与 prompt 的 mode 句子同源，不可能各说一边。
+  - **reason 逐层成句**（一 layer 一句，测试钉死）：rule 层引 `pattern` + 可选 `note` + 标签（审批卡要显示"哪条线说了不"）；plan 地板 / bypass / 属性表各说机制名，绝不把"没有规则拦"伪装成"有规则拦"。
+  - **两处 e2e 翻转即验收**：`test_a_read_file...` 的 `permission_effect is None` → `'allow'` + `rule_source == _shipped_rule_label("read_file")`（helper 现扫出厂文件派生行号，**不硬编码 22**——改注释移动规则时断言随文件走）；泊位测试 `test_a_refused_call...` 改真断言（`rm -rf` → deny + deny 规则行标签；`git status` → denied/**ask** + ask 规则行标签）。原"沙箱缺失→bash 报 sandbox_unavailable"的 e2e 改题 `test_the_gate_answers_before_the_sandbox...`——**顺序本身成了被测事实**：bash 现在被闸拒在 handler 之前，`sandbox_unavailable` 下移到 handler 层（`test_tools_exec.py` + docker 套件仍覆盖）。
+
+- **验证**：`tests/unit/test_permissions_engine.py` **17 例**——三路径端到端（allow 规则带 `:22` 标签 / allow 属性无 ref / ask 属性 + ask 规则 / deny 规则 reason 含 pattern+note+标签 / plan 地板压过 allow 且 `rule=None` / bypass 静默与 bypass 命中 allow 规则的出处之别 / bypass×deny 硬拒）、`ModePolicyError` 与 `target_for` 异常上抛、`suggested_*` 恒 None、隔离双 principal 逐字段相等、preset 规则 `mode_presets[default]#0` 标签、`project` 覆盖全 effect 词表、AST 守卫钉 engine 不 import `app.agent`/`api`/`db`/`sandbox`。`_reason` 属性三分支 + `mode` property 各有专测补到顶。dispatcher 单元 `test_gate_ask_is_terminally_refused_as_evidence`（fake 引擎返回 ask → 行 denied/effect='ask'/无 started_at/rule_source 透传，handler 未调用）。行号管道：`test_compose_permission_rule_lines_shapes`（block/flow/嵌套/多行）+ `_degrades_to_empty`（空/无 rules/非序列/非 mapping 根/多文档/坏 YAML 六形）+ `test_permission_marks_are_the_real_rule_lines`（valid-full = 9/10/11）+ snapshot 集成标签断言 + merge 并集标签（operator `:2`/`:3`、plugin `#0`）。e2e 三处翻转。**波及面**：`test_config_merge` 两处 label 断言从 `#index` 改 `:line`（这是本片**故意的**契约变化，非破坏）。`app/permissions/**` 四模块 **100%** 语句覆盖。全仓 hermetic `make test` **2256 passed**（+34，T7.2 收官为 2222）；`make lint` 全绿（ruff、pyright 0 error、config-check **0 error**、gen-ts **无漂移**——`permission_effect`/`rule_source` 只在 DB 行，不上事件线，故未动 TS 类型）；`app/tools/**` 仍零 import `app.permissions`（gate 经装配注入，方向没破）。
+
+- **交下去的账**：
+  - **T7.4**：`SessionGrantStore` 查在 `evaluate` 与 `project` 之间——命中把 ask 降为 allow 并填 `GateDecision.grant_scope='session'` + `PermissionResult.suggested_grant`；**不进 `modes.decide`**（模式层是配置纯函数，grants 是进程态）。
+  - **T7.5**：`suggested_rule_yaml` 生成器（当前恒 None）；生成的是"我刚想允许 `bash(git *)`"形状、含 note 字段，仅作文本回前端。
+  - **T8.2**：把 dispatcher 的 ask 终局拒绝分支换成 interrupt 驻留（行停 `pending`、`mark_running` 之前 await Future）；`PermissionResult` 喂审批卡（reason + rule.label + mode），列语义不变故 codegen 不动。engine 的 `decide` 已是异步壳，接缝就位。
+  - **merge 层 preset Origin 真 stamping**：仍欠——modes 用合成标签，engine 经 `snapshot.source_for("permissions.yaml")` 传 base source；若 local 替换了 permissions.yaml，preset 标签前缀当前用 `source_for` 的结果（已 winner-aware），但 preset 内部**条目行号**没有（只 operator rules 打了 marks）。需要时扩展 compose 到 `mode_presets`。
+  - **非目标（成文）**：`http_fetch` 的域名 allowlist 与规则后缀两套语法不收敛（T7.1 已记）；plugin 贡献规则的行号（T12.5 再说）；把 `rule_source` 变成可点链接的前端呈现属 M8/M13 的 trace 视图。
+

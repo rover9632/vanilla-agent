@@ -1,0 +1,393 @@
+"""T7.3: the engine — three paths end to end, provenance labels, isolation.
+
+The composition itself (rules × modes) is proven by ``test_permissions_rules``
+/ ``_types`` / ``_modes``; THIS file proves the seam: ``PermissionEngine``
+turns a snapshot + a mode + a call into a ``PermissionResult`` and then a
+``GateDecision`` the dispatcher can persist — the reason grammar an operator
+reads, the ``file:line`` label T7.3's loader marks produce, the raises that
+must propagate into the dispatcher's fail-closed branch, and the isolation
+claim (no identity in, so none can leak).
+"""
+
+from __future__ import annotations
+
+import ast
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from app.config.merge import Origin
+from app.config.schema import (
+    HookConfig,
+    MCPConfig,
+    PermissionMode,
+    PermissionsConfig,
+    PluginsConfig,
+    Settings,
+    ToolConfig,
+)
+from app.config.snapshot import ConfigSnapshot
+from app.core.clock import DEFAULT_FAKE_START
+from app.permissions.engine import PermissionEngine, project
+from app.permissions.modes import ModePolicyError
+from app.permissions.types import PermissionResult
+from app.tools.base import ToolKind, ToolSpec
+from app.tools.dispatcher import GateDecision
+
+ENGINE_PATH = Path(__file__).resolve().parents[2] / "app/permissions/engine.py"
+
+
+class _Args(BaseModel):
+    path: str | None = None
+
+
+def snapshot(
+    *,
+    rules: list[dict[str, Any]] | None = None,
+    lines: list[int | None] | None = None,
+    presets: dict[str, list[dict[str, Any]]] | None = None,
+    disallow_bypass: bool = False,
+) -> ConfigSnapshot:
+    """A real ``ConfigSnapshot`` (validated models, aligned origins) with the
+    rule provenance carrying T7.3 line marks — the way the loader produces
+    them, hand-aligned so each case names its own lines."""
+    payload: dict[str, Any] = {
+        "policy": {"disallow_bypass": disallow_bypass},
+        "rules": rules or [],
+    }
+    if presets:
+        payload["mode_presets"] = presets
+    perms = PermissionsConfig.model_validate(payload)
+    origins = [
+        Origin("config/permissions.yaml", i, lines[i] if lines else None)
+        for i in range(len(perms.rules))
+    ]
+    return ConfigSnapshot(
+        version=1,
+        loaded_at=DEFAULT_FAKE_START,
+        sources=(),
+        settings=Settings.model_validate(
+            {
+                "provider": {
+                    "base_url": "https://llm.example.com/v1",
+                    "api_key": "sk-test-not-a-real-key",
+                    "model_name": "m",
+                }
+            }
+        ),
+        tools=ToolConfig(),
+        permissions=perms,
+        hooks=HookConfig(),
+        mcp=MCPConfig(),
+        plugins=PluginsConfig(),
+        rule_origins=tuple(origins),
+    )
+
+
+def spec(
+    name: str,
+    kind: ToolKind,
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    target: Any = "path",
+) -> ToolSpec:
+    def _target(args: Mapping[str, Any]) -> str | None:
+        if callable(target):
+            result: Any = target(args)
+            return result if result is None or isinstance(result, str) else None
+        value = args.get(target)
+        return value if isinstance(value, str) else None
+
+    return ToolSpec.builtin(
+        name,
+        f"the {name} fixture",
+        _Args,
+        kind,
+        handler=None,
+        read_only=read_only,
+        destructive=destructive,
+        permission_target=_target,
+    )
+
+
+def ctx(user: str = "user-1", thread: str = "thread-1") -> Any:
+    """Any identity-shaped object: the engine READS NONE of it (that is the
+    isolation mechanism), so a namespace suffices and proves the point —
+    a real ToolContext would only hide which fields matter."""
+    return SimpleNamespace(principal=user, thread_id=thread, run_id="run-1")
+
+
+READER = spec("read_file", ToolKind.READ, read_only=True)
+BASH = spec("bash", ToolKind.EXEC, destructive=True, target="path")
+WRITER = spec("write_file", ToolKind.WRITE, destructive=False)
+
+# ---------------------------------------------------------------------------
+# the three paths through one engine
+# ---------------------------------------------------------------------------
+
+
+async def test_allow_by_rule_carries_line_label_and_reason() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "allow", "pattern": "read_file"}], lines=[22]
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), READER, {"path": "notes/a.txt"})
+    assert result.decision.value == "allow"
+    assert result.rule is not None and result.rule.label == "config/permissions.yaml:22"
+    assert result.reason == "allowed by rule config/permissions.yaml:22"
+    decision = await engine.decide(ctx(), READER, {"path": "notes/a.txt"})
+    assert decision == GateDecision(
+        effect="allow",
+        reason=result.reason,
+        rule_source="config/permissions.yaml:22",
+        grant_scope=None,
+    )
+
+
+async def test_allow_by_attribute_needs_no_rule() -> None:
+    engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.DEFAULT)
+    result = engine.evaluate(ctx(), READER, {"path": "a"})
+    assert (result.decision.value, result.rule) == ("allow", None)
+    assert result.reason == ("read-only tool is allowed by default in default mode")
+
+
+async def test_ask_by_attribute_names_tool_kind_and_mode() -> None:
+    engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.DEFAULT)
+    result = engine.evaluate(ctx(), BASH, {"path": "ls"})
+    assert result.decision.value == "ask" and result.rule is None
+    assert result.reason == ("bash (kind exec) requires approval in default mode")
+    assert (await engine.decide(ctx(), BASH, {"path": "ls"})).effect == "ask"
+
+
+async def test_deny_by_rule_quotes_pattern_and_note() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[
+                {
+                    "effect": "deny",
+                    "pattern": "bash(rm -rf *)",
+                    "note": "递归删除永不执行",
+                }
+            ],
+            lines=[16],
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), BASH, {"path": "rm -rf /"})
+    assert result.decision.value == "deny"
+    assert result.rule is not None and result.rule.label == "config/permissions.yaml:16"
+    assert "pattern 'bash(rm -rf *)'" in result.reason
+    assert "note: 递归删除永不执行" in result.reason
+
+
+async def test_ask_by_rule_quotes_the_line() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "ask", "pattern": "bash(git *)"}], lines=[19]
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), BASH, {"path": "git status"})
+    assert result.decision.value == "ask"
+    assert result.rule is not None and result.rule.label == "config/permissions.yaml:19"
+    assert "requires approval" in result.reason
+
+
+# ---------------------------------------------------------------------------
+# mode layers reached through the engine
+# ---------------------------------------------------------------------------
+
+
+async def test_plan_floor_refuses_write_despite_an_allow_rule() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "allow", "pattern": "write_file"}], lines=[30]
+        ),
+        mode=PermissionMode.PLAN,
+    )
+    result = engine.evaluate(ctx(), WRITER, {"path": "a"})
+    assert result.decision.value == "deny"
+    # the floor answers, so NO rule is credited — the label must not imply one
+    assert result.rule is None
+    assert "plan floor outranks allow rules" in result.reason
+
+
+async def test_bypass_downgrades_silence_and_keeps_rule_provenance() -> None:
+    snap = snapshot(rules=[{"effect": "allow", "pattern": "read_file"}], lines=[22])
+    engine = PermissionEngine(snapshot=snap, mode=PermissionMode.BYPASS)
+    # silence (different tool) → bypass answered, no ref
+    silent = engine.evaluate(ctx(), BASH, {"path": "whatever"})
+    assert (silent.decision.value, silent.rule) == ("allow", None)
+    assert silent.reason == "allowed by bypass mode"
+    # a real allow rule still reports itself under bypass
+    ruled = engine.evaluate(ctx(), READER, {"path": "a"})
+    assert ruled.rule is not None and ruled.rule.label == "config/permissions.yaml:22"
+    assert ruled.reason == "allowed by rule config/permissions.yaml:22"
+
+
+async def test_bypass_denies_hard() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(rules=[{"effect": "deny", "pattern": "bash"}], lines=[9]),
+        mode=PermissionMode.BYPASS,
+    )
+    result = engine.evaluate(ctx(), BASH, {"path": "anything"})
+    assert result.decision.value == "deny"
+    assert result.rule is not None and result.rule.label == "config/permissions.yaml:9"
+
+
+async def test_reason_grammar_covers_every_attribute_default_branch() -> None:
+    # The three sentences the attribute table can produce beyond the plain
+    # read-only one — each is what an operator sees on an approval-less card,
+    # so all three must exist and differ.
+    plan_meta = PermissionEngine(
+        snapshot=snapshot(), mode=PermissionMode.PLAN
+    ).evaluate(ctx(), spec("todo_write", ToolKind.META, target=lambda _a: None), {})
+    assert plan_meta.decision.value == "allow"
+    assert "planning-safe in plan mode" in plan_meta.reason
+
+    edits = PermissionEngine(
+        snapshot=snapshot(), mode=PermissionMode.ACCEPT_EDITS
+    ).evaluate(ctx(), WRITER, {"path": "a"})
+    assert edits.decision.value == "allow"
+    assert edits.reason == ("workspace file edits are pre-approved in acceptEdits mode")
+
+    delegated = PermissionEngine(
+        snapshot=snapshot(), mode=PermissionMode.PLAN
+    ).evaluate(ctx(), spec("task", ToolKind.AGENT, target=lambda _a: None), {})
+    assert delegated.decision.value == "deny"
+    assert delegated.reason == "denied by plan defaults for kind agent"
+
+
+def test_engine_exposes_the_run_mode() -> None:
+    # T8.2's interrupt prompt renders mode beside the decision; the assembly
+    # promised exactly one source for both objects.
+    engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.PLAN)
+    assert engine.mode is PermissionMode.PLAN
+
+
+# ---------------------------------------------------------------------------
+# the raises must propagate (dispatcher turns them into gate_error)
+# ---------------------------------------------------------------------------
+
+
+async def test_bypass_under_policy_raises_out_of_the_engine() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(disallow_bypass=True), mode=PermissionMode.BYPASS
+    )
+    with pytest.raises(ModePolicyError):
+        engine.evaluate(ctx(), READER, {"path": "a"})
+    with pytest.raises(ModePolicyError):
+        await engine.decide(ctx(), READER, {"path": "a"})
+
+
+async def test_target_exception_propagates_not_invents() -> None:
+    boom = spec("bash", ToolKind.EXEC, destructive=True, target=_raise)
+    engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.DEFAULT)
+    with pytest.raises(RuntimeError, match="target exploded"):
+        engine.evaluate(ctx(), boom, {"path": "x"})
+
+
+def _raise(_args: Mapping[str, Any]) -> str:
+    raise RuntimeError("target exploded")
+
+
+# ---------------------------------------------------------------------------
+# contract fields + isolation
+# ---------------------------------------------------------------------------
+
+
+async def test_suggested_fields_are_none_until_their_slices() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(rules=[{"effect": "ask", "pattern": "bash"}], lines=[5]),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), BASH, {"path": "x"})
+    assert result.decision.value == "ask"
+    assert result.suggested_grant is None  # producer: T7.4
+    assert result.suggested_rule_yaml is None  # producer: T7.5
+    assert result.mode is PermissionMode.DEFAULT
+
+
+async def test_identity_cannot_leak_into_the_decision() -> None:
+    """Two callers, two threads, one engine: byte-identical results, because
+    ``evaluate`` accepts ctx and reads none of it. (The per-run engine and
+    snapshot sharing is assembly's; this is the function-level proof.)"""
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "deny", "pattern": "bash(rm -rf *)"}], lines=[16]
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    a = engine.evaluate(ctx("u1", "t1"), BASH, {"path": "rm -rf /"})
+    b = engine.evaluate(ctx("u2", "t2"), BASH, {"path": "rm -rf /"})
+    assert a == b  # frozen dataclass equality across every field
+    assert isinstance(a, PermissionResult)
+    assert (await engine.decide(ctx("u1", "t1"), BASH, {"path": "rm -rf /"})) == (
+        await engine.decide(ctx("u2", "t2"), BASH, {"path": "rm -rf /"})
+    )
+
+
+async def test_preset_rules_answer_with_their_composed_label() -> None:
+    # mode_presets have no line marks (documented degradation): the label is
+    # still unique and points at the preset list, not at an operator line.
+    engine = PermissionEngine(
+        snapshot=snapshot(presets={"default": [{"effect": "deny", "pattern": "bash"}]}),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), BASH, {"path": "ls"})
+    assert result.decision.value == "deny"
+    assert result.rule is not None
+    assert result.rule.label == ("config/permissions.yaml:mode_presets[default]#0")
+
+
+def test_project_covers_the_whole_effect_vocabulary() -> None:
+    # GateDecision's Literal and PermissionEffect must agree; project is the
+    # only bridge, so one unmapped effect would KeyError at the seam instead
+    # of compiling — this makes the mismatch a unit failure.
+    from app.config.schema import PermissionEffect
+
+    for effect, wire in [
+        (PermissionEffect.ALLOW, "allow"),
+        (PermissionEffect.ASK, "ask"),
+        (PermissionEffect.DENY, "deny"),
+    ]:
+        gate = project(
+            PermissionResult(
+                decision=effect,
+                rule=None,
+                mode=PermissionMode.DEFAULT,
+                reason="r",
+            )
+        )
+        assert gate.effect == wire
+
+
+# ---------------------------------------------------------------------------
+# guard: the engine's own edges
+# ---------------------------------------------------------------------------
+
+
+def test_engine_does_not_reach_into_the_loop_or_api_layers() -> None:
+    """engine.py implements a seam defined by app.tools — importing upward
+    (app.agent/app.api/app.db) would let the gate start summoning the world it
+    is supposed to answer with data only."""
+    tree = ast.parse(ENGINE_PATH.read_text(encoding="utf-8"))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+    offenders = {
+        m
+        for m in imported
+        if m.startswith(("app.agent", "app.api", "app.db", "app.sandbox"))
+    }
+    assert not offenders, f"engine reached upward: {offenders}"

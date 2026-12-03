@@ -142,10 +142,22 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
   带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
   永远调不到的工具；实现落地的那个里程碑把对应行翻回来；
-- 沙箱容器不存在时（`SANDBOX_MODE=off`，或 `auto` 下探测失败）`glob`/`grep`/`bash`
-  仍然出现在 catalog 里但逐次回答 `sandbox_unavailable` —— 这是 fail-closed 的降级：
-  少的是能力，不是保证（`docs/sandbox.md` 第 5 节）；
-- `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；它是
-  host 侧工具，这份 allowlist 与容器网络档互不覆盖——"allowlist 存在"不等于
-  "出网受控"（不对称的成文与取证见 `docs/sandbox.md` 第 6 节）；
-- `policy.disallow_bypass: true` 且 `allowed_modes` 不含 bypass。
+- **权限引擎已接线（T7.3）**：每条 run 的 dispatcher 带一个由本快照 + 线程
+  模式构造的 `PermissionEngine`，`config/permissions.yaml` 的规则**真的在拦**
+  （不再只是 catalog 授权）。被拒调用的 `tool_call.rule_source` 是 loader 打的
+  `file:line`，审计里能直接指到本文件那一行。default 模式下 `bash` 命中属性表
+  的 ask，而 M8 审批通道未开前 ask 按**终局拒绝**（`permission_effect='ask'`，
+  与规则 `deny` 分列）——所以当前 `bash` 实际不可用，这是"先落闸再开门"的
+  刻意中间态，不是 bug；
+- 沙箱容器不存在时（`SANDBOX_MODE=off`，或 `auto` 下探测失败）只读工具
+  `glob`/`grep`（read_only）先过闸（直通）再逐次回答 `sandbox_unavailable`——
+  这是 fail-closed 的降级：少的是能力，不是保证（`docs/sandbox.md` 第 5 节）；
+  `bash` 则更早，被上面的权限闸拒在 handler 之前；
+- `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；且它是
+  read_only=false、kind=network，default 模式下**先被权限闸按 ask 拒绝**，
+  allowlist 是 handler 侧的第二道。它是 host 侧工具，这份 allowlist 与容器
+  网络档互不覆盖——"allowlist 存在"不等于"出网受控"（不对称的成文与取证见
+  `docs/sandbox.md` 第 6 节）；
+- `policy.disallow_bypass: true` 且 `allowed_modes` 不含 bypass——引擎里
+  bypass×disallow 是 `ModePolicyError`（第三道运行时闸，前两道是快照校验与
+  `allowed_modes` 成员检查）。

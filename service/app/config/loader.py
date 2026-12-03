@@ -214,6 +214,9 @@ class LoadedConfig:
     plugins: PluginsConfig | None = None
     issues: tuple[ConfigIssue, ...] = ()
     sources: tuple[tuple[str, str], ...] = ()
+    #: Line marks for ``permissions.rules`` (T7.3), present only when the
+    #: document ingested cleanly; consumed by the snapshot's provenance pass.
+    permission_marks: PermissionLineMarks | None = None
 
     @property
     def has_errors(self) -> bool:
@@ -313,6 +316,58 @@ def _parse_yaml(text: str, source: str) -> tuple[Any, list[ConfigIssue]]:
             )
         ]
     return data, []
+
+
+@dataclass(frozen=True)
+class PermissionLineMarks:
+    """1-based line of each ``rules[]`` entry in the permissions document,
+    position-aligned with ``PermissionsConfig.rules`` (T7.3).
+
+    This is what turns ``PermissionResult.rule_source`` into a real
+    ``file:line`` an operator can open, rather than an opaque list index —
+    the §6 ``tool_call.rule_source`` column promises it. Rules whose shape
+    did not yield a line are ``None``: the label falls back to ``#index``, so
+    a provenance degrade is never a load failure. Only the operator's own
+    document is marked — plugin contributions and ``mode_presets`` stay
+    line-less (documented in ``app/permissions/types.py``).
+    """
+
+    rules: tuple[int | None, ...] = ()
+
+
+def compose_permission_rule_lines(text: str) -> PermissionLineMarks:
+    """Locate each ``rules[i]`` in one permissions document by line number.
+
+    Uses ``yaml.compose_all`` (nodes only, never object construction), so
+    ``_ConfigLoader``'s duplicate-key constructor — which lives in the
+    *construct* phase — does not run here and cannot raise; positions are
+    read off the same ``start_mark`` the duplicate-key and YAML-syntax
+    reports already use (T1.6). ``${env:}`` expansion does not move lines,
+    so the marks stay valid against the pre-expansion text. Any unexpected
+    shape (not exactly one mapping, missing/non-sequence ``rules``, an
+    unmarked item) yields a shorter/empty tuple rather than an error — the
+    loader has already validated the document, and a missing line is a label
+    degradation, not a config fault.
+    """
+    try:
+        docs = list(yaml.compose_all(text, Loader=_ConfigLoader))
+    except yaml.YAMLError:
+        return PermissionLineMarks()
+    if len(docs) != 1 or not isinstance(docs[0], yaml.MappingNode):
+        return PermissionLineMarks()
+    rules_node: Any = None
+    for key_node, value_node in docs[0].value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == "rules":
+            rules_node = value_node
+            break
+    if not isinstance(rules_node, yaml.SequenceNode):
+        return PermissionLineMarks()
+    return PermissionLineMarks(
+        rules=tuple(
+            item.start_mark.line + 1 if item.start_mark is not None else None
+            for item in rules_node.value
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -513,20 +568,34 @@ def _ingest_document(
     display: str,
     model_cls: type[BaseModel],
     env: Mapping[str, str],
-) -> tuple[Any | _MissingFile | None, list[ConfigIssue], tuple[str, str] | None]:
+) -> tuple[
+    Any | _MissingFile | None,
+    list[ConfigIssue],
+    tuple[str, str] | None,
+    PermissionLineMarks | None,
+]:
     """read -> decode -> parse -> expand -> validate one document.
 
-    Returns ``(model, [], source)`` on success, ``(_MISSING_FILE, [], None)``
-    when absent, ``(None, issues, source)`` on any failure. ``source``
+    Returns ``(model, [], source, marks)`` on success,
+    ``(_MISSING_FILE, [], None, None)`` when absent,
+    ``(None, issues, source, None)`` on any failure. ``source``
     records the sha256 of every file whose bytes were actually read —
     including broken ones: *which bytes* failed matters (T1.6 scans local
-    overlays for plaintext secrets whether or not they loaded).
+    overlays for plaintext secrets whether or not they loaded). ``marks`` is
+    the permissions rule-line map (T7.3), computed ONLY for a cleanly
+    validated :class:`PermissionsConfig` — every other document and every
+    failure path yields ``None``.
     """
     raw, read_issue = _read_file(path)
     if read_issue is not None:
-        return None, [ConfigIssue.error(display, "", read_issue.message)], None
+        return (
+            None,
+            [ConfigIssue.error(display, "", read_issue.message)],
+            None,
+            None,
+        )
     if isinstance(raw, _MissingFile):
-        return _MISSING_FILE, [], None
+        return _MISSING_FILE, [], None, None
     assert raw is not None  # both read failure modes returned above
     source = (display, hashlib.sha256(raw).hexdigest())
     try:
@@ -540,10 +609,11 @@ def _ingest_document(
                 )
             ],
             source,
+            None,
         )
     data, parse_issues = _parse_yaml(text, display)
     if parse_issues:
-        return None, parse_issues, source
+        return None, parse_issues, source, None
     expand_issues: list[ConfigIssue] = []
     expanded = _expand_node(
         data or {}, env=env, source=display, path="", issues=expand_issues
@@ -551,12 +621,15 @@ def _ingest_document(
     if any(issue.level == "error" for issue in expand_issues):
         # Expansion failed: placeholders remain in `expanded`; validating it
         # would only invent follow-on errors (fault isolation).
-        return None, expand_issues, source
+        return None, expand_issues, source, None
     model, validation_issues = _validate_model(model_cls, expanded, display)
     if validation_issues:
-        return None, [*expand_issues, *validation_issues], source
+        return None, [*expand_issues, *validation_issues], source, None
     assert model is not None  # validate_model's own pairing contract
-    return model, expand_issues, source
+    marks = (
+        compose_permission_rule_lines(text) if model_cls is PermissionsConfig else None
+    )
+    return model, expand_issues, source, marks
 
 
 # ---------------------------------------------------------------------------
@@ -580,17 +653,20 @@ def load_config_files(
     sources: list[tuple[str, str]] = []
     source_of: dict[str, str] = {}
     models: dict[str, Any] = {}
+    permission_marks: PermissionLineMarks | None = None
 
     for filename, model_cls, required in CONFIG_FILES:
         stem = filename.removesuffix(".yaml")
         path = config_dir / filename
         display = display_name(path, config_dir, repo_root)
         source_of[filename] = display
-        model, file_issues, source = _ingest_document(
+        model, file_issues, source, marks = _ingest_document(
             path=path, display=display, model_cls=model_cls, env=env
         )
         if source is not None:
             sources.append(source)
+        if marks is not None:
+            permission_marks = marks  # only the permissions document yields marks
         if isinstance(model, _MissingFile):
             if required:
                 issues.append(
@@ -611,13 +687,21 @@ def load_config_files(
         issues.extend(file_issues)
         models[stem] = model
 
-    loaded = LoadedConfig(**models, issues=tuple(issues), sources=tuple(sources))
+    loaded = LoadedConfig(
+        **models,
+        issues=tuple(issues),
+        sources=tuple(sources),
+        permission_marks=permission_marks,
+    )
     containment = _path_containment_issues(
         loaded, config_dir=config_dir, repo_root=repo_root, source_of=source_of
     )
     if containment:
         loaded = LoadedConfig(
-            **models, issues=(*issues, *containment), sources=tuple(sources)
+            **models,
+            issues=(*issues, *containment),
+            sources=tuple(sources),
+            permission_marks=permission_marks,
         )
     return loaded
 
@@ -641,6 +725,10 @@ class OverlayBundle:
     overrides: Mapping[str, Any]
     issues: tuple[ConfigIssue, ...]
     sources: tuple[tuple[str, str], ...]
+    #: Line marks from a ``permissions.local.yaml`` that WON the replacement
+    #: (T7.3): the snapshot prefers these over the base document's marks,
+    #: mirroring how ``overrides`` wins over the base model.
+    permission_marks: PermissionLineMarks | None = None
 
 
 def load_local_overlays(
@@ -662,6 +750,7 @@ def load_local_overlays(
     issues: list[ConfigIssue] = []
     overrides: dict[str, Any] = {}
     sources: list[tuple[str, str]] = []
+    permission_marks: PermissionLineMarks | None = None
     # Roster-stem order first, filename as tiebreaker: sources/issue lists
     # stay same-shaped with the base pass (determinism is contract).
     stem_order = {stem: i for i, stem in enumerate(_ROSTER_BY_STEM)}
@@ -700,15 +789,22 @@ def load_local_overlays(
                 )
             )
             continue
-        model, file_issues, source = _ingest_document(
+        model, file_issues, source, marks = _ingest_document(
             path=path, display=display, model_cls=model_cls, env=env
         )
         if file_issues or model is None or isinstance(model, _MissingFile):
             issues.extend(file_issues)
             continue  # broken overlay: base layer stays; the errors refuse load
         overrides[stem] = model
+        if marks is not None:
+            # only a winning permissions overlay yields marks; a broken one
+            # continued above, so these are the replacement's lines
+            permission_marks = marks
         assert source is not None
         sources.append(source)
     return OverlayBundle(
-        overrides=overrides, issues=tuple(issues), sources=tuple(sources)
+        overrides=overrides,
+        issues=tuple(issues),
+        sources=tuple(sources),
+        permission_marks=permission_marks,
     )

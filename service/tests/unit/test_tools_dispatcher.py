@@ -755,6 +755,48 @@ async def test_gate_deny_never_marks_running(h: Harness) -> None:
     assert row.started_at is None and row.rule_source == "config/permissions.yaml:12"
 
 
+async def test_gate_ask_is_terminally_refused_as_evidence(h: Harness) -> None:
+    """T7.3 interim semantics (T8.2 replaces the refusal, not the columns): an
+    ``ask`` decision has no channel to wait on yet, so the call ends
+    ``denied`` — but the audit records what actually happened,
+    ``permission_effect='ask'``, so 'refused for approval' and 'refused by
+    rule' stay two answerable questions. Handler never runs; no started_at;
+    the model-facing text names approval, never a sandbox or a bug.
+    """
+    invoked = False
+
+    class Ask:
+        async def decide(
+            self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
+        ) -> GateDecision:
+            return GateDecision(
+                effect="ask",
+                reason="bash (kind exec) requires approval in default mode",
+                rule_source="config/permissions.yaml:19",
+            )
+
+    async def fn(_ctx: ToolContext, _args: Any) -> ToolResult:
+        nonlocal invoked
+        invoked = True
+        return ToolResult.text("nope")
+
+    dispatcher = h.dispatcher(
+        handler(fn, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        gate=Ask(),
+    )
+    (outcome,) = await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    assert not invoked and not outcome.ok
+    assert outcome.status == "denied" and outcome.code == "denied"
+    assert "needs user approval" in outcome.content
+    assert "requires approval in default mode" in outcome.content  # reason rides in
+    assert "not wired yet" in outcome.content  # M8's absence named, not hidden
+    (row,) = await h.rows()
+    assert row.status == "denied" and row.permission_effect == "ask"
+    assert row.started_at is None
+    assert row.rule_source == "config/permissions.yaml:19"
+    assert "approval" in (row.error_message or "").lower()
+
+
 async def test_gate_sees_validated_args_and_the_call_context(h: Harness) -> None:
     """M7 matches on *validated* arguments (``permission_target`` reads them), and
     it needs to know which run/user it is deciding for — a gate that saw raw JSON

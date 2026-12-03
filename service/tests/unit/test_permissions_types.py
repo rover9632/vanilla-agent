@@ -37,6 +37,55 @@ def test_ref_labels_are_provenance_strings() -> None:
     assert PermissionRuleRef.from_origin(origin("plugin:x", 2)).label == "plugin:x#2"
 
 
+def test_ref_prefers_file_line_over_index_when_marked() -> None:
+    # T7.3: a line mark turns the label into the file:line an operator opens;
+    # the index is retained (a rule is still its document's Nth entry) but the
+    # label shows the line. Absent line → index label, unchanged.
+    marked = PermissionRuleRef("config/permissions.yaml", 0, line=22)
+    assert marked.label == "config/permissions.yaml:22"
+    assert marked.index == 0
+    assert (
+        PermissionRuleRef.from_origin(origin("config/permissions.yaml", 3)).label
+        == "config/permissions.yaml#3"
+    )
+    assert (
+        PermissionRuleRef.from_origin(
+            Origin("config/permissions.yaml", 3, line=9)
+        ).label
+        == "config/permissions.yaml:9"
+    )
+
+
+def test_evaluate_rules_carries_line_through_to_the_winner_ref() -> None:
+    ev = evaluate_rules(
+        [rule("deny", "bash(rm -rf *)")],
+        [Origin("config/permissions.yaml", 0, line=16)],
+        "bash",
+        "rm -rf /",
+    )
+    assert ev.winner_ref is not None
+    assert ev.winner_ref.label == "config/permissions.yaml:16"
+    assert ev.matches[0].ref.line == 16
+
+
+def test_permission_result_shape_and_freeze() -> None:
+    from app.config.schema import PermissionMode
+    from app.permissions.types import PermissionResult
+
+    res = PermissionResult(
+        decision=PermissionEffect.ASK,
+        rule=PermissionRuleRef("config/permissions.yaml", 1, line=19),
+        mode=PermissionMode.DEFAULT,
+        reason="rule config/permissions.yaml:19 requires approval",
+    )
+    # suggested_* are contract fields with no producer until T7.4 / T7.5
+    assert res.suggested_grant is None
+    assert res.suggested_rule_yaml is None
+    assert res.decision is PermissionEffect.ASK
+    with pytest.raises(AttributeError):  # frozen dataclass: FrozenInstanceError
+        res.reason = "changed"  # type: ignore[misc]
+
+
 def test_no_rules_match_leaves_the_call_to_modes() -> None:
     ev = evaluate_rules(
         [rule("allow", "read_file", note="only reads")],

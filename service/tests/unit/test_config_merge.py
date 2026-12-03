@@ -150,9 +150,11 @@ async def test_local_replacement_is_wholesale_not_additive(tmp_path: Path) -> No
         allow_local=True,
     )
     assert [r.pattern for r in snap.permissions.rules] == ["grep"]
-    # Origins attribute to the LOCAL file that authored the winning doc.
+    # Origins attribute to the LOCAL file that authored the winning doc —
+    # and with a real line (T7.3), taken from the local text: the rule sits
+    # on line 2 under `rules:`. The winner's marks, not the base's.
     assert snap.rule_origins[0].source == "config/permissions.local.yaml"
-    assert snap.rule_origins[0].label == "config/permissions.local.yaml#0"
+    assert snap.rule_origins[0].label == "config/permissions.local.yaml:2"
 
 
 async def test_local_targeting_no_known_stem_is_error(tmp_path: Path) -> None:
@@ -395,9 +397,12 @@ async def test_rule_union_order_origins_and_labels(tmp_path: Path) -> None:
         "bash(rm -rf *)",
         "glob",
     ]
+    # T7.3: operator rules carry the real authored line (`rules:` is line 1,
+    # so the two entries are lines 2 and 3); plugin-contributed rules have no
+    # operator-document line and keep the `#index` label.
     assert [o.label for o in snap.rule_origins] == [
-        "config/permissions.yaml#0",
-        "config/permissions.yaml#1",
+        "config/permissions.yaml:2",
+        "config/permissions.yaml:3",
         "plugin:alpha#0",
         "plugin:beta#0",
     ]

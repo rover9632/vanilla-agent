@@ -105,13 +105,20 @@ _SPILL_MARKER_UNSTORED: Final = (
 class GateDecision:
     """M7's answer for one call, in the shape T6.2 can already persist.
 
-    Only ``allow``/``deny`` exist today. ``ask`` arrives with the permission
-    engine (M7) and the interrupt path (M8), and it will park the row in
-    ``pending`` — which is exactly why ``started_at`` is written by
-    :meth:`ToolCallRepo.mark_running` and not by ``start``.
+    All three effects exist since T7.3 (:class:`app.permissions.engine.
+    PermissionEngine`). ``ask`` is currently terminally refused — the row
+    finishes ``denied`` with ``permission_effect='ask'`` and the model is
+    told approval is not wired yet — because the interrupt channel that
+    would park it in ``pending`` arrives with T8.2. The row vocabulary does
+    not change for that upgrade: ``started_at`` was already written by
+    :meth:`ToolCallRepo.mark_running` (never ``start``), so a parked
+    ``pending`` row keeps meaning "asked, unanswered" instead of a new state,
+    and the ask/deny *distinction* lives in ``permission_effect`` — which is
+    why no fourth status or failure code was invented here (§6 audit: one
+    fact, one column).
     """
 
-    effect: Literal["allow", "deny"]
+    effect: Literal["allow", "deny", "ask"]
     reason: str = ""
     #: ``config/permissions.yaml:12``-shaped evidence (§6: evidence only, never
     #: a foreign key back to a writable rule row — ADR-015).
@@ -145,11 +152,13 @@ class ToolGate(Protocol):
     """The narrow permission seam (docs/plan.md T6.2's ``TODO(M7)``).
 
     Called after arguments validate and before the handler runs, once per call.
-    :mod:`app.permissions.engine` (T7.2) supplies the implementation; ``None``
-    means this build executes everything the registry offered, and the row records
-    ``permission_effect`` NULL so a later reader can tell "no engine" from "an
-    engine said allow" — those are different facts, and conflating them would make
-    the audit trail lie about a thing it did not check.
+    :class:`app.permissions.engine.PermissionEngine` (T7.3) is the implementation
+    the assembly injects; ``None`` remains a legal construction (unit harnesses,
+    and any build that chooses to run ungated) meaning this dispatcher executes
+    everything the registry offered, with the row recording ``permission_effect``
+    NULL so a later reader can tell "no engine" from "an engine said allow" —
+    those are different facts, and conflating them would make the audit trail
+    lie about a thing it did not check.
     """
 
     async def decide(
@@ -468,6 +477,47 @@ class ToolDispatcher:
                 # tried and something stopped it" vs "it broke") and a different
                 # question for T13.7's audit drill.
                 status="denied",
+                code="denied",
+            )
+        if decision is not None and decision.effect == "ask":
+            # T7.3 interim semantics, replaced wholesale by T8.2: there is no
+            # channel to ask over yet, so the ask is *terminally refused* —
+            # the honest fail-closed reading of "requires approval" with no
+            # approver reachable. The row still finishes (never parked
+            # ``pending``): a dispatched call without an interrupt owner
+            # would strand until the next boot's reclaim, and a model waiting
+            # on an answer nobody can give is worse than one it can route
+            # around. ``permission_effect`` records the truth — ``ask`` — so
+            # the audit answers "what was refused for approval" without
+            # parsing text, and ``started_at`` stays NULL exactly as for a
+            # deny: nothing ran.
+            await self._finish(
+                call,
+                status="denied",
+                error_message=_clamp_text(
+                    decision.reason or "approval required",
+                    ERROR_MESSAGE_MAX_CHARS,
+                ),
+                permission_effect="ask",
+                rule_source=decision.rule_source,
+                grant_scope=decision.grant_scope,
+            )
+            return ToolOutcome(
+                call=call,
+                content=_failure_text(
+                    call.name,
+                    "it needs user approval ("
+                    + (decision.reason or "the configuration requires it")
+                    + "); approval is not wired yet (M8), so the call was "
+                    "refused",
+                ),
+                ok=False,
+                status="denied",
+                # reused, not renamed: the model's next move ("ask the user,
+                # change approach") is the same for deny and unresolvable ask;
+                # the distinction is evidence (`permission_effect`), and
+                # inventing a 21st ToolFailure code would churn the wire,
+                # the TS types, and the card badges for one sentence.
                 code="denied",
             )
 

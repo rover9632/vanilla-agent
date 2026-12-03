@@ -22,7 +22,12 @@ import pytest
 from pydantic import ValidationError
 
 from app.config.issue import ConfigIssue, loc_to_path
-from app.config.loader import CONFIG_FILES, LoadedConfig, load_config_files
+from app.config.loader import (
+    CONFIG_FILES,
+    LoadedConfig,
+    compose_permission_rule_lines,
+    load_config_files,
+)
 from app.config.schema import (
     HookKind,
     MCPTransport,
@@ -171,6 +176,61 @@ def test_sources_list_all_files_with_real_sha256() -> None:
     for name, digest in loaded.sources:
         raw = (root / name).read_bytes()
         assert digest == hashlib.sha256(raw).hexdigest()
+
+
+def test_permission_marks_are_the_real_rule_lines() -> None:
+    # valid-full/permissions.yaml puts its three rules on lines 9–11 (the
+    # fixture is line-numbered on purpose; if a comment edit shifts them, the
+    # compose result shifts WITH the file and this stays honest).
+    loaded = load_case("valid-full")
+    assert loaded.permission_marks is not None
+    assert loaded.permission_marks.rules == (9, 10, 11)
+    # only the permissions document gets marks — never settings et al.
+    assert loaded.permission_marks.rules  # non-empty (three rules)
+
+
+@pytest.mark.parametrize(
+    ("text", "lines"),
+    [
+        # block sequence: each `- ` dash marks its line
+        ("rules:\n  - {effect: allow, pattern: a}\n", (2,)),
+        (
+            (
+                "# comment\npolicy:\n  disallow_bypass: true\nrules:\n"
+                "  - {effect: deny, pattern: x}\n\n"
+                "  - {effect: ask, pattern: y}\n"
+            ),
+            (5, 7),
+        ),
+        # flow sequence: items still have start marks at their positions
+        ("rules: [{effect: allow, pattern: a}, {effect: deny, pattern: b}]", (1, 1)),
+        # nested mappings inside a rule do not move the rule's own line
+        (
+            "rules:\n  - effect: deny\n    pattern: bash(x)\n    note: |\n      a\n",
+            (2,),
+        ),
+    ],
+)
+def test_compose_permission_rule_lines_shapes(text: str, lines: tuple) -> None:
+    assert compose_permission_rule_lines(text).rules == lines
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",  # empty document
+        "default_mode: default\n",  # no rules key at all
+        "rules:\n",  # rules key with a null value
+        "rules: []\n",  # explicit empty sequence
+        "rules:\n  not-a-sequence: true\n",  # mapping under rules
+        "[1, 2]\n",  # non-mapping root
+        "a: 1\n---\nb: 2\n",  # multi-document: refuse to guess
+        "rules: [oops\n",  # YAML syntax error (loader would already refuse;
+        # compose degrades quietly, it is never the error reporter)
+    ],
+)
+def test_compose_permission_rule_lines_degrades_to_empty(text: str) -> None:
+    assert compose_permission_rule_lines(text).rules == ()
 
 
 def test_bad_paths_display_names_are_repo_relative() -> None:

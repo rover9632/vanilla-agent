@@ -13,26 +13,33 @@ Deviations from the §4 contract sketch, deliberate and recorded here:
 * ``Decision = Literal["allow","ask","deny"]`` is realized as
   :class:`app.config.schema.PermissionEffect` — one vocabulary, not two
   with the same value set (the T6.1 precedent: sketch vs landing).
-* :class:`PermissionResult` (decision + mode + reason + suggested_*) is
-  NOT defined yet: ``mode`` needs the presets (T7.2), ``reason`` and the
-  ``rule_source`` display need the engine/gate (T7.3), ``suggested_grant``
-  and ``suggested_rule_yaml`` need M8/T7.5. Defining them now would create
-  fields with no producer. :class:`RuleEvaluation` is the value those
-  fields will be composed FROM.
-* ``PermissionRuleRef`` carries ``source#index`` (what ``Origin`` — and
-  therefore ``ConfigSnapshot.rule_origins`` — actually gives), not the
-  sketch's ``file:line``. Mapping an index back to a YAML line number is a
-  loader concern; whether T7.3 pays for it or settles on ``#index`` is an
-  open call recorded for that TODO.
+* :class:`PermissionResult` landed in T7.3 as a **frozen dataclass**, not the
+  sketch's ``BaseModel``: nothing serializes it (it crosses the engine→gate
+  seam in-process, and the DB persists only the three evidence columns), and
+  every value type in this package is a dataclass — a lone pydantic model
+  would be the second idiom for no benefit.
+* ``PermissionResult.suggested_grant`` and ``suggested_rule_yaml`` exist but
+  are always ``None`` right now: their producers are the session-grant store
+  (T7.4) and the snippet generator (T7.5). They are declared now because the
+  §4 sketch and the T7.3 row name the field set, and T8.2's approval prompt
+  reads one shape end to end — a documented ``None`` (with the producing TODO)
+  beats a field that appears in a later diff and silently breaks callers.
+* ``PermissionRuleRef`` carries ``file:line`` when the loader marked the
+  operator permissions document (T7.3), falling back to ``source#index`` for
+  line-less provenance (plugin rules, ``mode_presets`` entries). The sketch's
+  flat ``file:line`` was optimistic about provenance that has no line; the
+  fallback keeps every origin addressable, so the §6 audit column is always
+  populated for a rule-matched decision.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from app.config.merge import Origin
-from app.config.schema import PermissionEffect, PermissionRule
+from app.config.schema import PermissionEffect, PermissionMode, PermissionRule
 from app.permissions.rules import (
     ParsedPattern,
     candidate_principals,
@@ -42,6 +49,7 @@ from app.permissions.rules import (
 )
 
 __all__ = [
+    "PermissionResult",
     "PermissionRuleRef",
     "RuleEvaluation",
     "RuleMatch",
@@ -57,18 +65,29 @@ class PermissionRuleRef:
     into (ADR-015), which is why this mirrors :class:`app.config.merge.Origin`
     instead of referencing a database row (the §6 ``tool_call.rule_source``
     column is this ``label``).
+
+    ``line`` (T7.3) carries the 1-based source line when the loader marked it,
+    so ``label`` reads ``config/permissions.yaml:22`` — the line an operator
+    edits. It is ``None`` for provenance that has no authored line (plugin
+    contributions, ``mode_presets`` entries, hand-built origins); those label
+    as ``source#index``. §4's sketch wrote ``file:line`` as if always known —
+    the truth is "file:line when the loader could mark it, file#index
+    otherwise", and the fallback keeps every line-less origin still addressable.
     """
 
     source: str
     index: int
+    line: int | None = None
 
     @property
     def label(self) -> str:
+        if self.line is not None:
+            return f"{self.source}:{self.line}"
         return f"{self.source}#{self.index}"
 
     @classmethod
     def from_origin(cls, origin: Origin) -> PermissionRuleRef:
-        return cls(source=origin.source, index=origin.index)
+        return cls(source=origin.source, index=origin.index, line=origin.line)
 
 
 @dataclass(frozen=True)
@@ -158,3 +177,35 @@ def evaluate_rules(
         winner=PermissionEffect(winner) if winner is not None else None,
         matches=tuple(matches),
     )
+
+
+@dataclass(frozen=True)
+class PermissionResult:
+    """One call's full answer: the effect, why, and what to offer next.
+
+    The engine (:mod:`app.permissions.engine`) composes this from a
+    :class:`RuleEvaluation` and a mode :class:`~app.permissions.modes.ModeOutcome`
+    — it is the richer sibling of the narrow ``GateDecision`` the dispatcher
+    persists, kept whole so T8.2's approval prompt can read ``reason``/
+    ``rule`` without re-deriving them.
+
+    * ``rule`` is the winning rule's provenance (``None`` when a mode floor or
+      the attribute table answered), which is what ``GateDecision.rule_source``
+      projects to its ``label``.
+    * ``suggested_grant`` is the scope to offer the user (``once``/``session``)
+      when the decision is an ask — **always ``None`` until T7.4** builds the
+      session-grant store, so the field is contract, not yet a producer.
+    * ``suggested_rule_yaml`` is the reviewed-snippet text the plan's config
+      workflow offers instead of an ``always`` grant — **always ``None``
+      until T7.5** generates it.
+
+    Both ``None``-until-later fields are declared now because §4 names them
+    and T8.2 renders one shape end to end; the producing TODO is on each.
+    """
+
+    decision: PermissionEffect
+    rule: PermissionRuleRef | None
+    mode: PermissionMode
+    reason: str
+    suggested_grant: Literal["once", "session"] | None = None  # T7.4
+    suggested_rule_yaml: str | None = None  # T7.5

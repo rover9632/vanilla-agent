@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from http_app import (
     API,
@@ -59,11 +60,30 @@ from app.agent.model import (
     StopReason,
     ToolCallDelta,
 )
+from app.config.loader import compose_permission_rule_lines
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
 from app.workspace.paths import ensure_workspace_root
 
 pytestmark = pytest.mark.anyio
+
+
+def _shipped_rule_label(pattern: str) -> str:
+    """The ``file:line`` label the loader stamps on the shipped operator rule
+    with this exact pattern (T7.3's rule_source audit shape). Derived from
+    the same file the booted app loaded — when comment edits upstream move
+    the rules, this expectation moves with the file instead of hardcoding a
+    line number that silently rots.
+    """
+    text = (
+        Path(__file__).resolve().parents[3] / "config" / "permissions.yaml"
+    ).read_text(encoding="utf-8")
+    rules = yaml.safe_load(text)["rules"]
+    marks = compose_permission_rule_lines(text)
+    for rule, line in zip(rules, marks.rules, strict=True):
+        if rule["pattern"] == pattern:
+            return f"config/permissions.yaml:{line}"
+    raise AssertionError(f"no shipped rule with pattern {pattern!r}")
 
 
 class Scripts:
@@ -294,9 +314,16 @@ async def test_a_read_file_call_streams_a_card_and_returns_its_result(
     assert row.namespace == "builtin" and row.kind == "read"
     assert row.duration_ms is not None and row.duration_ms >= 0
     assert row.started_at and row.finished_at
-    assert row.permission_effect is None, (
-        "no gate is wired before M7 — NULL must stay distinguishable from 'allow'"
-    )
+    # T7.3 wired the gate: this call WAS checked, and the audit says so. The
+    # shipped config answers `read_file` with the operator allow rule, so
+    # permission_effect is 'allow' (not NULL — that now means "no engine
+    # looked", e.g. the dispatcher unit harnesses) and rule_source points at
+    # the line an operator would edit — derived from the same loader pass the
+    # snapshot used, never hardcoded, so comment edits upstream shift the
+    # assertion with the file instead of breaking on them.
+    assert row.permission_effect == "allow"
+    assert row.rule_source == _shipped_rule_label("read_file")
+    assert row.grant_scope is None  # T7.4 fills grants; nothing grants yet
 
     # The durable history carries both halves of the exchange.
     page = await user.get(f"/threads/{thread_id}/messages")
@@ -366,25 +393,37 @@ async def test_a_disabled_tool_is_classified_not_merely_failed(
     assert "write_file" in outcome["preview"]
 
 
-async def test_a_sandbox_backed_tool_reports_the_missing_substrate(
+async def test_the_gate_answers_before_the_sandbox_ever_sees_bash(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """``SANDBOX_MODE=off``: ``bash`` is enabled and implemented, and still cannot run.
+    """Since T7.3 the bash refusal in this deployment is a PERMISSION answer, not a
+    substrate answer — and the ORDER is the point: the gate runs after arguments
+    validate and before the handler, so ``SANDBOX_MODE=off`` no longer even decides
+    what bash callers read. default mode + no bash-allow rule ⇒ ``ask`` ⇒ terminal
+    refusal naming approval (M8's channel), while ``permission_effect='ask'`` keeps
+    the audit question "what was refused for approval" answerable without parsing.
 
-    The refusal must read as *this deployment has no container runtime* (an operator
-    state) rather than as a tool that broke (a bug) — T6.6's hand-off note predicted
-    exactly this confusion if the assembly wired the seam wrongly, and
-    ``sandbox_unavailable`` is what makes it unmissable in a trace.
+    The ``sandbox_unavailable`` handler path itself stays covered where it lives —
+    ``tests/unit/test_tools_exec.py`` (the seam) and the docker suite; what THIS
+    file proves is that production cannot reach it without passing the gate.
     """
     h = await served(booted, user, provider)
-    outcome, _frames = await one_call(h, "bash", '{"command": "echo hi"}')
-    assert outcome["status"] == "failed"
-    assert outcome["code"] == "sandbox_unavailable", outcome
-    assert "no sandbox" in outcome["preview"].lower()
-    # The host-side file tool still works in the same build: the degradation is per
-    # seam, not per run.
-    rows = await h.tool_rows((await h.run(ScriptedTurn.text("no tools this time")))[0])
-    assert rows == [], "a run that calls nothing writes no tool rows"
+    run_id, _thread, frames = await h.run(
+        call_turn("bash", '{"command": "echo hi"}'), ScriptedTurn.text("moved on")
+    )
+    outcome = payloads(frames, "tool_call.failed")[0]
+    assert outcome["status"] == "denied" and outcome["code"] == "denied", outcome
+    assert "approval" in outcome["preview"].lower()
+    assert "sandbox" not in outcome["preview"].lower(), (
+        "the handler never ran; its words must not appear"
+    )
+    (row,) = await h.tool_rows(run_id)
+    assert row.status == "denied" and row.started_at is None, (
+        "an asked call never ran — the row may not claim a start"
+    )
+    assert row.permission_effect == "ask"
+    # attribute default answered: there is no rule to point a refusal at
+    assert row.rule_source is None
 
 
 async def test_malformed_arguments_are_the_registrys_answer(
@@ -436,22 +475,41 @@ async def test_a_tool_that_answered_badly_is_the_tools_own_failure(
     assert "missing.txt" in outcome["preview"]
 
 
-async def test_a_refused_call_is_recorded_as_denied_once_a_gate_exists(
+async def test_a_refused_call_is_recorded_as_denied_with_its_rule_line(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """Production has no gate yet, so ``denied`` is asserted through the seam.
+    """The parked assertion, now live: the engine exists, so a refused call is
+    recorded through the FULL stack with the evidence the §6 row promises.
 
-    T7.2 installs the engine; until then the vocabulary and the row status are proven at
-    the dispatcher (``tests/unit/test_tools_dispatcher.py``), and what *this* file can
-    prove is that the loop does not invent a denial: an unwired gate leaves
-    ``permission_effect`` NULL rather than claiming an approval nobody gave.
+    Two refusals, two distinct audits — and the third path (allow) is already
+    the read_file card above, so this file covers all three of T7.3's
+    acceptance words:
+
+    * ``rm -rf`` hits the shipped DENY rule: row ``denied``/``permission_effect
+      = 'deny'`` and rule_source naming the rule's LINE (that is the operator-
+      facing point of file:line — the card says which line said no).
+    * ``git status`` hits the shipped ASK rule: same terminal shape (no channel
+      until M8) but ``permission_effect = 'ask'`` and the ask rule's line —
+      deny-vs-ask stays answerable by column, never by parsing prose.
     """
     h = await served(booted, user, provider)
     run_id, _thread, _frames = await h.run(
-        call_turn("read_file", '{"path": "notes/a.txt"}'), ScriptedTurn.text("ok")
+        call_turn("bash", '{"command": "rm -rf /tmp/x"}', call_id="c0"),
+        ScriptedTurn.text("understood"),
     )
-    rows = await h.tool_rows(run_id)
-    assert [row.permission_effect for row in rows] == [None]
+    (denied,) = await h.tool_rows(run_id)
+    assert (denied.status, denied.permission_effect) == ("denied", "deny")
+    assert denied.rule_source == _shipped_rule_label("bash(rm -rf *)")
+    assert denied.started_at is None
+    assert "rm -rf" in (denied.error_message or "")
+
+    run_id2, _t2, _f2 = await h.run(
+        call_turn("bash", '{"command": "git status"}', call_id="c1"),
+        ScriptedTurn.text("understood"),
+    )
+    (asked,) = await h.tool_rows(run_id2)
+    assert (asked.status, asked.permission_effect) == ("denied", "ask")
+    assert asked.rule_source == _shipped_rule_label("bash(git *)")
 
 
 # ---------------------------------------------------------------------------

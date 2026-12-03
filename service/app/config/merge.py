@@ -38,7 +38,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config.issue import ConfigIssue
-from app.config.loader import display_name, path_within, resolve_repo_relative
+from app.config.loader import (
+    PermissionLineMarks,
+    display_name,
+    path_within,
+    resolve_repo_relative,
+)
 from app.config.schema import (
     BUILTIN_TOOL_NAMES,
     HookConfig,
@@ -63,14 +68,22 @@ class Origin:
 
     Operator entries label as the display path of the operator document
     that actually won (base file or its local replacement); plugin entries
-    label as ``plugin:<name>``.
+    label as ``plugin:<name>``. ``line`` (T7.3) is the 1-based line in the
+    authored document for entries whose provenance came from a marked
+    permissions file — it makes :attr:`label` a real ``file:line`` an
+    operator can open. It is ``None`` for plugin contributions, hooks, MCP
+    servers, and any entry composed without line marks; those keep the
+    ``#index`` label, so a missing line degrades the label, never the entry.
     """
 
     source: str
     index: int
+    line: int | None = None
 
     @property
     def label(self) -> str:
+        if self.line is not None:
+            return f"{self.source}:{self.line}"
         return f"{self.source}#{self.index}"
 
 
@@ -168,6 +181,7 @@ def merge_contributions(
     displays: Mapping[str, str],
     repo_root: Path,
     config_dir: Path,
+    permission_marks: PermissionLineMarks | None = None,
 ) -> MergeOutcome:
     """Union the operator layer with enabled plugin contributions.
 
@@ -210,12 +224,22 @@ def merge_contributions(
             active.append(contribution)
 
     # -- permissions: plain union, origins follow the same append order --
+    # Operator rules get their line mark when the winning permissions
+    # document carried one (T7.3); marks align by index with `permissions.rules`
+    # (the loader composes them off the same `rules:` sequence), and an
+    # out-of-range or absent mark degrades to `line=None` → the `#index` label.
     rules: list[PermissionRule] = list(permissions.rules)
-    rule_origins: list[Origin] = [Origin(perms_display, i) for i in range(len(rules))]
+    marks = permission_marks.rules if permission_marks is not None else ()
+    rule_origins: list[Origin] = [
+        Origin(perms_display, i, marks[i] if i < len(marks) else None)
+        for i in range(len(rules))
+    ]
     for contribution in active:
         label = plugin_label(contribution.plugin)
         for index, rule in enumerate(contribution.permission_rules):
             rules.append(rule)
+            # plugin-contributed rules have no authored line in an operator
+            # document; their origin keeps the `plugin:<name>#index` label
             rule_origins.append(Origin(label, index))
 
     # -- hooks: union + (event, matcher) ownership + target containment --

@@ -212,6 +212,17 @@ async def test_committed_valid_fixture_still_assembles_cleanly() -> None:
     # of the contradiction agree to disagree NOT.
     assert snap.permissions.policy.disallow_bypass is True
     assert PermissionMode.BYPASS not in snap.settings.permissions.allowed_modes
+    # T7.3: the valid-full rules (lines 9-11) surface as file:line labels in
+    # the snapshot's provenance — the shape the engine projects into
+    # tool_call.rule_source. This is the one integration point that proves
+    # the whole loader -> merge -> snapshot mark pipeline stays aligned.
+    # (This fixture loads with config_dir == repo_root, so the display name
+    # is the config-relative "permissions.yaml", not the repo-relative one.)
+    assert [o.label for o in snap.rule_origins] == [
+        "permissions.yaml:9",
+        "permissions.yaml:10",
+        "permissions.yaml:11",
+    ]
 
 
 # ---------------------------------------------------------------------------

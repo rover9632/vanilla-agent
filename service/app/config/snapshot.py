@@ -229,6 +229,15 @@ def assemble_snapshot(
                 f"loader returned no {stem} model without an error issue"
             )
         finals[stem] = model
+    # Winner-aware provenance marks (T7.3): when a permissions.local.yaml
+    # replaced the base document, its lines are the ones an operator would
+    # open — the same document that won the model, so rule i and line i come
+    # from one file. No replacement → the base document's marks.
+    perms_marks = (
+        overlays.permission_marks
+        if "permissions" in overlays.overrides
+        else loaded.permission_marks
+    )
     outcome = merge_contributions(
         permissions=finals["permissions"],
         hooks=finals["hooks"],
@@ -238,6 +247,7 @@ def assemble_snapshot(
         displays=operator_displays(config_dir, repo_root, overlays.overrides),
         repo_root=repo_root,
         config_dir=config_dir,
+        permission_marks=perms_marks,
     )
     all_issues = (*loaded.issues, *overlays.issues, *outcome.issues)
     snapshot = ConfigSnapshot(

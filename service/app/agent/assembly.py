@@ -79,12 +79,17 @@ exists because a specific failure is otherwise possible:
 
 What is deliberately not here: no budget or quota gating (T13.4 decides before a
 run row exists), no skill injection (T9.2's ``SkillIndex`` fills that seam, and
-until then a run's skill section is empty), no permission gate (T7.2 hands
-``ToolDispatcher`` its ``gate``; unwired means "everything the registry offered
-runs", which the audit row records as ``permission_effect IS NULL`` rather than as
-an approval), no ``/steer`` and no ``/compact`` (M8 and M13), and no HTTP — the
-routes that call this live in :mod:`app.api` and translate its errors into
-envelopes.
+until then a run's skill section is empty), no ``/steer`` and no ``/compact``
+(M8 and M13), and no HTTP — the routes that call this live in :mod:`app.api`
+and translate its errors into envelopes.
+
+Since T7.3 the permission gate IS here: every run's dispatcher is handed a
+:class:`app.permissions.engine.PermissionEngine` built from the run's snapshot
+and the thread's resolved mode, so the shipped rules are actually enforced —
+an ``ask`` decision is terminally refused (row ``denied``,
+``permission_effect='ask'``) until T8.2's interrupt channel can park it, and
+``permission_effect IS NULL`` means exactly what it always did: no engine
+looked at this call.
 
 Tools, since T6.8
 -----------------
@@ -128,7 +133,7 @@ from app.agent.model import ModelClient, ModelMessage
 from app.agent.openai_client import OpenAIModelClient
 from app.agent.runner import RunHandle, RunManager, RunSpec
 from app.agent.sse import EventHub
-from app.config.schema import ProviderConfig
+from app.config.schema import PermissionMode, ProviderConfig
 from app.config.snapshot import ConfigSnapshot, ConfigStore
 from app.core import clock as clock_mod
 from app.core.errors import (
@@ -144,9 +149,10 @@ from app.db.runs import Run, RunRepo
 from app.db.threads import Thread, ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.permissions.engine import PermissionEngine
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
-from app.tools.dispatcher import ArtifactWriter, ToolDispatcher
+from app.tools.dispatcher import ArtifactWriter, ToolDispatcher, ToolGate
 from app.tools.registry import ToolRegistry, ToolRegistryError
 from app.workspace.paths import WorkspacePaths
 
@@ -612,6 +618,15 @@ class RunAssembler:
         data_dir: Path | None = None,
         skills: Sequence[Any] = (),
         clock: clock_mod.Clock | None = None,
+        #: T7.3 seam: ``(snapshot, mode) -> gate``. ``None`` — every real run —
+        #: builds the :class:`PermissionEngine` (rules enforced; ``ask`` terminally
+        #: refused until T8.2). Tests that must observe the *ungated* dispatcher
+        #: semantics (or substitute a scripted gate) pass this instead of editing
+        #: production behavior; the factory is called once per run, so the gate
+        #: shares the run's snapshot and mode exactly (invariant #6 again).
+        gate_factory: (
+            Callable[[ConfigSnapshot, PermissionMode], ToolGate | None] | None
+        ) = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -639,6 +654,7 @@ class RunAssembler:
         self._data_dir = data_dir
         self._skills = tuple(skills)
         self._clock = clock
+        self._gate_factory = gate_factory
         if not self._tools_ready:
             # One INFO line, at boot, naming what is missing. The alternative — a
             # silent tool-less run — is how T6.6's hand-off note predicted this would
@@ -862,7 +878,12 @@ class RunAssembler:
                 # that belongs after every request-visible refusal (an over-long
                 # history or an archived thread must not have created anything).
                 tools = await self._runner_tools(
-                    principal, thread.id, run.id, snapshot, registry
+                    principal,
+                    thread.id,
+                    run.id,
+                    snapshot,
+                    registry,
+                    builder.params.permission_mode,
                 )
                 spec = RunSpec(
                     identity=RunTarget(
@@ -945,12 +966,17 @@ class RunAssembler:
         run_id: str,
         snapshot: ConfigSnapshot,
         registry: ToolRegistry | None,
+        mode: PermissionMode,
     ) -> ToolDispatcher | None:
         """This run's tool runner, or ``None`` when the build has no tool wiring.
 
         Built per run and holding the run's snapshot: a ``SIGHUP`` between now and the
         first tool call changes nothing the model was already told, which is the whole
-        point of invariant #6 applied one layer below the prompt.
+        point of invariant #6 applied one layer below the prompt. The permission gate
+        is built from the same two inputs the run was promised (snapshot + resolved
+        mode), so the engine cannot disagree with the prompt's mode sentence (T4.3's
+        MODE_NOTES) — and the factory seam (T7.3) lets a test substitute an ungated
+        or scripted gate without editing production behavior.
 
         The workspace directory is created here, on a thread, because it is the first
         moment in the request that is allowed to have a side effect (see step 9b's
@@ -964,6 +990,11 @@ class RunAssembler:
         workspace = await asyncio.to_thread(
             WorkspacePaths.for_user, self._data_dir, principal.user_id
         )
+        gate = (
+            self._gate_factory(snapshot, mode)
+            if self._gate_factory is not None
+            else PermissionEngine(snapshot=snapshot, mode=mode)
+        )
         return ToolDispatcher(
             principal=principal,
             thread_id=thread_id,
@@ -975,6 +1006,7 @@ class RunAssembler:
             snapshot=snapshot,
             sandbox=self._sandbox,
             clock=self._clock,
+            gate=gate,
         )
 
     def _context(

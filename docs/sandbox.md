@@ -19,7 +19,7 @@
 
 | 组件 | 版本口径 | 谁在用 |
 |---|---|---|
-| `bash` | Debian stable | shell 工具（T6.6 已落地；默认 ask 需 M7 的引擎才生效，`tools.yaml` 目前 enabled） |
+| `bash` | Debian stable | shell 工具（T6.6 落地；权限引擎 T7.3 已接线，`tools.yaml` 虽 enabled，但 default 模式命中属性表 ask→终局拒绝，M8 审批通道开前实际不可用；kind=exec 是它被拒的原因，非沙箱缺失） |
 | coreutils / grep / tar / gzip | Debian stable | 通用文件与归档操作 |
 | `find`（findutils） | Debian stable | glob 的兜底路径（T6.6 实际用 `fd`） |
 | `git` | Debian stable | 仓库类任务；镜像已设 system `safe.directory='*'`（bind mount 的属主与容器 uid 不同，信任边界是沙箱本身） |
