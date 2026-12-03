@@ -36,10 +36,23 @@ provenance survives the downgrade (``rule`` still names the line that asked,
 ``grant_scope`` records the override: two facts, two columns, §6).
 
 Reason grammar (one shape per answering layer; tests pin it, T8.2 renders
-it): the rule layer quotes the authored pattern and note because an
-operator-approved card should show WHICH line fired; the mode layers say
-which mechanism answered ("plan floor", "bypass mode", the attribute
-default) — never hiding behind "a rule denied it" when no rule did.
+it): the rule layer quotes the authored pattern and note because whoever is
+asking "why was this stopped" deserves the rule's own words, not its file
+name; the mode layers say which mechanism answered ("plan floor", "bypass
+mode", the attribute default) — never hiding behind "a rule denied it"
+when no rule did.
+
+**Audience (T7.6)**: the dispatcher puts this ``reason`` into the tool
+result content the MODEL reads (``app/tools/dispatcher.py:471`` and
+``:507``), and that is intended — an explanation of what stopped the call
+is what makes the model change course instead of retrying. So the
+``note`` (written to be read: it is the operator's sentence about the rule)
+and the pattern stay in the text. What must NOT be in it is the
+configuration's **identity**: ``config/permissions.yaml`` and its line
+number (§13-D6). T7.6 rewrites these sentences to name the mechanism
+without naming the file, keeps ``note``/pattern, and moves the pointer to
+the DB column where it belongs (``tool_call.rule_source``, no endpoint
+reads it).
 """
 
 from __future__ import annotations
@@ -261,7 +274,6 @@ class PermissionEngine:
             reason=reason,
             suggested_grant=suggested_grant,
             grant_pattern=grant_pattern,
-            suggested_rule_yaml=None,  # T7.5
         )
 
     def _grant_hit(

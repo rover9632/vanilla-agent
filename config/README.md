@@ -38,7 +38,7 @@
 | 想加什么 | 改动 | 关联校验 |
 |---|---|---|
 | 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（十个内置工具的实现与 loop 接线已在 T6.5–T6.8 落地；`config-check` 与装配两侧的 finding 同源），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
-| 一条新权限规则 | 只在 `permissions.yaml` 加（或走前端审批后的"建议片段"人工粘贴，T7.5）——运行时永远写不了这里 | T7.1 grammar、T7.3 溯源 |
+| 一条新权限规则 | 只在 `permissions.yaml` 加——运行时永远写不了这里，**产品也不提供改权限的用户面**（用户只有 once/session/拒绝，没有永久档，也没有“照着改一下”这类指向）。运维要查“哪条规则拦了哪次调用”，读 `tool_call` 行的 `rule_source`（`file:line`）/`permission_effect`/`grant_scope` 三列或诊断 CLI——**这个出处指针不给用户看**（§13-D6、T7.6）。反过来 `note` 是对外文案：会被回灌进模型并显示在审批卡上，内部信息（主机名、事故号）请写 YAML 注释而不是 note。 | T7.1 grammar、T7.3 溯源、T7.4 grant、T7.6 受众 |
 | 一个新技能 | 新建 `skills/<slug>/SKILL.md`（frontmatter 不许未知字段）；`allowed_tools` 只能引用已启用工具（收窄可以，越界在 config-check 报 error，T9.4） | T9.1–T9.4 |
 | 一个新子代理 | 新建 `agents/<name>.md`；`tools`/`exclude_tools`、`permission_mode` 需 ∈ 快照允许集（T10.1） | T10.1–T10.3 |
 | 一个 MCP server | `mcp.yaml` 加条目；secret 用 `${env:}`；名字会进 `mcp__<server>__<tool>` 命名空间，不得与现有冲突 | T11.1–T11.5 |

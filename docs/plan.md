@@ -3,9 +3,9 @@
 > 单一事实来源（source of truth）的实现计划与 TODO 清单。
 > 规则（按 CLAUDE.md）：**每个 TODO 项需要单独审批后才能开工**；批准整体计划 ≠ 批准全部 TODO；一次只实现一个 TODO；实现后立即验证并回写状态。
 >
-> 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
+> 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**48 / 82 TODO 完成**（r3.55）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 进行中**——**T7.1-T7.4 ✅**。**下一项：T7.5**（`suggested_rule_yaml` 生成：把一次 ask 渲染成可提交进 `config/permissions.yaml` 的片段）。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。
+> 当前进度：**48 / 82 TODO 完成**（r3.57；T7.5 取消与 T7.6 补入相抵，分母仍 82）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 待收**：T7.1-T7.4 ✅、T7.5 ➖、**T7.6 ⬜**（引擎文本分受众——§13-D6 逼出的活漏修复）。**下一项：T7.6**。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。**受众边界（§13-D6）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；**只挡配置身份**（`rule_source` 的 file:line、文件名、schema、YAML 形状），规则 `note` 与 `grant_pattern` 则是给用户与模型读的解释文本。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -58,7 +58,7 @@
 | ADR-006 | **文件工具在 host 侧操作 bind mount 目录** | 与容器 `/work` 是同一份字节，host 侧 realpath 约束即可，比每次 `docker exec cat` 快且好测；bash/脚本类留在容器内。 |
 | ADR-007 | **MCP 用官方 `mcp` SDK**（用户选定）+ 自写 adapter | 协议生命周期（initialize / tools·list / tools·call / elicitation / sampling）由成熟实现负责；我们只做 `MCPBridge → ToolRegistry` 的命名与权限映射 `mcp__<server>__<tool>`。**server 清单来自 `config/mcp.yaml`，工具目录只在内存里**（启动时 connect + `tools/list`，不入库）。**依赖与导入面的既定事实**：`mcp` 拉入 `pyjwt[crypto]`→`cryptography`、`cffi`、`sse-starlette`、`python-multipart`、`jsonschema`、`mcp-types` 等（本仓库因此从 37 包增至 61 包）；且 SDK 的 client 包在模块级就 import 了 server 包（`mcp/client/client.py` → `client/_memory.py` → `from mcp.server import Server`），因此任何 client 用法都会把整个 `mcp.server` 代码树载入本进程。**结论**：不使用 server 侧的*功能*，但不要用 import 图去"证明"这一点（该约束不可执行，故不设守卫用例）；口径落在两条可评审的约定上 —— (1) 不实现、不挂载我们自己的 MCP server（真要写时另行评审：那时 `mcp.server.request_state` 的 AESGCM key 才成为我们要管理的密钥），(2) `cryptography` 只作传递依赖，不进 `pyproject` 的直接依赖列表、不被 `app/**` import。 |
 | ADR-008 | **Skills / Subagents = Markdown + YAML frontmatter，放在 `config/` 下** | 与 Claude Code 习惯一致，纯文本可版本管理；skill 正文按需注入（progressive disclosure），系统提示只带 name/description/when_to_use。 |
-| ADR-009 | **Permissions = 规则引擎（读自 `config/permissions.yaml`）** | pattern grammar `ToolName` / `ToolName(<principal>)`，效果优先级 **deny > ask > allow**（不看特异性），叠加 mode preset 与 tool 的 `read_only`/`destructive` 默认值。授权范围只保留 **`once` / `session`** 两档：`always` 意味着写配置，与 ADR-015 冲突，改为"复制一段建议规则 YAML 供提交评审"。 |
+| ADR-009 | **Permissions = 规则引擎（读自 `config/permissions.yaml`）** | pattern grammar `ToolName` / `ToolName(<principal>)`，效果优先级 **deny > ask > allow**（不看特异性），叠加 mode preset 与 tool 的 `read_only`/`destructive` 默认值。授权范围只保留 **`once` / `session`** 两档，且**用户侧既没有 `always`、也没有任何“替代方案”**：`always` 意味着写配置，与 ADR-015 冲突，而“去改配置文件”不是产品功能——变更发生在产品之外（编辑 `config/permissions.yaml` + `kill -HUP`），由运维做。原 T7.5 的“建议规则片段”渲染因此取消（§13-D6）。**边界只挡配置的身份**：`rule_source` 的 `file:line`、配置文件名、schema 与 YAML 形状不进用户可见面；规则 `note` 与 `grant_pattern` 相反，它们是**解释通道**——为“拦下的是什麼、记住的是什麼”而写，会被用户与模型读到。 |
 | ADR-010 | **Hooks = 外部命令 + 进程内 callable** | 命令型（stdin JSON、stdout JSON、`exit 2` 即 block）安全面小、可跨语言；callable 型只允许来自 **trusted 插件**（in-process 即 service 权限）。声明来源 `config/hooks.yaml` + 插件 manifest。超时策略可配 `on_timeout: block\|allow`。 |
 | ADR-011 | **Plugins = 仓库内资源包 + enable/trust 分离** | manifest 声明 skills/agents/mcp/tools/hooks；`enabled` 控制装配、`trusted` 才允许进程内 Python entry point。两者都写在 `config/plugins.yaml`，**只有改文件（运维/代码评审）能变更** —— r3 起系统里没有 admin 角色，因此 `trusted` 不是"管理员在 UI 里点的勾"，而是一个需要评审的提交内容。reload = 配置快照原子替换，不中断在跑的 run；**provider 凭据也随代际换** —— `ModelClient` 按快照代际引用计数持有（T5.2a `app/agent/assembly.py`），所以改 `api_key`/`base_url` 后 SIGHUP 即生效，而在跑的 run 继续用它出生那一代的 client（不变量#6 的另一半：凭据属于快照，不属于进程）。触发方式是 **SIGHUP 或重启**（不再有 HTTP reload 端点，理由见 §7）。 |
 | ADR-012 | **HITL = 统一 `interrupt` 表 + run 状态机** | 权限审批 / `ask_user` / plan 审批 / MCP elicitation 共用一套持久化 + `asyncio.Future` + timeout + 重启后可 resolve 的机制。**中断的事实入库（`interrupt` + `event_log`），中断的效果不入库**（`session` 授权只在进程内 TTL 表）。 |
@@ -497,8 +497,11 @@ ToolDispatcher = 每 run 一个，实现 ToolRunner（接缝 `ToolOutcome`/`Tool
 #   的 label 从此是 `file:line`（可点开编辑的那行），无行号来源（插件贡献、
 #   mode_presets）退 `source#index`。PermissionResult 落 T7.3（见 engine.py），
 #   但为 **frozen dataclass 非 BaseModel**（无序列化消费者，本包一致用 dataclass）；
-#   suggested_rule_yaml 仍恒 None（生产者 T7.5）；suggested_grant + T7.4 新增的
-#   grant_pattern 由 SessionGrantStore 填充，__post_init__ 钉住三字段的一致性。
+#   suggested_grant + T7.4 新增的 grant_pattern 由 SessionGrantStore 填充，
+#   __post_init__ 钉住三字段的一致性；suggested_rule_yaml 已随 T7.5 取消而删字段。
+#   受众（§13-D6）：reason 会经 GateDecision 进 tool result content（模型可读），这
+#   是故意的——note 与 pattern 就是写给被拦下的人看的；T7.6 只去掉**配置身份**
+#   （`file:line`、`#index`、文件名），出处指针留在 tool_call.rule_source 列。
 class PermissionResult:               # frozen dataclass
     decision: PermissionEffect
     rule: PermissionRuleRef | None   # 指向 config 文件 + 行/序号，不指向 DB 行
@@ -506,7 +509,6 @@ class PermissionResult:               # frozen dataclass
     reason: str
     suggested_grant: Literal["once","session"] | None = None  # 仅 ask 非 None（T7.4）
     grant_pattern: str | None = None  # T7.4：已被记住 / 可被记住的 pattern（§4 草图未列）
-    suggested_rule_yaml: str | None = None                    # T7.5
 
 # app/hooks/types.py
 class HookOutcome(BaseModel):     # 单个 hook 的结果
@@ -600,7 +602,7 @@ config/                              # 随项目提交，服务只读
 | `message_part` | id, message_id, type(text/tool_call/tool_result/thinking/image/file), body_json, artifact_id | part 化便于回放渲染 |
 | `run` | id, thread_id, user_id, parent_run_id, agent_name, status, model, turn_count, max_turns, started_at, finished_at, error_code, in_tok, out_tok, cache_read_tok, cost_usd, cancel_requested, **config_version**, params_json | `config_version` 让"这轮用的哪套能力"可复现 |
 | `event_log` | id INTEGER PK AUTOINCREMENT(cursor), run_id, thread_id, seq, ts, type, payload_json, source_run_id, visibility(ui/internal) | 真相流；retention 可裁剪 |
-| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
+| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**三列都在 DB、无任何端点或事件读**：其中 `rule_source` 是**配置身份**，不进用户可见面（§13-D6）；`permission_effect`/`grant_scope` 若要在 T8.5 的 trace 视图展示，先定 visibility。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
 | `interrupt` | id, run_id, tool_call_id, type, prompt_json, status, response_json, created_at, timeout_at, resolved_at, resolver_user_id | 所有 HITL（含权限）统一；**效果不落库**（session grant 在内存） |
 | `artifact` | id, sha256 UQ, kind(tool_output/file/compact_summary), media_type, size, storage(path/blob), path, created_by_run_id | 大输出落盘 + 去重 |
 | `usage` | id, user_id, run_id, thread_id, model, in_tok, out_tok, cache_read_tok, cache_write_tok, cost_usd, tool_calls, created_at | 配额与看板 |
@@ -764,19 +766,20 @@ SSE 细节：
 |---|---|---|---|
 | T7.1 | `permissions/types.py` + `rules.py`：pattern grammar（`ToolName`、`ToolName(prefix*)`、`mcp__srv__*`）、匹配器、**deny > ask > allow**（效果优先，不看特异性） | 表驱动单测（通配、命名空间、无前缀全匹配、冲突效果） | ✅ |
 | T7.2 | `permissions/modes.py`：`default/plan/acceptEdits/bypass` preset 与 tool 属性合成默认决策；`policy.disallow_bypass` 生效；plan 模式下写类工具强制 deny | 单测：mode × tool-kind 决策矩阵；disallow_bypass 时 snapshot 里的 bypass 请求被拒 | ✅ |
-| T7.3 | `permissions/engine.py`：以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call` | 集成：allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致，跨 thread 不串） | ✅ |
+| T7.3 | `permissions/engine.py`：以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call`。**落地**：`suggested_rule_yaml` 字段随 T7.5 取消而移除（§13-D6），余下按原要求落地 | 集成：allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致，跨 thread 不串） | ✅ |
 | T7.4 | `permissions/grants.py`：进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点**。**落地见 `progress.md` §2**：存活期实现为快照 `version` 进 key（无计时器、无 reload 钩子）；只降级 `ask`，deny/plan 地板不可翻越；`PermissionResult` 新增 `grant_pattern` | 单测：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单） | ✅ |
-| T7.5 | `suggested_rule_yaml` 生成：把"我刚想允许 `bash(git *)`"渲染成可提交到 `config/permissions.yaml` 的片段（含 note 字段），仅作为文本回给前端 | 单测：生成片段可被 `loader` 解析回等价规则 | ⬜ |
+| T7.5 | ~~`suggested_rule_yaml` 生成：把“我刚想允许 `bash(git *)`”渲染成可提交到 `config/permissions.yaml` 的片段（含 note 字段），仅作为文本回给前端~~ **取消（§13-D6）**：它预设了“用户要的是永久化的入口”，而用户侧没有改配置的权力，也不该被指向那里——那条动作住在产品外（文件 + `kill -HUP`）。且 T7.4 之后“该允许什么”已由 `grant_pattern` 结论化，生成器只剩 3 行 YAML 模板，而模板本身会把配置文件路径、schema 与 operator `note` 原文送进注册用户可见面与模型上下文（§7 判例） | ~~单测：生成片段可被 `loader` 解析回等价规则~~（grammar 可解析这半由 T7.4 的 `grantable_pattern`/`covers` 用例承担：生成即经 `parse_pattern`，拼不出就不 offer） | ➖ |
+| T7.6 | **引擎文本去掉配置身份**（§13-D6 逼出的修复，**T7.3 起就在漏**）：`_reason` 与 `_grant_reason` 的句式不再内嵌 `file:line` / `file#index` 标签与配置文件名；**规则 `note` 与 pattern 保留**（它们是写给被拦下的人看的解释），机制名保留（plan 地板 / bypass / 属性表 / 有条规则要求批准）——模型靠机制名决定下一步、靠 note 明白这不是故障。附带把出厂 `permissions.yaml` 三条 note 改成对外可读措辞（现两条是运维自述：“写成规则是示范语法”、“无目标参数，工具名即可”）。`schema.py` 的 `note` 字段补注其受众。出处指针不变：`tool_call.rule_source` + `error_message` + 诊断 CLI | 出厂配置下触发 deny 与 ask，`ToolOutcome.content` 不含 `permissions.yaml`、不含 `:17`/`#0` 之类标签，但**含** note 子串与 pattern 字面量；`rule_source` 列仍完整；`reason` 钉测逐层重写 | ⬜ |
 
 ### M8 中断与 human-in-the-loop
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧 | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ⬜ |
-| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误 + 建议规则；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
+| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
 | T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
-| T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + **once / session 两档** + "复制建议规则"按钮）、待办角标、重连后恢复 pending、取消按钮 | 手动验证 + vitest（store 状态迁移） | ⬜ |
+| T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + 规则 `note` + **once / session 两档**（附“本会话将记住 `bash(git *)`”一行，即 `grant_pattern`）+ 取消按钮）、待办角标、重连后恢复 pending。**卡片不含配置身份**：无 `rule_source`、无文件名、无 YAML、无“去改配置”提示，也不提供复制按钮（§13-D6：用户侧只有这三档结局，没有永久档，也没有指向运维面的替代方案） | 手动验证 + vitest（store 状态迁移） | ⬜ |
 | T8.6 | 运行中引导：`/threads/{id}/steer` + loop 在 turn 边界注入 + 前端输入不阻塞 | e2e：长 run 中追加指令被采纳 | ⬜ |
 
 ### M9 Skills（文件即配置）
@@ -833,7 +836,7 @@ SSE 细节：
 
 ### 延后（v1.1+，不在本计划审批范围）
 
-管理控制台（**当前架构下无对应 API，若要做得先推翻 ADR-015**）、后台 bash 任务与 `bash_output`、MCP resources、跨 run 长期记忆、worktree 隔离、OTel/Langfuse 追踪、多节点调度、配置变更的 git-PR 自动化（现在只给建议片段）。
+管理控制台（**当前架构下无对应 API，若要做得先推翻 ADR-015**）、后台 bash 任务与 `bash_output`、MCP resources、跨 run 长期记忆、worktree 隔离、OTel/Langfuse 追踪、多节点调度、配置变更的 git-PR 自动化、建议规则片段渲染（原 T7.5，§13-D6 取消），以及任何“用户自助改权限”的产品面（连“替代方案”都不给）。
 
 ---
 
@@ -920,7 +923,7 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
 | **D4** | `session` 授权存活边界**维持现定义**：同一 thread 内、进程重启或 reload（SIGHUP）即失效，不加额外 TTL | ADR-009、§4 `SessionGrantStore`、T7.4 |
 | **D5** | **容器网络支持"设置为可访问"**（能力保留）：`settings.sandbox.network_mode` 三档；放宽档下必须每用户一张自定义网络（跨用户不可达与 `internal` 阻断出网都是 T6.4 的验收断言）；出网能力依赖部署环境，故 mirror 源可配置注入（主要影响 build 期） | ADR-005、§8.4、§12 风险行、T6.3、T6.4、T6.7、T13.7③ |
 | **D8** | **缺省档 = `none`（最严，连内部 DNS 都不要）** —— 原则：默认状态不应把同网段内网设备纳入 agent 的可达面，开网络必须是显式、可审计的决定。连带三条硬要求：① 镜像必须预烘焙工具链（运行期装不了包）；② `none` 下网络类失败要被翻译成可读提示（T6.6）；③ 必须有一条"全程无网冒烟"，防止功能偷偷依赖网络（T13.7③）。放宽到 `internal`/`per_user_bridge` = 改 `settings.yaml` + `kill -HUP`，即每次开网络都是一次有记录的配置变更 | ADR-005、§5、§8.4、§12 两行、T1.5、T6.3、T6.4、T6.6、T13.7③ |
-| **D6** | **配置变更工作流维持现设计**：审批时给"建议规则 YAML 片段"供人工提交，不做自动生成 patch 文件、不做 PR 自动化 | ADR-009、T7.5、T8.5 |
+| **D6** | **配置变更不属于产品，用户侧没有永久档也没有“替代方案”**：授权只有 `once` / `session` / 拒绝三种结局；要永久放开就是**运维动作**（编辑 `config/permissions.yaml` + `kill -HUP`），产品不指向它、也不代劳它（原 T7.5 的“建议片段”取消，同样不做 patch 生成 / PR 自动化）。**受众边界只挡配置身份**：`rule_source` 的 `file:line`/`#index`、配置文件名、schema 与 YAML 形状不进 prompt_json、不进事件、不进模型可读文本（判例同 §7：`/config/report` 移 CLI、`/capabilities` 只给名字）；**规则 `note` 与 `grant_pattern` 是解释通道**，会被用户与模型读到——所以 note 要按对外文案写，内部信息（主机名、事故号）写进 YAML 注释而不是 note。代价成文：用户看不到“是哪一行规则拦的”，运维排查读 DB 列与 CLI 而不是聊天窗口。 | ADR-009、§7、T7.4、T7.6、T8.2、T8.5 |
 
 ### 13.2 仍开放（不阻塞 M0，但都带明确的"什么时候必须回答"）
 

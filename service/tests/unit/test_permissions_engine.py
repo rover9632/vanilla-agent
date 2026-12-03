@@ -314,7 +314,8 @@ async def test_ask_offers_once_when_no_store_is_injected() -> None:
     Without a store a session scope can never be honored, so an ask offers the
     one-shot scope and no pattern — ``grant_pattern`` staying ``None`` is what
     lets T8.2 render "approve this call" instead of "approve and remember".
-    ``suggested_rule_yaml`` still has no producer (T7.5).
+    There is no longer a ``suggested_rule_yaml`` to assert on: T7.5 was cancelled
+    rather than built (docs/plan.md §13-D6).
     """
     engine = PermissionEngine(
         snapshot=snapshot(rules=[{"effect": "ask", "pattern": "bash"}], lines=[5]),
@@ -324,7 +325,6 @@ async def test_ask_offers_once_when_no_store_is_injected() -> None:
     assert result.decision.value == "ask"
     assert result.suggested_grant == "once"
     assert result.grant_pattern is None
-    assert result.suggested_rule_yaml is None  # producer: T7.5
     assert result.mode is PermissionMode.DEFAULT
     assert (await engine.decide(ctx(), BASH, {"path": "x"})).grant_scope is None
 

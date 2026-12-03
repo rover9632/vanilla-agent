@@ -5,8 +5,9 @@ kind available: a remembered approval lives in this process's memory under the
 config generation that minted it, and it is gone on restart or reload. Nothing
 here writes the database and nothing here writes a config file — a persisted
 grant would be a second rule source that no review ever read (ADR-015 keeps
-``config/permissions.yaml`` as the only authored rule set; what an operator is
-offered instead of persistence is T7.5's suggested snippet).
+``config/permissions.yaml`` as the only authored rule set; §13-D6 also refuses the
+softer version of the same hole — the service renders no "suggested rule", because
+a user with no power to edit config should not be walked to the edit either).
 
 Why the key is ``(user, thread, pattern)``:
 

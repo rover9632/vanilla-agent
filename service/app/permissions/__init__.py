@@ -3,9 +3,12 @@
 Reads configuration, never writes it: the only rule source is
 ``config/permissions.yaml`` merged into ``ConfigSnapshot.permissions``
 (ADR-015). Authorizations granted at runtime live in a process-local store
-scoped to the config generation that minted them (T7.4) — no timer, no
-table — and what an operator is offered instead of persistence is a
-suggested YAML snippet to commit (T7.5).
+scoped to the config generation that minted them (T7.4) — no timer, no table.
+Nothing in this package renders a "suggested rule" for anyone (§13-D6): making a
+permission durable is an operator action taken outside the product. What the
+boundary withholds is the configuration's identity — ``rule_source``'s file and
+line; while a rule's ``note`` and the engine's ``grant_pattern`` exist precisely to
+be read by whoever the decision stopped.
 
 Landing order inside the package:
 

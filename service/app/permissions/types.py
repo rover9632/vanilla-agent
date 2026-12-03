@@ -18,14 +18,23 @@ Deviations from the §4 contract sketch, deliberate and recorded here:
   seam in-process, and the DB persists only the three evidence columns), and
   every value type in this package is a dataclass — a lone pydantic model
   would be the second idiom for no benefit.
-* ``PermissionResult.suggested_grant`` was declared in T7.3 with no producer
-  and stayed ``None`` until T7.4's session-grant store filled it (together with
-  a fourth field the §4 sketch did not name, ``grant_pattern``);
-  ``suggested_rule_yaml`` is still ``None``-until-T7.5. Declaring the pair early
-  was deliberate — the §4 sketch and the T7.3 row name the field set, and T8.2's
-  approval prompt reads one shape end to end: a documented ``None`` (with the
-  producing TODO) beats a field that appears in a later diff and silently breaks
-  callers.
+* ``PermissionResult.suggested_grant`` was declared in T7.3 with no producer and
+  stayed ``None`` until T7.4's session-grant store filled it, together with a
+  fourth field the §4 sketch did not name, ``grant_pattern``. Declaring the field
+  early was deliberate (T8.2's approval prompt reads one shape end to end: a
+  documented ``None`` beats a field that appears in a later diff and silently
+  breaks callers).
+* ``PermissionResult.suggested_rule_yaml`` **no longer exists** (T7.5 cancelled,
+  §13-D6). The sketch promised a reviewed YAML snippet as the stand-in for the
+  deleted ``always`` tier — and that framing was itself the mistake: a user who
+  cannot change permanent permissions is offered **no substitute path**, neither a
+  snippet nor "go edit that line". Making a permission durable is an operator
+  action taken outside the product (edit a file, ``kill -HUP``).
+  What §13-D6 withholds is the **identity of the configuration** — ``rule.label``'s
+  ``file:line``, the file's name, its schema. The opposite holds for the two
+  strings that explain a refusal: the rule's ``note`` and ``grant_pattern`` are
+  meant to be READ by the person the decision stopped and by the model, which is
+  why they ride inside ``reason`` (T7.6 removes the identifiers, keeps these).
 * ``PermissionRuleRef`` carries ``file:line`` when the loader marked the
   operator permissions document (T7.3), falling back to ``source#index`` for
   line-less provenance (plugin rules, ``mode_presets`` entries). The sketch's
@@ -96,10 +105,10 @@ class PermissionRuleRef:
 class RuleMatch:
     """One rule that fired for one call, with what it took to say so.
 
-    ``pattern`` and ``note`` ride along because the engine's reason text
-    (T7.3) and the suggested-rule snippet (T7.5) both quote the authored
-    rule; re-deriving them from a bare index would couple the audit trail
-    to the snapshot that produced it.
+    ``pattern`` and ``note`` ride along because the engine's reason text (T7.3)
+    quotes the authored rule and T7.4's grant offer IS that pattern; re-deriving
+    them from a bare index would couple the audit trail to the snapshot that
+    produced it.
     """
 
     ref: PermissionRuleRef
@@ -211,12 +220,12 @@ class PermissionResult:
       module's docstring because T8.2's approval card must show *exactly* what
       would be remembered, and a card that re-derived the scope itself would be
       a second scope language.
-    * ``suggested_rule_yaml`` is the reviewed-snippet text the plan's config
-      workflow offers instead of an ``always`` grant — **always ``None``
-      until T7.5** generates it.
-
-    ``suggested_rule_yaml`` is declared before its producer because §4 names it
-    and T8.2 renders one shape end to end; the producing TODO is on the field.
+    No YAML template is rendered (T7.5 cancelled): making a permission durable is
+    an operator action outside the product, and a card that walked the user to it
+    would be a fake affordance. The user's three outcomes are ``once``,
+    ``session``, refusal — no ``always``, no detour. ``grant_pattern`` is still
+    shown beside them, because "what you are about to have remembered" is exactly
+    what an approval needs to say; ``rule``'s ``file:line`` is not (§13-D6).
     """
 
     decision: PermissionEffect
@@ -225,7 +234,6 @@ class PermissionResult:
     reason: str
     suggested_grant: Literal["once", "session"] | None = None
     grant_pattern: str | None = None
-    suggested_rule_yaml: str | None = None  # T7.5
 
     def __post_init__(self) -> None:
         """The grant fields must describe one coherent story (T7.4).

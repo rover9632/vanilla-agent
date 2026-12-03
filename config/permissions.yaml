@@ -11,8 +11,8 @@ policy:
   # 且 settings.yaml 的 allowed_modes 必须同步不含 bypass 冲突（快照校验）。
   disallow_bypass: true
 rules:
-  # 3 条示例，覆盖三种效果与 pattern 语法（T7.5 会把"我刚想允许 X"渲染成
-  # 可直接追加到本文件的建议片段）：
+  # 3 条示例，覆盖三种效果与 pattern 语法。note 会显示给用户并回灌给模型（§13-D6），
+  # 按对外文案写；“哪条规则拦了哪次调用”是运维问题，看 tool_call.rule_source。
   - effect: deny
     pattern: "bash(rm -rf *)"
     note: 递归删除永不执行——这不是"要不要审批"的问题

@@ -537,6 +537,11 @@ class PermissionRule(BaseModel):
 
     effect: PermissionEffectInput
     pattern: NonEmptyStr
+    #: Why the rule exists, **written for the reader of a refusal**: this text is
+    #: quoted into the engine's `reason`, which reaches the model and the chat
+    #: window (§13-D6). So it is user-facing copy, not an internal annotation —
+    #: hostnames, incident ids and other operator-only context belong in the file's
+    #: YAML comments, where nothing renders them.
     note: NonEmptyStr | None = None
     #: §5 authorable provenance hint; the loader (T1.2) may stamp
     #: ``file:index`` for PermissionResult.rule_source (§4).

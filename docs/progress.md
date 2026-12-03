@@ -22,7 +22,11 @@
 
 - **2026-12-03 r3.55**：`app/permissions/grants.py` 落地进程内 session grant 并接进 gate：key = `(user, thread, pattern)` 且**快照代次进 key**（无 TTL 计时器、无 reload 钩子），命中只降级 `ask`——deny 与 plan 地板不可翻越；`PermissionResult` 新增 `grant_pattern`（§4 字段集的一处成文偏离），`Runtime` 持一份 store 但**写入口仍为 0**（唯一写入者是 T8.2 的 resolve）。见 §2 T7.4 行。
 
-- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**、**T7.4 ✅**。下一项 **T7.5**（`suggested_rule_yaml` 生成：一次 ask → 可提交进 `config/permissions.yaml` 的片段，仅作文本回前端）。
+- **2026-12-03 r3.56**：**T7.5 决定不做**。`PermissionResult.suggested_rule_yaml` 删字段——系统不再渲染“可粘贴的 YAML 建议片段”；状态标记新增 `➖ 决定不做`。（本行原写“替代路径 = `grant_pattern` + `rule_source`”，该说法已被 r3.57 纠正：那两个是运维/审计证据，不是给用户的出路。）连带改写 ADR-009、§9 T7.3/T7.5/T8.2/T8.5 行、§14 范围外清单、§13-D6、`config/README.md`、`config/permissions.yaml` 注释，以及 `docs/architecture.md` 三处（**其中 §8 不变量与 §9 合成序此前停在 T7.3 口径**：缺 grant 层、“内存 TTL 表” 措辞与 §13-D4 不符，一并补齐）。见 §2 决定记录。
+
+- **2026-12-03 r3.57**：**受众规则明确（§13-D6 重写）**——① **受众边界只挡配置身份**——`rule_source` 的 `file:line`/`#index` 标签、配置文件名、schema 与 YAML 形状不进 prompt_json、不进事件、不进模型可读 tool result；而规则 `note` 与 `grant_pattern` 是**解释通道**，明确要显示给用户并回灌给模型（note 从此按对外文案写，内部信息写 YAML 注释）；② 用户侧只有 `once` / `session` / 拒绝三种结局，**既无 `always`，也没有任何“替代方案”的指向**（改配置是产品外的运维动作）。核出一条 **T7.3 起就存在的活漏**：`app/tools/dispatcher.py` 把 `GateDecision.reason` 原样拼进 tool result content，而 reason 句式内嵌 `file:line` + pattern + `note` 原文 ⇒ 每条 deny/ask 都把配置出处与运维注记喂进了模型上下文。列本身干净（无端点/事件读、TS 无字段）。据此**新增 T7.6（reason 去标识符）**，§9 分母 81→82（与 T7.5 取消相抵）。
+
+- **当前状态（2026-12-03，M7 待收）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**、**T7.4 ✅**、**T7.5 ➖ 取消（§13-D6）**、**T7.6 ⬜**（受众收口，§13-D6 逼出的修复）。下一项 **T7.6**，M7 随其收官；再后 T8.1。
 
 ## 2. 已完成 TODO 的实现与验证记录（M7）
 
@@ -119,3 +123,24 @@
   - **audit_log 的 grant 行**：§6 的 `audit_log` 说明里 `grant=session` 是一条动作，写点在 T8.2 的 resolve（store 本身不带审计回调——它不认识 DB，这是刻意的）。
   - **thread 清理**：`forget_thread()` 目前无生产调用方（无删除 thread 的端点，与 `ShellSessions.forget` 同状态）；thread 归档/删除落地时接上，否则靠代次与 LRU 兜。
   - **非目标（成文）**：`always` 档与任何 durable scope（无 `always`、无规则写端点、无 DB 表——T7.5 的片段是唯一"持久"路径，且要人工提交）；grants 的 UI 列表（"本线程已记住什么"）没有端点也没有需求；每 pattern 的时间 TTL（§13-D4 明写不加）。
+### M7 决定（r3.56 + r3.57）：T7.5 不做，删 `suggested_rule_yaml`；受众规则立起，逼出 T7.6
+
+- **触发**：开工前讨论。问题原文是"用户并不能改权限，给出来也貌似没啥用"。**r3.56 的判定**曾把它折中成"受众不是用户而是会编辑 config 的人，角色是删掉 `always` 后留一条持久出路，成本落在了渲染动作上"——**该折中已被 r3.57 推翻**：既然用户改不了永久权限，用户侧就**连出路也不该被指过去**。"复制片段"与"这是那条 pattern、去改那一行"是同一件事的两种长度，都属于把运维面塞进产品面。取消的理由因此不是"价值低"，而是**受众错位 + 净价值仅剩 YAML 包装**两条。
+
+- **取消的三条理由**（记进 §13-D6）：
+  - **外泄面**：把 `config/permissions.yaml` 的路径与 `effect/pattern/note` 的 schema 形状显示给开放注册用户可见的审批卡，与 §7 既有判例冲突（`/config/report` 因此挪进 CLI、`/capabilities` 只给名字不给装配）。被挡的是**配置身份**，不是解释内容——note 与 pattern 属于“说清拦了什么”，是产品该说的话。
+  - **模型上下文**：§9 的 T8.2 行原写"拒绝回灌为模型可读的错误 + 建议规则"——即片段会进 prompt，被复述出去，且每一次拒绝都付 token。审批信息与模型上下文混在一起本来就是 M7/M8 反复回避的姿态。
+  - **净价值**：T7.4 落地后"该允许什么"与"该改哪一行"都已在服务端结论化（`grant_pattern` 只在真覆盖本次调用时才给、`rule_source` 是 `file:line`）。生成器剩下的只是 3 行 YAML 包装——复制粘贴级别。**注意这两个事实的读者是运维，不是用户。**
+
+- **没有丢掉的保证**：原验收里有价值的一半是"建议出来的 pattern 能被 loader 解析回等价规则"。这条不靠 T7.5 成立，而由 T7.4 的用例钉住：`grantable_pattern` 的产物必经 `parse_pattern`（拼不出就返回 None → 只提 `once`），store 写入处拒畸形 pattern。故"建议了一个其实解析不回来的 pattern"在删掉生成器之后仍然不可达。
+
+- **连带改写（一次做完，不留悬空引用）**：ADR-009 的替代路径句、§9 T7.3 行的落地注、T7.5 行改 `➖` 并保留原文（划掉）+ 理由、T8.2 行"拒绝回灌"内容、T8.5 行按钮语义（"复制建议规则" → "复制 pattern"）、§14 范围外清单、§13-D6 整行、`docs/architecture.md` 的 PermissionResult 字段与 §8 自批不变量与 §9 合成序、`config/README.md` 的"一条新权限规则"行、`config/permissions.yaml` 示例注释（**保持行数不变**，否则出厂规则的行号标签整体下移，`rule_source` 断言与运维肌肉记忆一起遭殃）。§9 分母从 82 改 81，进度标记新增 `➖`。
+  - **同时补齐 architecture.md 的 T7.4 欠账**：§8"权限不可自批"原写"session 授权只进内存 TTL 表"（与 §13-D4 的"无额外 TTL、按代次失效"不符），§9 合成序缺 grant 层——T7.4 那片只改了 plan.md 与本文件，是本片的范围外补漏。
+
+- **若将来要恢复**（不预建、不留死字段）：唯一正确形态是**运维侧只读渲染**——例如 `python -m app.config` 的一条子命令从 `tool_call` 行（`tool_name` + `args_json` + `rule_source`）重建该提交的规则块，输出到终端。它不进 API、不进事件、不进卡片。且必须重新单独审批。
+  - **`note` 的归属（r3.57 定稿，反转 r3.56 的判断）**：`note` 就是**对外解释通道**——用户与模型都会读到；运维要表达的是“为什么拦”，不是“我怎么想的”。代价随之内移：note 里写主机名、事故号就等于贴到聊天窗口，这条约束落在 `app/config/schema.py` 的字段注释与 `config/README.md`，不靠评审记忆。`grant_pattern` 同理进卡片（“本会话将记住 `bash(git *)`”），因为它正是那次批准的作用域。
+
+- **验证**：`suggested_rule_yaml` 无任何**活性**引用（`grep -rn` 逐文件核过 `service/app`、`service/tests`、`docs/plan.md`、`docs/architecture.md`、`config/**`、`web/src`；余下的命中只有“它已不存在”这句说明，以及本文件 T7.3/T7.4 行的历史记录——历史记录不回写，由 r3.56 行覆盖）；`test_permissions_types.py` 以 `dataclasses.fields()` 钉死 `PermissionResult` 的**字段集**，让"顺手加回来"变成一次显式决定；`test_permissions_engine.py` 那条"suggested_* 恒 None"的用例早已在 T7.4 改成"无 store 时 ask 只提 once"，本片删掉其残余断言。全仓 hermetic **2295 passed**（与 T7.4 收官同数：本片只删字段与断言，不增删用例）；`app/permissions/**` 仍 **100%** 语句覆盖；`make lint` 全绿（含 gen-ts 无漂移——该字段从来不上事件线）。
+
+- **r3.57 核出的活漏（T7.6 的由来）**：把受众规则拿去对代码，`app/tools/dispatcher.py` 的两条拒绝分支（`:471` deny、`:507` ask）都把 `decision.reason` 拼进 `ToolOutcome.content` —— 那是**模型可读文本**，模型又把它说给任意注册用户。而 T7.3 定下的 reason 句式带着 `rule config/permissions.yaml:17` 这段**配置身份**——用户由此知道规则住在哪个文件、第几行（同句的 `pattern 'bash(rm -rf *)'` 与 `note: 递归删除永不执行……` 两段则**该给**：r3.57 定稿把它们定为解释通道，漏的只是文件名与行号）。列侧是干净的：`rule_source`/`permission_effect`/`grant_scope` 只被 `app/db/tool_calls.py` 读写，无任何 router/event 消费，生成的 TS 类型里也没有这些字段——所以这是**一处文本泄漏，不是一次数据暴露**，修在引擎的句式层（T7.6），不改列、不改线格式。
+  - 修的方向（T7.6，待批）：reason 去掉**配置身份**——不再内嵌 `file:line`/`#index` 标签与配置文件名；机制名（"plan 模式不接受写类工具""有一条规则要求批准""bypass 模式放行"）与 `note`、pattern 两段解释文本**保留**——模型靠机制名决定下一步（在 plan 里就该停止尝试写）、靠 note 明白这不是故障。运维证据仍走 `tool_call.rule_source` 列与 CLI。附带：出厂三条 note 里有两条是运维自述（“写成规则是示范语法”、“无目标参数，工具名即可”），note 既然对外就得改写。

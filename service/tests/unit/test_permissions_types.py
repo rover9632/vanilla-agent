@@ -8,6 +8,8 @@ rather than plausible.
 
 from __future__ import annotations
 
+from dataclasses import fields
+
 import pytest
 
 from app.config.merge import Origin
@@ -78,9 +80,21 @@ def test_permission_result_shape_and_freeze() -> None:
         mode=PermissionMode.DEFAULT,
         reason="rule config/permissions.yaml:19 requires approval",
     )
-    # suggested_* are contract fields with no producer until T7.4 / T7.5
+    # The field SET is the claim here (the producers are exercised in
+    # test_permissions_engine / test_permissions_grants): §4's sketch plus
+    # T7.4's `grant_pattern`, minus `suggested_rule_yaml` — T7.5 was cancelled
+    # rather than built, so a re-appearing field is a decision, not a typo
+    # (docs/plan.md §13-D6).
     assert res.suggested_grant is None
-    assert res.suggested_rule_yaml is None
+    assert res.grant_pattern is None
+    assert {f.name for f in fields(res)} == {
+        "decision",
+        "rule",
+        "mode",
+        "reason",
+        "suggested_grant",
+        "grant_pattern",
+    }
     assert res.decision is PermissionEffect.ASK
     with pytest.raises(AttributeError):  # frozen dataclass: FrozenInstanceError
         res.reason = "changed"  # type: ignore[misc]
