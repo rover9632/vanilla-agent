@@ -83,6 +83,27 @@ principal := 精确串 | "前缀*" | "*后缀"     # 至多一个 *，且只能�
 出厂三条规则各示范一种效果：`deny bash(rm -rf *)`、`ask bash(git *)`、
 `allow read_file`（无 principal = 整个工具）。
 
+### 四个模式的行为表（T7.2；合成逻辑 `app/permissions/modes.py`）
+
+一次调用的裁决顺序：**policy 闸 → 规则（operator ∪ 本 mode 的 `mode_presets`，
+一次扁平并集、operator 在前）→ plan 地板 → bypass 降级 → 属性表**。
+
+| mode | 无规则命中时 | 与规则的关系 |
+|---|---|---|
+| `default` | `read_only` → allow；其余 → ask | 规则照常合成 |
+| `plan` | 副作用 kind（`write`/`exec`/`network`）→ **无条件 deny**（地板）；只读 → allow；meta/interactive（`todo_write`/`ask_user` 这类不动 workspace 的）→ allow；`task`（agent）→ deny（plan 不委托，T10.3 接管 mode 继承后重估） | 地板压过 allow 规则——"强制"的字面义；deny/ask 规则对读工具仍生效 |
+| `acceptEdits` | 编辑（`kind=write` 且非 destructive，即 `write_file`/`edit_file`）→ allow；删除/移动/bash/网络 → ask | operator 显式 ask 规则 > 模式预批（规则是更近的操作员意见） |
+| `bypass` | allow（"allow without asking"） | **deny 规则仍硬**——deny 是操作员的"永不"，不是审批建议；ask 规则降级为 allow |
+
+- `policy.disallow_bypass: true` 时 bypass 请求在**三处**各有一道闸：
+  snapshot 跨文件校验（`allowed_modes` 含 bypass 直接拒启动）、thread/def 的
+  `allowed_modes` 成员检查、以及引擎自己的最后一道（`ModePolicyError`）。
+- `mode_presets[<mode>]` 是**给该 mode 追加的规则**（与 operator 规则并集裁决，
+  不是替换），审计标签形如 `config/permissions.yaml:mode_presets[plan]#0`。
+- 已知两处"比 prompt 严/松"的成文读法：plan 连 `bash(ls)` 也 deny（地板看
+  kind 不看命令内容，从严是特性）；acceptEdits 的"pre-approved"只描述无规则
+  缺省（见上表）。
+
 ## 信任边界（§8.7，重要）
 
 `config/` 的写权限 == agent 能力授权。因此：

@@ -36,8 +36,10 @@ tools:
     allowed_domains: []
   # —— 写类工具：已实现（T6.5），初版整体关闭（T1.5 决策）——
   # 开放注册（§8.11）语境下，第一版让 agent 能读、能想、能问，但不能改
-  # workspace 文件。要启用逐工具改 enabled；它们声明了 destructive=True，所以
-  # M7 的权限引擎落地后默认姿态是 ask（permissions.yaml 可逐条放宽）。
+  # workspace 文件。要启用逐工具改 enabled；权限引擎（T7.2）的默认姿态由
+  # read_only=false 决定为 ask（permissions.yaml 可逐条放宽），acceptEdits
+  # 只预批"编辑"（write_file/edit_file），"毁数据"（delete/move）仍 ask——
+  # 这条界线在 app/permissions/modes.py，与 destructive 标记对齐。
   write_file: { enabled: false }
   edit_file: { enabled: false }
   delete_file: { enabled: false }

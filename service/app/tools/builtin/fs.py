@@ -1038,7 +1038,12 @@ FS_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
         WriteFileArgs,
         ToolKind.WRITE,
         handler=write_file,
-        destructive=True,
+        # destructive=False is the T7.2 boundary: `destructive` means
+        # data-destroying (delete/move/bash), while "changes content" is what
+        # kind=write already says. acceptEdits pre-approves exactly this pair
+        # (kind=write ∧ ¬destructive) — MODE_NOTES' "file edits pre-approved;
+        # anything destructive still require approval".
+        destructive=False,
         permission_target=_path_target,
     ),
     ToolSpec.builtin(
@@ -1052,7 +1057,7 @@ FS_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
         EditFileArgs,
         ToolKind.WRITE,
         handler=edit_file,
-        destructive=True,
+        destructive=False,  # an edit, not a destroyer — see write_file's note
         permission_target=_path_target,
     ),
     ToolSpec.builtin(

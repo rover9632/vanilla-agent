@@ -16,7 +16,9 @@
 
 - **2026-12-03 r3.52**：`app/permissions/` 落地 pattern 语法与匹配器：`deny > ask > allow` 效果优先、复合目标（bash 链/`move_file` 两侧）候选拆分、坏语法装载期拒绝；§13.2 遗留的两处 `default_mode` 双写已收口——settings.yaml 只留 `allowed_modes`，默认值单一真相归 permissions.yaml）。
 
-- **当前状态（2026-12-03，M7 开）**：**T7.1 ✅** 下一项 **T7.2**（`permissions/modes.py`：mode preset 与工具属性合成缺省决策）。
+- **2026-12-03 r3.53**：`app/permissions/modes.py` 落地模式合成：policy 闸 → 规则并集（operator ∪ `mode_presets[mode]`，preset 用合成 provenance 标签）→ plan 地板（副作用 kind 无条件 deny）→ bypass 降级（deny 仍硬）→ 属性表；`write_file`/`edit_file` 重归因 `destructive=False`（destructive 从此 = 毁数据），acceptEdits 的"编辑预批"界线改为纯属性表达。见 §2 T7.2 行。
+
+- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**。下一项 **T7.3**（`permissions/engine.py`：ToolGate 接线、`GateDecision.ask`、`PermissionResult` 组装）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M7）
 
@@ -42,3 +44,25 @@
   - **T7.4**：session grant 的 key 用 pattern 原文（`RuleMatch.pattern` 已带着走）。
   - **T12.5**：插件 registrar 若用代码构造 `PermissionRule`，新 field_validator 会在**构造期**抛 `ValidationError`——收集进 issues 再报，不许让坏 pattern 炸穿注册路径。
   - **非目标（成文防复爬）**：bash 拆分不做 quote-aware（做了就是半个 shell；执行边界是沙箱不是匹配器）；`http_fetch` 规则后缀不含 apex 与 allowlist 含 apex 的差异不收敛。
+
+### M7 T7.2：mode preset × 工具属性合成缺省决策
+
+- **任务要求**：`permissions/modes.py` —— `default/plan/acceptEdits/bypass` preset 与 tool 属性合成默认决策；`policy.disallow_bypass` 生效；plan 模式下写类工具强制 deny。验收：单测 mode × tool-kind 决策矩阵；disallow_bypass 时 snapshot 里的 bypass 请求被拒。
+
+- **范围决定（开工前用户选定，四问）**：① **acceptEdits 的"编辑预批 vs 删除移动仍 ask"用改工具属性表达**——`write_file`/`edit_file` 重归因 `destructive=False`（kind 仍 write），`delete_file`/`move_file` 保持 True；模式表从此纯属性驱动（`kind==write ∧ ¬destructive → allow`），不引内置工具名表。可行性核过：`destructive` 此前零运行时消费者（`tool_call` 行只存 `kind`、capabilities 用 `read_only`），语义从此收窄为"毁数据"。备选（内置名单 `{"write_file","edit_file"}`）被否：名字表是比属性更脆的耦合。② **bypass 下 operator deny 仍硬**——deny 是操作员的"永不"（出厂注释原话），bypass 只取消"问"，不撤销"不"；ask 规则降级 allow，但无规则/降级的答案记 `layer=bypass`、命中 allow 规则的仍记 `layer=rule`+ref（审计不洗白 reviewed 规则的出处）。③ **plan 地板压过 allow 规则**（"强制"的字面义：用户选的只读姿态不许被运维宽规则偷偷打破）。④ **地板判定基准 = 副作用 kind（`write`/`exec`/`network`）而非"非 read_only"**——设计走查发现 read_only 基准会把未来的 `exit_plan_mode`（meta，非 read_only）在它自己的模式里焊死退出门；且计划原文"写类工具"与 MODE_NOTES 列举（"write files, run commands…, or fetch"）本就对应三个副作用 kind，当前十工具下两版行为重合。plan 属性表配套：meta/interactive → allow（不动 workspace）、agent → deny（plan 不委托；T10.3 接管子 run mode 继承后重估）。
+
+- **实现口径**：
+  - **合成序即代码序**（`decide()`，模块 docstring 载全表）：输入卫生（kind ∉ 词表、read_only∧destructive 矛盾原语 → raise， modes.py 不收脏输入）→ **1** bypass×disallow_bypass → `ModePolicyError`（引擎端第三道闸：validate()/allowed_modes/_resolve_mode 已各自拦过，本 raise 是"策略说不"必须在被问到的地方也为真）→ **2** 规则并集 `evaluate_rules(rules ++ presets[mode], origins ++ 合成 preset refs)`（扁平一次裁决，operator 在前 → 同效果双命中时 `winner_ref` 归 operator）→ **3** winner==deny → deny（每模式都硬，且**先于地板报告**——deny 规则命中时报规则出处比报地板更有信息量）→ **4** plan×副作用 kind → deny(plan-floor) → **5** bypass → allow（bypass/或保留 allow 规则 layer）→ **6** 规则 winner → **7** 属性表。
+  - **`ModeOutcome{effect, layer, ref, evaluation}`**：`layer ∈ {"rule","plan-floor","bypass","attribute-default"}` 是决策的"谁说的"；`evaluation` 全程随身带——floor/降级不许蒸发规则出处（T7.3 的 reason 要能写"plan 拒了这个写，你的 allow 规则 `…#2` 也命中了"）。不变量 `ref is not None ⟺ layer=="rule"` 在 `__post_init__` 强制（两种违反各有用例）：审计不许指向决策层没有的规则。
+  - **preset provenance 合成标签**：`ConfigSnapshot.rule_origins` 只对齐 `permissions.rules`（T7.1 交下的账），`mode_presets[mode]` 的条目由 `preset_source_label()` 打 `"<file>:mode_presets[<mode>]"` 源 + 列表内 index——与 operator 的 `"file#i"` 命名空间天然不撞，格式本身是测试常量。merge 层真 stamping 仍欠（见交账）。
+  - **modes.py 不 import `app.tools`**（AST 守卫）：kind 以 str 传入、词表重述 + 守卫用例钉 == `ToolKind` 值集（rules.py 的 `MCP_TOOL_PREFIX` 先例）；T7.3 engine 做 `ToolSpec`→原语适配。
+  - **两处"比 prompt 严/松"成文并钉死**（防将来被当 bug 修）：plan 连 `bash(ls)` 也拒（地板读 kind 不读命令内容——MODE_NOTES 说"commands with side effects"，匹配器无从知道，用户自选模式内从严是安全方向）；acceptEdits 的"pre-approved"只描述无规则缺省（operator ask 规则 > 模式属性表）。
+  - **重归因的波及面核完**：`test_tools_fs.py` 属性 pin 拆三组（readers/edits/destroyers，另加"未分类写工具即红"的哨兵）；`config/tools.yaml` 注释里"声明了 destructive=True 所以默认 ask"的依据改为 `read_only=false`；capabilities（`requires_approval=not read_only`）与 dispatcher 审计列不受影响；`progress-history.md:912`（T6.5 "四写全 destructive"）是冻结记录，不改写——重归因叙述只进本条目。
+
+- **验证**：`tests/unit/test_permissions_modes.py` **64 例**——A 矩阵 **4 mode × 10 真实 builtin 属性形状 = 40 格**全断 `(effect, layer)`（属性形状镜像 `BUILTIN_TOOL_SPECS`，另有对账用例防 SHAPES 漂移）；B 规则交互 8 例（deny×allow 冲突、plan 读工具照常合成 ask/allow、floor-over-allow 且 `evaluation.matches` 保留被压的 allow、deny 规则先于 floor 报告、acceptEdits promise-vs-rule、bypass 三态 deny/ask-降级/allow-出处）；C preset 并集 3 例（operator 优先、preset-only 的 `mode_presets[plan]#0` 标签、跨 mode 不漏）+ 标签格式常量；D bypass 拒绝 2 例（直构 policy + `PermissionsConfig.model_validate` 快照形状；snapshot 入口拒绝已由 context 测试覆盖、注明不重复）；E 守卫（AST 不 import app.tools、kind 词表 == `ToolKind`、未知 kind/矛盾原语 raise、`ref⟺layer` 双向）。`app/permissions/**` 四模块 **100% 语句覆盖**（rules 120 + types 44 + modes 56 全绿）。全仓 hermetic `make test` **2222 passed**（+64）；`make lint` 全绿（ruff、pyright 0 error、config-check 0 error、gen-ts 无漂移——本片不动线格式模型）。
+
+- **交下去的账**：
+  - **T7.3**：engine 做 `ToolSpec`→原语适配并调 `decide()`；`PermissionResult` 从 `ModeOutcome` 组装（`reason` 要引 `layer` + 被压规则证据）；`GateDecision.effect` 加 `ask`；dispatcher 接线时注意 `decide` 的两类 raise（`ModePolicyError`/脏原语）都属"引擎坏了"——走 fail-closed 分支，不许转成 allow。
+  - **merge 层 preset Origin stamping**：modes.py 的合成标签是 interim——若将来 local overlay 替换 permissions.yaml，preset 标签的 base source 要随 `source_for()` 指回真正生效文档（现在由调用方传 `presets_source`，接 engine 时从 snapshot 取）。
+  - **M8**：plan 模式 meta/interactive 的 allow 复核（`ask_user`/`todo_write` 真落地时）；**T10.3**：plan 对 `task`(agent kind) 的 deny 在子 run mode 继承落地后重估。
+  - **非目标（成文）**：本片不做 grants（T7.4）、不做 gate 接线（T7.3）；`_PLAN_OK_KINDS`/`_PLAN_FLOOR_KINDS` 是 modes.py 内的模块常量，不外露为配置面。

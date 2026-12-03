@@ -241,5 +241,5 @@ class Event(BaseModel):
 ## 9. HITL 与权限语义（运行面）
 
 - 统一 `interrupt` 机制（权限审批 / `ask_user` / plan 审批 / MCP elicitation 共用）：写库 → `INTERRUPT_RAISED` → 进程内 Future → resolve 唤醒；timeout→expired；崩溃重启后 pending 仍可 resolve。
-- 权限决策效果优先（deny > ask > allow，不看特异性）× mode preset × 工具 `read_only`/`destructive` 属性；`PermissionResult` 携带 `rule_source(file:line)`、`reason`、`suggested_grant(once|session)` 与 `suggested_rule_yaml`（供人工提交评审 —— 系统不自动写配置）。
+- 权限决策合成序（T7.1/T7.2 落地，`app/permissions/`）：**policy 闸（disallow_bypass 的引擎端第三道）→ 规则并集（operator ∪ `mode_presets[mode]`，效果优先 deny > ask > allow、不看特异性）→ plan 地板（副作用 kind 无条件 deny，压过 allow 规则）→ bypass 降级（ask→allow，deny 仍硬）→ 属性表**（read_only→allow；acceptEdits 预批"编辑"= kind=write ∧ ¬destructive；其余 ask）。`PermissionResult` 的组装（`rule_source`、`reason`、`suggested_grant(once|session)`、`suggested_rule_yaml` 供人工提交评审 —— 系统不自动写配置）随 T7.3 engine 落地；模式行为表见 `config/README.md`。
 - `session` 授权存活边界 = 同一 thread 内、进程重启或 reload 即失效（无额外 TTL）。

@@ -959,6 +959,11 @@ def test_specs_are_declared_for_the_six_catalogued_tools() -> None:
 
 
 def test_read_only_tools_are_the_concurrent_ones() -> None:
+    # The T7.2 boundary: edits (write_file/edit_file) are kind=write with
+    # destructive=False — the pair acceptEdits pre-approves; deletes/moves
+    # stay destructive=True and keep asking. Readers are concurrent.
+    edits = {"write_file", "edit_file"}
+    destroyers = {"delete_file", "move_file"}
     for name, spec in SPECS.items():
         if name in READERS:
             assert (spec.kind, spec.read_only, spec.destructive) == (
@@ -968,11 +973,11 @@ def test_read_only_tools_are_the_concurrent_ones() -> None:
             ), name
             assert spec.concurrency_safe, name
         else:
-            assert (spec.kind, spec.read_only, spec.destructive) == (
-                ToolKind.WRITE,
-                False,
-                True,
-            ), name
+            assert spec.kind is ToolKind.WRITE, name
+            assert not spec.read_only, name
+            assert spec.destructive is (name in destroyers), name
+            if name not in edits | destroyers:
+                raise AssertionError(f"unclassified writer {name!r}")
             assert not spec.concurrency_safe, name
 
 

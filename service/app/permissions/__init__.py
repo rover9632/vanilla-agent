@@ -17,8 +17,9 @@ Landing order inside the package:
   per-call :class:`~app.permissions.types.RuleEvaluation`. Pure functions of
   a snapshot; user/thread-invisibility is the precondition for T7.3's
   isolation acceptance.
-* ``modes.py`` (T7.2) — mode presets + tool ``read_only``/``destructive``
-  synthesis for calls no rule answered.
+* :mod:`app.permissions.modes` (T7.2) — mode presets + tool attribute
+  synthesis: what answers a call the rules stayed silent on, plus the plan
+  floor and the ``policy.disallow_bypass`` refusal.
 * ``engine.py`` (T7.3) — the ``ToolGate`` implementation the dispatcher seam
   (``app.tools.dispatcher``, T6.2) already tolerates as ``None``.
 * ``grants.py`` (T7.4) — the in-process session-grant store.
