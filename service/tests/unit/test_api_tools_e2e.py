@@ -488,14 +488,15 @@ async def test_a_refused_call_is_recorded_as_denied_with_its_rule_line(
     acceptance words:
 
     * ``rm -rf`` hits the shipped DENY rule: row ``denied``/``permission_effect
-      = 'deny'`` and rule_source naming the rule's LINE (that is the operator-
-      facing point of file:line — the card says which line said no).
+      = 'deny'`` and ``rule_source`` naming the rule's LINE — the line lives in
+      the column, which no endpoint serves, and never in the model-readable
+      result text (§13-D6, T7.6).
     * ``git status`` hits the shipped ASK rule: same terminal shape (no channel
       until M8) but ``permission_effect = 'ask'`` and the ask rule's line —
       deny-vs-ask stays answerable by column, never by parsing prose.
     """
     h = await served(booted, user, provider)
-    run_id, _thread, _frames = await h.run(
+    run_id, _thread, frames = await h.run(
         call_turn("bash", '{"command": "rm -rf /tmp/x"}', call_id="c0"),
         ScriptedTurn.text("understood"),
     )
@@ -505,13 +506,25 @@ async def test_a_refused_call_is_recorded_as_denied_with_its_rule_line(
     assert denied.started_at is None
     assert "rm -rf" in (denied.error_message or "")
 
-    run_id2, _t2, _f2 = await h.run(
+    # T7.6's boundary, seen through the shipped config rather than a hand-built
+    # snapshot: the refusal text the model reads (and therefore the user's chat
+    # window) explains the rule — pattern and note — and says nothing about
+    # where the rule lives, while the column beside it still does.
+    (denied_text,) = [o["preview"] for o in payloads(frames, "tool_call.failed")]
+    assert "bash(rm -rf *)" in denied_text and "递归删除永不执行" in denied_text
+    for identity in ("config/", "permissions.yaml"):
+        assert identity not in denied_text, denied_text
+
+    run_id2, _t2, frames2 = await h.run(
         call_turn("bash", '{"command": "git status"}', call_id="c1"),
         ScriptedTurn.text("understood"),
     )
     (asked,) = await h.tool_rows(run_id2)
     assert (asked.status, asked.permission_effect) == ("denied", "ask")
     assert asked.rule_source == _shipped_rule_label("bash(git *)")
+    (asked_text,) = [o["preview"] for o in payloads(frames2, "tool_call.failed")]
+    assert "bash(git *)" in asked_text and "git 会改动仓库状态" in asked_text
+    assert "permissions.yaml" not in asked_text
 
 
 # ---------------------------------------------------------------------------

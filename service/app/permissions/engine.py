@@ -32,27 +32,23 @@ that already parsed.
 Grants (T7.4) sit between :meth:`evaluate` and :func:`project`, never inside
 ``modes.decide`` — the mode layer is config-only and grants are process state.
 They downgrade ``ask`` to ``allow`` and nothing else, and the asking rule's
-provenance survives the downgrade (``rule`` still names the line that asked,
-``grant_scope`` records the override: two facts, two columns, §6).
+provenance survives the downgrade (``rule`` still carries which line asked — into
+the audit column, not into the sentence — and ``grant_scope`` records the
+override: two facts, two columns, §6).
 
-Reason grammar (one shape per answering layer; tests pin it, T8.2 renders
-it): the rule layer quotes the authored pattern and note because whoever is
-asking "why was this stopped" deserves the rule's own words, not its file
-name; the mode layers say which mechanism answered ("plan floor", "bypass
-mode", the attribute default) — never hiding behind "a rule denied it"
-when no rule did.
-
-**Audience (T7.6)**: the dispatcher puts this ``reason`` into the tool
-result content the MODEL reads (``app/tools/dispatcher.py:471`` and
-``:507``), and that is intended — an explanation of what stopped the call
-is what makes the model change course instead of retrying. So the
-``note`` (written to be read: it is the operator's sentence about the rule)
-and the pattern stay in the text. What must NOT be in it is the
-configuration's **identity**: ``config/permissions.yaml`` and its line
-number (§13-D6). T7.6 rewrites these sentences to name the mechanism
-without naming the file, keeps ``note``/pattern, and moves the pointer to
-the DB column where it belongs (``tool_call.rule_source``, no endpoint
-reads it).
+Two audiences, one sentence per layer (tests pin both; T8.2 renders them):
+the dispatcher copies ``reason`` into the tool result content the MODEL reads
+(``app/tools/dispatcher.py:471`` deny, ``:507`` ask), so this text is written for
+whoever the call stopped — it says which mechanism answered ("plan floor",
+"bypass mode", the attribute default, a configuration rule) and quotes the rule's
+``pattern`` and ``note``, because "why was this stopped" deserves the rule's own
+words. What it never carries is the configuration's **identity** (§13-D6, T7.6):
+no ``config/permissions.yaml``, no ``file:line``, no ``source#index``. A reader of
+a refusal has no use for a line number in a file they cannot edit, and every
+registered user is a reader of their own refusals — while the pointer itself still
+travels the other way, through :func:`project` into ``tool_call.rule_source``,
+which no endpoint serves. Hiding behind "something denied it" is not allowed
+either: the mechanism is named, just not its address.
 """
 
 from __future__ import annotations
@@ -125,16 +121,21 @@ def _grant_reason(
 ) -> str:
     """The grant layer's own sentence (module docstring: one shape per layer).
 
-    Both shapes name the remembered pattern first, because the question an
-    operator asks of a ``permission_effect='allow'`` row beside an ask-shaped
-    rule is "who let this through" — the answer is the approval, and the rule it
-    answered is the second half of the sentence, not a footnote.
+    Both shapes name the remembered pattern first, because the question asked of
+    a ``permission_effect='allow'`` row beside an ask-shaped rule is "who let
+    this through" — the answer is the approval, and what it answered comes
+    second. The rule's own location is again left out (§13-D6): the grant's
+    pattern is the thing worth naming, and the asking rule's *pattern* is only
+    quoted when it is wider than what was remembered (otherwise the sentence
+    would say the same string twice).
     """
     if match is not None:
-        return (
-            f"session grant {grant.pattern!r} answers rule "
-            f"{match.ref.label}'s ask (pattern {match.pattern!r})"
+        scope = (
+            f" (the rule covers {match.pattern!r})"
+            if match.pattern != grant.pattern
+            else ""
         )
+        return f"session grant {grant.pattern!r} answers this call's ask{scope}"
     return (
         f"session grant {grant.pattern!r} covers this {kind} call in {mode.value} mode"
     )
@@ -148,16 +149,29 @@ def _reason(
     kind: str,
     mode: PermissionMode,
 ) -> str:
-    """One honest sentence per answering layer (module docstring: grammar)."""
+    """One honest sentence per answering layer (module docstring: grammar).
+
+    A rule-layer sentence names the **rule** — its pattern and its ``note`` — and
+    never its **location**: this text is written to be read by the person the
+    call stopped (and by the model, which needs to know a refusal is policy
+    rather than breakage), while ``file:line`` is a pointer for whoever edits the
+    config. Splitting the audiences is §13-D6; the pointer itself still travels,
+    via ``PermissionResult.rule`` → ``GateDecision.rule_source`` → the
+    ``tool_call`` column no endpoint serves.
+    """
     if outcome.layer == "rule" and match is not None:
-        label = match.ref.label
+        note = f"; note: {match.note}" if match.note else ""
         if match.effect is PermissionEffect.DENY:
-            note = f"; note: {match.note}" if match.note else ""
-            return f"rule {label} denies this call (pattern {match.pattern!r}{note})"
+            return (
+                f"a configuration rule denies this call "
+                f"(pattern {match.pattern!r}{note})"
+            )
         if match.effect is PermissionEffect.ASK:
-            note = f"; note: {match.note}" if match.note else ""
-            return f"rule {label} requires approval (pattern {match.pattern!r}{note})"
-        return f"allowed by rule {label}"
+            return (
+                f"a configuration rule requires approval "
+                f"(pattern {match.pattern!r}{note})"
+            )
+        return f"allowed by a configuration rule (pattern {match.pattern!r})"
     if outcome.layer == "plan-floor":
         return (
             f"plan mode refuses {kind} tools; the plan floor outranks allow "

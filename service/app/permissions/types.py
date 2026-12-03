@@ -34,7 +34,8 @@ Deviations from the §4 contract sketch, deliberate and recorded here:
   ``file:line``, the file's name, its schema. The opposite holds for the two
   strings that explain a refusal: the rule's ``note`` and ``grant_pattern`` are
   meant to be READ by the person the decision stopped and by the model, which is
-  why they ride inside ``reason`` (T7.6 removes the identifiers, keeps these).
+  why they ride inside ``reason`` (T7.6 took the identifiers out and kept
+  these).
 * ``PermissionRuleRef`` carries ``file:line`` when the loader marked the
   operator permissions document (T7.3), falling back to ``source#index`` for
   line-less provenance (plugin rules, ``mode_presets`` entries). The sketch's

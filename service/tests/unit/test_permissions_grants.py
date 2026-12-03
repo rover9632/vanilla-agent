@@ -589,10 +589,10 @@ def test_rule_ask_with_a_live_grant_becomes_allow() -> None:
     # The asking rule survives the downgrade: `rule_source` says what asked,
     # `grant_scope` says who answered (§6 — two facts, two columns).
     assert result.rule is not None and result.rule.label == "config/permissions.yaml:10"
-    assert result.reason == (
-        "session grant 'bash(git *)' answers rule config/permissions.yaml:10's ask "
-        "(pattern 'bash(git *)')"
-    )
+    assert result.reason == "session grant 'bash(git *)' answers this call's ask"
+    assert (
+        "permissions.yaml" not in result.reason
+    )  # §13-D6: address stays in the column
 
 
 def test_mode_default_ask_with_a_live_grant_becomes_allow() -> None:
@@ -617,6 +617,29 @@ def test_project_reports_the_session_scope() -> None:
     decision = project(engine.evaluate(ctx(), BASH, {"path": "rm -rf /"}))
     assert decision.effect == "allow"
     assert decision.grant_scope == "session"
+
+
+def test_grant_sentence_names_the_wider_rule_only_when_it_differs() -> None:
+    """A narrow grant answering a wide ask: the rule's own pattern is the extra
+    fact worth saying. When they are equal (the usual case, since the engine
+    offers the rule's pattern) the sentence says the string once."""
+    grants = store()
+    grants.grant(
+        user_id=USER_A, thread_id="thread-1", pattern="bash(ls)", generation=GEN
+    )
+    engine = engine_with(grants, rules=[{"effect": "ask", "pattern": "bash"}])
+    result = engine.evaluate(ctx(), BASH, {"path": "ls"})
+    assert result.decision is PermissionEffect.ALLOW
+    assert result.reason == (
+        "session grant 'bash(ls)' answers this call's ask (the rule covers 'bash')"
+    )
+
+    same = store()
+    same.grant(user_id=USER_A, thread_id="thread-1", pattern="bash", generation=GEN)
+    plain = engine_with(same, rules=[{"effect": "ask", "pattern": "bash"}])
+    assert plain.evaluate(ctx(), BASH, {"path": "ls"}).reason == (
+        "session grant 'bash' answers this call's ask"
+    )
 
 
 def test_grant_never_outranks_a_deny_rule() -> None:

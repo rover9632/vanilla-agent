@@ -26,7 +26,9 @@
 
 - **2026-12-03 r3.57**：**受众规则明确（§13-D6 重写）**——① **受众边界只挡配置身份**——`rule_source` 的 `file:line`/`#index` 标签、配置文件名、schema 与 YAML 形状不进 prompt_json、不进事件、不进模型可读 tool result；而规则 `note` 与 `grant_pattern` 是**解释通道**，明确要显示给用户并回灌给模型（note 从此按对外文案写，内部信息写 YAML 注释）；② 用户侧只有 `once` / `session` / 拒绝三种结局，**既无 `always`，也没有任何“替代方案”的指向**（改配置是产品外的运维动作）。核出一条 **T7.3 起就存在的活漏**：`app/tools/dispatcher.py` 把 `GateDecision.reason` 原样拼进 tool result content，而 reason 句式内嵌 `file:line` + pattern + `note` 原文 ⇒ 每条 deny/ask 都把配置出处与运维注记喂进了模型上下文。列本身干净（无端点/事件读、TS 无字段）。据此**新增 T7.6（reason 去标识符）**，§9 分母 81→82（与 T7.5 取消相抵）。
 
-- **当前状态（2026-12-03，M7 待收）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**、**T7.4 ✅**、**T7.5 ➖ 取消（§13-D6）**、**T7.6 ⬜**（受众收口，§13-D6 逼出的修复）。下一项 **T7.6**，M7 随其收官；再后 T8.1。
+- **2026-12-03 r3.58**：**T7.6 ✅，M7 收官**。`_reason`/`_grant_reason` 的句式去掉**配置身份**（`config/permissions.yaml`、`file:line`、`source#index`），保留机制名 + 规则 `note` + pattern（§13-D6 的解释通道）；`PermissionResult.rule` → `GateDecision.rule_source` → `tool_call` 列的指针链一字未动。附带把出厂两条运维自述口吻的 note 改成对外文案（行数不变，规则行号未移）。§9 计数 49/82，下一项 T8.1。见 §2 T7.6 行。
+
+- **当前状态（2026-12-03，M7 收官）**：**T7.1-T7.4 ✅**、**T7.5 ➖ 取消（§13-D6）**、**T7.6 ✅**。下一项 **T8.1**（`hitl/`：`interrupt` 表 + `raise_interrupt` + resolve + timeout→expired）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M7）
 
@@ -144,3 +146,21 @@
 
 - **r3.57 核出的活漏（T7.6 的由来）**：把受众规则拿去对代码，`app/tools/dispatcher.py` 的两条拒绝分支（`:471` deny、`:507` ask）都把 `decision.reason` 拼进 `ToolOutcome.content` —— 那是**模型可读文本**，模型又把它说给任意注册用户。而 T7.3 定下的 reason 句式带着 `rule config/permissions.yaml:17` 这段**配置身份**——用户由此知道规则住在哪个文件、第几行（同句的 `pattern 'bash(rm -rf *)'` 与 `note: 递归删除永不执行……` 两段则**该给**：r3.57 定稿把它们定为解释通道，漏的只是文件名与行号）。列侧是干净的：`rule_source`/`permission_effect`/`grant_scope` 只被 `app/db/tool_calls.py` 读写，无任何 router/event 消费，生成的 TS 类型里也没有这些字段——所以这是**一处文本泄漏，不是一次数据暴露**，修在引擎的句式层（T7.6），不改列、不改线格式。
   - 修的方向（T7.6，待批）：reason 去掉**配置身份**——不再内嵌 `file:line`/`#index` 标签与配置文件名；机制名（"plan 模式不接受写类工具""有一条规则要求批准""bypass 模式放行"）与 `note`、pattern 两段解释文本**保留**——模型靠机制名决定下一步（在 plan 里就该停止尝试写）、靠 note 明白这不是故障。运维证据仍走 `tool_call.rule_source` 列与 CLI。附带：出厂三条 note 里有两条是运维自述（“写成规则是示范语法”、“无目标参数，工具名即可”），note 既然对外就得改写。
+
+### M7 T7.6：引擎文本去掉配置身份（note 与 pattern 留作解释通道）
+
+- **任务要求**：§9 T7.6 行——`_reason` 与 `_grant_reason` 不再内嵌 `file:line`/`file#index` 标签与配置文件名；规则 `note` 与 pattern **保留**（它们就是写给被拦下的人看的）；机制名保留。验收：出厂配置下触发 deny 与 ask，模型可见文本不含 `permissions.yaml` 与行号标签，但含 note 子串与 pattern 字面量；`rule_source` 列仍完整。
+
+- **实现口径**：
+  - **一句规则话同时服务两个读者，靠的是"说什么"而不是"给几份"**：`reason` 进模型与聊天窗口（dispatcher 的 deny/ask 分支直接拼进 tool result content），`rule_source` 进 DB 列（无端点读）。所以句式改成"机制 + 规则自身内容"——`a configuration rule denies this call (pattern 'bash(rm -rf *)'; note: 递归删除永不执行……)`、`a configuration rule requires approval (…)`、`allowed by a configuration rule (pattern 'read_file')`——地址整段撤出，而**同一 result 里的 `rule.label` 一字未改**。刻意不做"两份文本"（`reason` + `operator_reason`）：那会让 DB 列、日志、卡片各挑一份，迟早分叉；地址本来就有一列专门住。
+  - **allow 句也补上了 pattern**：旧句 `allowed by rule <label>` 去掉标签后就什么都不剩，而 allow 的出处对运维仍然有意义——`rule_source` 列 + 这句里的 pattern 两处同源，读谁都是同一条规则。
+  - **grant 句去掉重复**：旧句同时报 `grant.pattern` 与规则 `label` + 规则 pattern，其中规则 pattern 与记住的串**通常相等**（引擎只在它真覆盖本次调用时才 offer 它），于是句子里同一串出现两次。现在只在**规则范围比记住的宽**时补一句 ` (the rule covers 'bash')`——差异才是信息。
+  - **`note` 的语义反转随本片落地**：r3.57 定 note 为对外解释文案，于是出厂两条自述型 note 不合格（`写成规则是示范语法`、`无目标参数，工具名即可` 是在跟配置文件说话，不是跟被拦下的人说话），改成 `git 会改动仓库状态，运行前先确认；批准只覆盖本次调用或本会话` 与 `只读工具直接放行，不需要你批准`。约束本身写在三处：`app/config/schema.py` 的 `note` 字段注释、`config/README.md` 的权限行、`permissions.yaml` 的示例注释——主机名/事故号写 YAML 注释，不写 note。**改 note 时保持行数不变**：`rule_source` 的 `:17` 来自 loader 的 compose 行号，加行会让出厂规则标签整体下移（本文件的 e2e 用现扫派生，不受影响；运维的肌肉记忆受影响）。
+  - **守卫是表驱动 + 正负双向**：8 个句式（规则 deny/ask/allow、plan 地板、plan 属性 allow、default ask、bypass、acceptEdits）各自断言"该出现的解释内容在"与 `config/`、`permissions.yaml`、`:22`、`#0` 不在。只有负向断言是不够的——把 `reason` 删成空串也能过，所以每形都钉一个 `expected` 子串。
+
+- **验证**：`test_permissions_engine.py` 新增 8 形参数化守卫 + 两处原有钉测改写（allow/ask 的新句；ask 那例同时断言 `result.rule.label == config/permissions.yaml:19` 仍在——一个用例里逼出"列有地址、句子没地址"这组对偶，正是 §13-D6 的最小可执行形态）；`test_permissions_grants.py` 的 grant 句改新文案并加 `permissions.yaml not in reason`，另补一例钉住“窄 grant 答宽 ask 才补 (the rule covers 'bash')、两者相等就不重复”的形状；`test_api_tools_e2e.py` 在**出厂配置**的 deny/ask 两用例上取 `tool_call.failed` 的 `preview`，断言含 pattern 与 note 子串、不含 `permissions.yaml`，而 `rule_source` 列仍等于现扫派生的 `_shipped_rule_label(...)`。全仓 hermetic **2304 passed**（+9）；`app/permissions/**` 仍 **100%** 语句覆盖；`make lint` 全绿（ruff、pyright 0 error、config-check 0 error、gen-ts 无漂移——句式改动不上线格式）。
+- **交下去的账**：
+  - **T8.2**：审批卡渲染 `note` + `grant_pattern` + once/session 三档，**不渲染 `rule_source`**（§13-D6）；resolve 只能落引擎记录的 `grant_pattern`，generation 取该 run 的 `snapshot.version`。
+  - **trace 视图若要让用户看到出处**：那是 §13-D6 的开口，得先定 visibility 并单独批（§6 的三列说明已记此点）。
+  - **note 若要分内/外两份**：新增显式 authorable 字段（例如"内部注记"另立一名），属 §13 级配置语言变更，本片不做也不预建。
+  - **M8 开工时的口径**：M7 收官，`progress.md` 的 M7 整节将在 M8 开启时移入 `progress-history.md`（维护规则第 3 条）。

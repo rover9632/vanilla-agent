@@ -18,7 +18,7 @@ rules:
     note: 递归删除永不执行——这不是"要不要审批"的问题
   - effect: ask
     pattern: "bash(git *)"
-    note: 最常见的 shell 操作也要确认；ask 是 bash 的默认，写成规则是示范语法
+    note: git 会改动仓库状态，运行前先确认；批准只覆盖本次调用或本会话
   - effect: allow
     pattern: read_file
-    note: 只读工具直通（无目标参数，工具名即可）
+    note: 只读工具直接放行，不需要你批准

@@ -78,7 +78,7 @@ def test_permission_result_shape_and_freeze() -> None:
         decision=PermissionEffect.ASK,
         rule=PermissionRuleRef("config/permissions.yaml", 1, line=19),
         mode=PermissionMode.DEFAULT,
-        reason="rule config/permissions.yaml:19 requires approval",
+        reason="a configuration rule requires approval (pattern 'bash')",
     )
     # The field SET is the claim here (the producers are exercised in
     # test_permissions_engine / test_permissions_grants): §4's sketch plus

@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**48 / 82 TODO 完成**（r3.57；T7.5 取消与 T7.6 补入相抵，分母仍 82）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 待收**：T7.1-T7.4 ✅、T7.5 ➖、**T7.6 ⬜**（引擎文本分受众——§13-D6 逼出的活漏修复）。**下一项：T7.6**。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。**受众边界（§13-D6）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；**只挡配置身份**（`rule_source` 的 file:line、文件名、schema、YAML 形状），规则 `note` 与 `grant_pattern` 则是给用户与模型读的解释文本。
+> 当前进度：**49 / 82 TODO 完成**（r3.58）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 收官**（T7.1-T7.4 ✅、T7.5 ➖ 取消见 §13-D6、T7.6 ✅）。**下一项：T8.1**（`hitl/`：`interrupt` 表 + `raise_interrupt` + resolve + timeout→expired）。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。**受众边界（§13-D6，T7.6 已落）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；`reason` 只说机制 + `note` + pattern，配置文件名与行号只住 `tool_call.rule_source` 列。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -500,8 +500,8 @@ ToolDispatcher = 每 run 一个，实现 ToolRunner（接缝 `ToolOutcome`/`Tool
 #   suggested_grant + T7.4 新增的 grant_pattern 由 SessionGrantStore 填充，
 #   __post_init__ 钉住三字段的一致性；suggested_rule_yaml 已随 T7.5 取消而删字段。
 #   受众（§13-D6）：reason 会经 GateDecision 进 tool result content（模型可读），这
-#   是故意的——note 与 pattern 就是写给被拦下的人看的；T7.6 只去掉**配置身份**
-#   （`file:line`、`#index`、文件名），出处指针留在 tool_call.rule_source 列。
+#   是故意的——note 与 pattern 就是写给被拦下的人看的；T7.6 已去掉**配置身份**
+#   （`file:line`、`#index`、文件名），出处指针只留在 tool_call.rule_source 列。
 class PermissionResult:               # frozen dataclass
     decision: PermissionEffect
     rule: PermissionRuleRef | None   # 指向 config 文件 + 行/序号，不指向 DB 行
@@ -769,14 +769,14 @@ SSE 细节：
 | T7.3 | `permissions/engine.py`：以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call`。**落地**：`suggested_rule_yaml` 字段随 T7.5 取消而移除（§13-D6），余下按原要求落地 | 集成：allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致，跨 thread 不串） | ✅ |
 | T7.4 | `permissions/grants.py`：进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点**。**落地见 `progress.md` §2**：存活期实现为快照 `version` 进 key（无计时器、无 reload 钩子）；只降级 `ask`，deny/plan 地板不可翻越；`PermissionResult` 新增 `grant_pattern` | 单测：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单） | ✅ |
 | T7.5 | ~~`suggested_rule_yaml` 生成：把“我刚想允许 `bash(git *)`”渲染成可提交到 `config/permissions.yaml` 的片段（含 note 字段），仅作为文本回给前端~~ **取消（§13-D6）**：它预设了“用户要的是永久化的入口”，而用户侧没有改配置的权力，也不该被指向那里——那条动作住在产品外（文件 + `kill -HUP`）。且 T7.4 之后“该允许什么”已由 `grant_pattern` 结论化，生成器只剩 3 行 YAML 模板，而模板本身会把配置文件路径、schema 与 operator `note` 原文送进注册用户可见面与模型上下文（§7 判例） | ~~单测：生成片段可被 `loader` 解析回等价规则~~（grammar 可解析这半由 T7.4 的 `grantable_pattern`/`covers` 用例承担：生成即经 `parse_pattern`，拼不出就不 offer） | ➖ |
-| T7.6 | **引擎文本去掉配置身份**（§13-D6 逼出的修复，**T7.3 起就在漏**）：`_reason` 与 `_grant_reason` 的句式不再内嵌 `file:line` / `file#index` 标签与配置文件名；**规则 `note` 与 pattern 保留**（它们是写给被拦下的人看的解释），机制名保留（plan 地板 / bypass / 属性表 / 有条规则要求批准）——模型靠机制名决定下一步、靠 note 明白这不是故障。附带把出厂 `permissions.yaml` 三条 note 改成对外可读措辞（现两条是运维自述：“写成规则是示范语法”、“无目标参数，工具名即可”）。`schema.py` 的 `note` 字段补注其受众。出处指针不变：`tool_call.rule_source` + `error_message` + 诊断 CLI | 出厂配置下触发 deny 与 ask，`ToolOutcome.content` 不含 `permissions.yaml`、不含 `:17`/`#0` 之类标签，但**含** note 子串与 pattern 字面量；`rule_source` 列仍完整；`reason` 钉测逐层重写 | ⬜ |
+| T7.6 | **引擎文本去掉配置身份**（§13-D6 逼出的修复，T7.3-T7.5 期间在漏）：`_reason` 与 `_grant_reason` 不再内嵌 `file:line` / `file#index` 标签与配置文件名；**规则 `note` 与 pattern 保留**（解释通道），机制名保留（plan 地板 / bypass / 属性表 / 有条规则要求批准）。**落地**：句式改为“a configuration rule denies this call (pattern '…'; note: …)” / “session grant '…' answers this call's ask”；grant 句不再重复规则 pattern（仅当规则范围比记住的宽时补一句）；`PermissionResult.rule` → `GateDecision.rule_source` → DB 列的指针链不变（无端点读）。附带把出厂两条运维自述 note 改成对外文案 | 逐句式表驱动（8 形 × 正向 `expected` + 反向 `config/`、`permissions.yaml`、`:22`、`#0` 不得出现）；e2e 用**出厂配置**验 deny 与 ask 的 `tool_call.failed.preview`：含 pattern 与 note 子串、不含 `permissions.yaml`，而 `rule_source` 列仍是真 `file:line` | ✅ |
 
 ### M8 中断与 human-in-the-loop
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧 | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ⬜ |
-| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
+| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 已收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
 | T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
 | T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + 规则 `note` + **once / session 两档**（附“本会话将记住 `bash(git *)`”一行，即 `grant_pattern`）+ 取消按钮）、待办角标、重连后恢复 pending。**卡片不含配置身份**：无 `rule_source`、无文件名、无 YAML、无“去改配置”提示，也不提供复制按钮（§13-D6：用户侧只有这三档结局，没有永久档，也没有指向运维面的替代方案） | 手动验证 + vitest（store 状态迁移） | ⬜ |

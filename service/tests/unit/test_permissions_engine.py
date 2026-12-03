@@ -136,7 +136,7 @@ WRITER = spec("write_file", ToolKind.WRITE, destructive=False)
 # ---------------------------------------------------------------------------
 
 
-async def test_allow_by_rule_carries_line_label_and_reason() -> None:
+async def test_allow_by_rule_reports_the_rule_but_not_its_address() -> None:
     engine = PermissionEngine(
         snapshot=snapshot(
             rules=[{"effect": "allow", "pattern": "read_file"}], lines=[22]
@@ -146,7 +146,7 @@ async def test_allow_by_rule_carries_line_label_and_reason() -> None:
     result = engine.evaluate(ctx(), READER, {"path": "notes/a.txt"})
     assert result.decision.value == "allow"
     assert result.rule is not None and result.rule.label == "config/permissions.yaml:22"
-    assert result.reason == "allowed by rule config/permissions.yaml:22"
+    assert result.reason == "allowed by a configuration rule (pattern 'read_file')"
     decision = await engine.decide(ctx(), READER, {"path": "notes/a.txt"})
     assert decision == GateDecision(
         effect="allow",
@@ -192,7 +192,72 @@ async def test_deny_by_rule_quotes_pattern_and_note() -> None:
     assert "note: 递归删除永不执行" in result.reason
 
 
-async def test_ask_by_rule_quotes_the_line() -> None:
+@pytest.mark.parametrize(
+    ("rules", "mode", "tool", "args", "expected"),
+    [
+        (
+            [{"effect": "deny", "pattern": "bash(rm -rf *)", "note": "永不执行"}],
+            PermissionMode.DEFAULT,
+            "bash",
+            {"path": "rm -rf /"},
+            "note: 永不执行",
+        ),
+        (
+            [{"effect": "ask", "pattern": "bash(git *)"}],
+            PermissionMode.DEFAULT,
+            "bash",
+            {"path": "git status"},
+            "pattern 'bash(git *)'",
+        ),
+        (
+            [{"effect": "allow", "pattern": "read_file"}],
+            PermissionMode.DEFAULT,
+            "read_file",
+            {"path": "a"},
+            "pattern 'read_file'",
+        ),
+        ([], PermissionMode.PLAN, "write_file", {"path": "a"}, "plan mode refuses"),
+        ([], PermissionMode.PLAN, "todo_write", {}, "planning-safe in plan mode"),
+        ([], PermissionMode.DEFAULT, "bash", {"path": "ls"}, "requires approval"),
+        ([], PermissionMode.BYPASS, "bash", {"path": "ls"}, "bypass mode"),
+        ([], PermissionMode.ACCEPT_EDITS, "write_file", {"path": "a"}, "pre-approved"),
+    ],
+)
+def test_no_reason_shape_leaks_the_configuration_identity(
+    rules: list[dict[str, Any]],
+    mode: PermissionMode,
+    tool: str,
+    args: dict[str, Any],
+    expected: str,
+) -> None:
+    """Every layer's sentence, checked against the §13-D6 boundary.
+
+    The reason text is model-readable (the dispatcher copies it into the tool
+    result), so it may name a mechanism, a pattern and a note, and may never name
+    the file or a position in it — while the same call's ``rule.label`` still
+    carries ``file:line`` for the audit column. The positive half (``expected``)
+    is here because a fix that only deletes words would pass a negative test.
+    """
+    specs = {
+        "bash": BASH,
+        "read_file": READER,
+        "write_file": WRITER,
+        "todo_write": spec("todo_write", ToolKind.META, target=lambda _a: None),
+    }
+    engine = PermissionEngine(
+        snapshot=snapshot(rules=rules, lines=[22] if rules else None),
+        mode=mode,
+    )
+    result = engine.evaluate(ctx(), specs[tool], args)
+    reason = result.reason
+    assert expected in reason, reason
+    for leak in ("config/", "permissions.yaml", ":22", "#0"):
+        assert leak not in reason, f"{leak!r} in {reason!r}"
+    if result.rule is not None:
+        assert "permissions.yaml" in result.rule.label  # the column keeps it
+
+
+async def test_ask_by_rule_quotes_pattern_and_note_never_the_line() -> None:
     engine = PermissionEngine(
         snapshot=snapshot(
             rules=[{"effect": "ask", "pattern": "bash(git *)"}], lines=[19]
@@ -201,8 +266,14 @@ async def test_ask_by_rule_quotes_the_line() -> None:
     )
     result = engine.evaluate(ctx(), BASH, {"path": "git status"})
     assert result.decision.value == "ask"
+    # the pointer still exists for the audit column (T7.3), and the
+    # sentence still explains the rule (T7.6) — those are now different
+    # audiences, and this pair is the whole §13-D6 split in one test.
     assert result.rule is not None and result.rule.label == "config/permissions.yaml:19"
-    assert "requires approval" in result.reason
+    assert result.reason == (
+        "a configuration rule requires approval (pattern 'bash(git *)')"
+    )
+    assert "permissions.yaml" not in result.reason
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +305,7 @@ async def test_bypass_downgrades_silence_and_keeps_rule_provenance() -> None:
     # a real allow rule still reports itself under bypass
     ruled = engine.evaluate(ctx(), READER, {"path": "a"})
     assert ruled.rule is not None and ruled.rule.label == "config/permissions.yaml:22"
-    assert ruled.reason == "allowed by rule config/permissions.yaml:22"
+    assert ruled.reason == "allowed by a configuration rule (pattern 'read_file')"
 
 
 async def test_bypass_denies_hard() -> None:
