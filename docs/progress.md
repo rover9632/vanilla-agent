@@ -20,7 +20,9 @@
 
 - **2026-12-03 r3.54**：`app/permissions/engine.py` 落地并**接进生产**——`PermissionEngine` 实现 dispatcher 的 `ToolGate`，每条 run 由快照+线程模式构造注入；`GateDecision.effect` 加 `ask`（M8 前终局拒绝，行 `denied` + `permission_effect='ask'`，不加新线格式码）；loader 新增 permissions 文档的 `yaml.compose` 行号定位 → `Origin.line` → `rule_source` 真 `file:line`（无行号来源退 `#index`）；`PermissionResult` 落 types.py（frozen dataclass，suggested_* 恒 None 待 T7.4/T7.5）。见 §2 T7.3 行。
 
-- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**。下一项 **T7.4**（`permissions/grants.py`：进程内 `SessionGrantStore`，key=user+thread+pattern，命中即免询问）。
+- **2026-12-03 r3.55**：`app/permissions/grants.py` 落地进程内 session grant 并接进 gate：key = `(user, thread, pattern)` 且**快照代次进 key**（无 TTL 计时器、无 reload 钩子），命中只降级 `ask`——deny 与 plan 地板不可翻越；`PermissionResult` 新增 `grant_pattern`（§4 字段集的一处成文偏离），`Runtime` 持一份 store 但**写入口仍为 0**（唯一写入者是 T8.2 的 resolve）。见 §2 T7.4 行。
+
+- **当前状态（2026-12-03，M7 进行中）**：**T7.1 ✅**、**T7.2 ✅**、**T7.3 ✅**、**T7.4 ✅**。下一项 **T7.5**（`suggested_rule_yaml` 生成：一次 ask → 可提交进 `config/permissions.yaml` 的片段，仅作文本回前端）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M7）
 
@@ -94,3 +96,26 @@
   - **merge 层 preset Origin 真 stamping**：仍欠——modes 用合成标签，engine 经 `snapshot.source_for("permissions.yaml")` 传 base source；若 local 替换了 permissions.yaml，preset 标签前缀当前用 `source_for` 的结果（已 winner-aware），但 preset 内部**条目行号**没有（只 operator rules 打了 marks）。需要时扩展 compose 到 `mode_presets`。
   - **非目标（成文）**：`http_fetch` 的域名 allowlist 与规则后缀两套语法不收敛（T7.1 已记）；plugin 贡献规则的行号（T12.5 再说）；把 `rule_source` 变成可点链接的前端呈现属 M8/M13 的 trace 视图。
 
+
+### M7 T7.4：进程内 SessionGrantStore + 命中降级 ask→allow（接进生产）
+
+- **任务要求**：`permissions/grants.py`——进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点**。验收：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单）。
+
+- **范围决定（开工前用户选定，三问）**：① **pattern 为键，且 `PermissionResult` 新增 `grant_pattern`**（§4 字段集的第四处成文偏离，与 T7.1 的三处同性质）：store 只存调用方交来的 pattern、匹配复用 `rules.py` 的语法与 allow 语义（两套匹配器迟早分叉，而分叉的度量是"放进来了什么"）；引擎把"将被记住的那条 pattern"随决策一并交出，T8.2 的卡片因此能原样显示记住的正是这一条。放弃的方案：守 §4 字段集、由 T8.2 自己从 tool/target 拼 pattern（= 第二套作用域语言，与引擎那条迟早不一致）。② **suggested 档位按"能不能变窄"分**：ask 且存在可表达的窄 scope → `session` + `grant_pattern`；否则 → `once`（对无 target 的工具提 session，实际等于"整工具本线程放行"）；deny / plan 地板 → 恒 `None`。放弃的方案：ask 一律 `session`（把作用域判断整体推给 UI，宽窄就没人负责了）。③ **本片接进生产装配**（沿 T7.3 的"先落闸"姿态）：`build_runtime` 建一份 store → `Runtime.grants` + 注入 `RunAssembler` → 每条 run 的引擎共享；写入口留给 T8.2 的 resolve。放弃的方案：只落 store 与引擎读侧、把装配推到 T8.2——那"重启/reload 后失效"就没有真实生命周期可依，只能靠单元构造的 store 自证。
+
+- **实现口径**：
+  - **存活边界做成 key，不做计时器也不做 reload 钩子**：`generation = snapshot.version` 是 grant 身份的第四段，新代次的 run **结构上**匹配不到旧授权（§13-D4 的"重启或 reload 即失效"），且查不到就顺手清（`_pruned`：被清空的 thread 连 dict 一起回收，未知 thread 的查询不分配任何条目——一次 lookup 不能是长大这条路）。为何不用 `reloader.add_after_reload` 回调（`RateLimiter.reset` 的先例）：在飞的 run 按不变量 #6 保留出生快照，钩子改的是"当前代次"，而判定要比较的是"**这条 run 的**代次"——回调既不充分也不必要。为何 `grant()` 的 generation 必须取**该 ask 所属 run 的** version 而非 store 当前代次：ask 与点确认之间若发生 reload，那份批准是在旧配置下给的，盖到新代次上正是 D4 要关掉的漏。
+  - **只降级 ask，且把这条钉成构造不变量**：deny（operator 规则 / plan 地板）路径根本不进 grant 分支；`PermissionResult.__post_init__` 再挡一层——`deny + grant_pattern` 抛错、`suggested_grant` 非 None 而 decision 不是 ask 抛错、提 `session` 却不带 `grant_pattern` 抛错（"让用户批准一个他看不见的 scope"是 T8.2 最容易犯的形态）。风格与 `ModeOutcome` 的 `ref`/`layer` 对偶同处一个包。
+  - **覆盖 = 单条 pattern 全覆盖，不做并集**：`rule_matches(parsed, tool, "allow", candidates)`——复合目标（bash 链、`move_file` 两侧）里两条 grant 各盖一段**不算**覆盖，因为规则层从不 union allow（T7.1）；bare-name pattern 按工具名命中一切（含无 target 调用），是语法允许的最宽形状。同 thread 多条都能覆盖时报**最早授予**那条：结论相同，引入"最窄优先"等于把 ADR-009 丢掉的特异性序请回来。
+  - **`grantable_pattern` 的三处返回 None**（引擎据此改提 `once`）：无 target（否则记住的是整个工具）、目标会拆成多候选（精确串匹配不到任何候选 = 记了个永不响的 grant）、语法写不出（中间星如 glob 的 `**/*.py`、裸 `*`、超 512 字符）。**不转义、不截断、不规整**：grammar 无转义字符是 T7.1 换取可评审性的决定，篡改目标等于记住另一条调用。另有 `covers()` 守"规则自带 pattern"那一支——ask 规则按**任一**候选开火，其 pattern 未必覆盖整条链，故 offer 前先查覆盖性，不覆盖就退 `once`（否则用户批了还被同一条命令再问一遍，读起来像批准被吞）。
+  - **store 是机制，engine 是政策**：写侧只保证 grammar 合法（坏 pattern 在写入处抛 `PatternSyntaxError`，不留"存了但永不命中"的死条目）+ 身份段非空（空串会在 key 上跨 principal 相撞），"哪个 ask 可降级、哪个 pattern 可 offer"全在引擎。有界两处（thread 1024 × 每 thread 32 pattern，LRU 逐出）：照 `RateLimiter`/`ShellSessions` 的口径——开放注册下无界字典是带登录端点的内存泄漏，而淘汰的代价是再问一次，方向安全。
+  - **接线与投影**：`RunAssembler(grants=…)` 缺省自建（装配脚本/测试不传也有 store，"grants 存在但没人记得"不是谁会选的姿态），main 建的那份放 `Runtime.grants` 是因为 T8.2 的 resolve 必须写**同一个对象**（一进程一内存，ADR-014；字段先于写入口存在正是为了"没有第二个把手"）。`project()` 只在 `result.granted`（ask 被记住的 pattern 答了）时写 `grant_scope='session'`，**不投影 `'once'`**——一次性批准不是闸做过的决定，闸报 once 等于宣称知道它不知道的事。降级行仍留 `rule_source` 指向那条 ask 规则：`permission_effect`(allow) / `rule_source`(谁问的) / `grant_scope`(谁放的) 三个事实三列，§6 零迁移。reason 新增 grant 层两句式（有 ask 规则时同时报规则标签，无规则时报 mode），T7.3 的既有句式未动。
+  - **自批防线（已写进 §9 的 T8.2 行，不在这里实现）**：resolve 只能落引擎为该 interrupt 记录的那条 `grant_pattern`——接受客户端自带 pattern 就等于把"允许这一条"点成"允许整个工具"（§8 风险表"权限自批"）。`SessionGrantStore.grant()` 是机制不是政策，这句约束必须住在调用方，所以它同时出现在 grants.py 的模块 docstring 与 §9 的验收文字里。
+
+- **验证**：`tests/unit/test_permissions_grants.py` **39 例**，四节：① store 机制（精确/前缀/bare-name/mcp 命名空间各自的覆盖与不覆盖、复合目标不 union、跨 user 与跨 thread 隔离、代次失效**并顺手 prune**、重授不叠加、坏 grammar 写不入、空身份段两处都拒、thread 与 pattern 双界、最早覆盖者被报、miss 不分配、`forget_thread`/`clear`、记录无时间戳字段）；② `grantable_pattern` 的能拼与三处不能拼（含 glob 的中间星、`bash(echo $(date))` 的"括号是文本"）；③ 引擎（规则 ask 命中降级 + reason 逐字 + `rule_source` 保留、mode 默认 ask 命中降级、`project` 报 `grant_scope='session'`、**deny 规则与 plan 地板翻越不动**、有窄 scope 才提 session / 无则提 once / 无 store 只提 once、grant 不跨 thread 与 user、代次不符则仍 ask、不需 grant 的 allow 不携 grant 字段、`covers()` 本体）；④ 结构守卫（`grants.py` 只 import `app.permissions.rules` 且不 import 任何持久化/IO stdlib——"不落库"是依赖事实；HTTP 写端点集合 pin 成闭集且路径含 grant/permission/rule/policy/approve 者必须为空——"不提供写规则端点"从此是可执行断言，加一条写路由要在 diff 里显式改这张表）。`app/permissions/**` 四模块 **100%** 语句覆盖。连带改写：`test_permissions_engine.py` 的 `suggested_* 恒 None` 例改成"无 store 时 ask 提 once 且不携 pattern"（生产者已到位），隔离例的 docstring 改口径（ctx 从此可读**一处**：grant 查；规则层仍身份无关），`ctx()` 注释指出带 store 的用例走真 `Principal`；`test_api_tools_e2e.py` 的 `grant_scope is None` 注释改为"store 已就位、写入口仍无"。全仓 hermetic `make test` **2295 passed**（+39，T7.3 收官为 2256）；`make lint` 全绿（ruff check/format、pyright 0 error、config-check 0 error、gen-ts 无漂移——新增字段都在进程内值对象与 DB 既有列上，未上事件线，故 TS 类型不动）。
+
+- **交下去的账**：
+  - **T8.2**：唯一的 grant 写入者。三件已为本片留好的接缝——`PermissionResult.grant_pattern`（卡片文案 + resolve 服务端比对）、`PermissionEngine.decide` 的异步壳（在那里 await Future）、`Runtime.grants`（resolve handler 拿得到同一个对象）。generation 必须取**该 interrupt 所属 run** 的 `snapshot.version`，`grant_scope='once'` 不经闸（批准即放行，行不落 grant 值）。§9 的 T8.2 行已把"不接受客户端自带 pattern"写成验收项。
+  - **audit_log 的 grant 行**：§6 的 `audit_log` 说明里 `grant=session` 是一条动作，写点在 T8.2 的 resolve（store 本身不带审计回调——它不认识 DB，这是刻意的）。
+  - **thread 清理**：`forget_thread()` 目前无生产调用方（无删除 thread 的端点，与 `ShellSessions.forget` 同状态）；thread 归档/删除落地时接上，否则靠代次与 LRU 兜。
+  - **非目标（成文）**：`always` 档与任何 durable scope（无 `always`、无规则写端点、无 DB 表——T7.5 的片段是唯一"持久"路径，且要人工提交）；grants 的 UI 列表（"本线程已记住什么"）没有端点也没有需求；每 pattern 的时间 TTL（§13-D4 明写不加）。

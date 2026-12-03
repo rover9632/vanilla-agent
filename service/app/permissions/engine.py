@@ -7,13 +7,16 @@ run's resolved permission mode (invariant #6 — a reload between calls
 changes neither the rules nor the mode the model was promised).
 
 The rule source is the snapshot and nothing else: no DB table, no runtime
-writable store, no per-user override (ADR-015). ``ctx`` is accepted — the
-protocol demands it — but **never read**: the decision is a pure function of
-(snapshot, mode, spec, args), which is what makes "the same rule answers the
-same call identically for every user" (T7.3's isolation acceptance) true by
-construction rather than by test. The tests still exercise it with distinct
-principals, because a construction argument deserves a witnessed counter-
-argument.
+writable store, no per-user override (ADR-015). ``ctx`` was unread through T7.3 —
+the decision was a pure function of (snapshot, mode, spec, args), which is what
+made "the same rule answers the same call identically for every user" true by
+construction. **T7.4 reads it, and only for the grant lookup**: identity enters
+the answer through exactly one call site, the value it can change is one bit
+(did this thread already approve this pattern), and it can never widen an
+allow or lift a deny. Everything else in :meth:`evaluate` stays identity-free,
+so the rules themselves are still user-blind; the tests pin both halves (a
+deny answers every principal alike, and a grant never crosses a
+user/thread/generation boundary).
 
 Failure posture: everything raised here propagates to the dispatcher, which
 records the call ``failed``/``gate_error`` — fail closed, never a silent
@@ -22,12 +25,15 @@ the policy forbids reached the engine: an emergency brake whose three
 earlier gates failed, so a WRONG answer is worse than a loud refusal) and
 exceptions from ``spec.target_for`` (a tool that cannot name its own target
 must not be guessed at — T6.1's rule, inherited through this call).
+:class:`app.permissions.grants.SessionGrantStore` cannot contribute a raise at
+match time: patterns are compiled at the write, so a stored grant is a pattern
+that already parsed.
 
-The seam left for T7.4: a session-grant hit downgrades ``ask`` to ``allow``;
-that lookup belongs between :meth:`PermissionEngine.evaluate` and
-:func:`project` (the grant scope then fills ``GateDecision.grant_scope`` and
-``PermissionResult.suggested_grant``), not inside ``modes.decide`` — the mode
-layer is config-only, and grants are process state.
+Grants (T7.4) sit between :meth:`evaluate` and :func:`project`, never inside
+``modes.decide`` — the mode layer is config-only and grants are process state.
+They downgrade ``ask`` to ``allow`` and nothing else, and the asking rule's
+provenance survives the downgrade (``rule`` still names the line that asked,
+``grant_scope`` records the override: two facts, two columns, §6).
 
 Reason grammar (one shape per answering layer; tests pin it, T8.2 renders
 it): the rule layer quotes the authored pattern and note because an
@@ -44,6 +50,12 @@ from typing import TYPE_CHECKING, Final, Literal
 from app.config.schema import PermissionEffect, PermissionMode
 from app.config.snapshot import ConfigSnapshot
 from app.permissions import modes
+from app.permissions.grants import (
+    SessionGrant,
+    SessionGrantStore,
+    covers,
+    grantable_pattern,
+)
 from app.permissions.types import (
     PermissionResult,
     PermissionRuleRef,
@@ -71,16 +83,20 @@ _GATE_EFFECTS: Final[dict[PermissionEffect, Literal["allow", "ask", "deny"]]] = 
 def project(result: PermissionResult) -> GateDecision:
     """Narrow a :class:`PermissionResult` to what the dispatcher persists.
 
-    ``grant_scope`` stays ``None`` until T7.4's grant store can answer
-    ``"session"``; the richer fields (mode, rule ref, suggested_*) remain on
-    the result for T8.2's interrupt prompt — this projection is the seam,
-    not a lossy round-trip.
+    ``grant_scope`` is ``"session"`` for the one shape that means it: an ask a
+    live grant answered (:attr:`PermissionResult.granted`). ``"once"`` is not
+    projected because a one-shot approval is not a gate decision — the caller
+    that grants it (T8.2's resolve) simply lets the call through, and a gate
+    that reports ``once`` would be claiming knowledge of a decision it did not
+    make. The richer fields (mode, rule ref, suggested_*) stay on the result for
+    T8.2's interrupt prompt — this projection is the seam, not a lossy
+    round-trip.
     """
     return GateDecision(
         effect=_GATE_EFFECTS[result.decision],
         reason=result.reason,
         rule_source=result.rule.label if result.rule is not None else None,
-        grant_scope=None,
+        grant_scope="session" if result.granted else None,
     )
 
 
@@ -89,6 +105,26 @@ def _winning_match(result_layer: str, evaluation: RuleEvaluation) -> RuleMatch |
     if result_layer != "rule" or evaluation.winner is None:
         return None
     return next(m for m in evaluation.matches if m.effect is evaluation.winner)
+
+
+def _grant_reason(
+    *, grant: SessionGrant, match: RuleMatch | None, kind: str, mode: PermissionMode
+) -> str:
+    """The grant layer's own sentence (module docstring: one shape per layer).
+
+    Both shapes name the remembered pattern first, because the question an
+    operator asks of a ``permission_effect='allow'`` row beside an ask-shaped
+    rule is "who let this through" — the answer is the approval, and the rule it
+    answered is the second half of the sentence, not a footnote.
+    """
+    if match is not None:
+        return (
+            f"session grant {grant.pattern!r} answers rule "
+            f"{match.ref.label}'s ask (pattern {match.pattern!r})"
+        )
+    return (
+        f"session grant {grant.pattern!r} covers this {kind} call in {mode.value} mode"
+    )
 
 
 def _reason(
@@ -131,11 +167,25 @@ def _reason(
 
 
 class PermissionEngine:
-    """One run's permission gate (see module docstring for the contract)."""
+    """One run's permission gate (see module docstring for the contract).
 
-    def __init__(self, *, snapshot: ConfigSnapshot, mode: PermissionMode) -> None:
+    ``grants`` is the process-wide :class:`~app.permissions.grants.SessionGrantStore`
+    (T7.4), injected rather than constructed here because its lifetime is the
+    process's and this object's is the run's. ``None`` — the unit-test default
+    and a legitimate deployment posture — means no call is ever remembered, so
+    every ask offers ``once`` and nothing else.
+    """
+
+    def __init__(
+        self,
+        *,
+        snapshot: ConfigSnapshot,
+        mode: PermissionMode,
+        grants: SessionGrantStore | None = None,
+    ) -> None:
         self._snapshot = snapshot
         self._mode = mode
+        self._grants = grants
 
     @property
     def mode(self) -> PermissionMode:
@@ -149,9 +199,14 @@ class PermissionEngine:
         spec: ToolSpec,
         args: Mapping[str, object],
     ) -> PermissionResult:
-        """The full decision for one call. ``ctx`` is protocol furniture —
-        deliberately unread (isolation by construction, module docstring)."""
-        del ctx  # every input below comes from (snapshot, mode, spec, args)
+        """The full decision for one call.
+
+        ``ctx`` reaches this method's output through one expression — the grant
+        lookup in :meth:`_grant_hit` — and never through ``modes.decide``, which
+        still sees only (snapshot, mode, spec, args). That is the boundary T7.3's
+        isolation acceptance rests on: the *rules* are user-blind, and identity
+        can only ever select a previously-given approval of the same thread.
+        """
         target = spec.target_for(args)
         outcome = modes.decide(
             mode=self._mode,
@@ -168,20 +223,92 @@ class PermissionEngine:
         )
         match = _winning_match(outcome.layer, outcome.evaluation)
         rule: PermissionRuleRef | None = outcome.ref
+        decision = outcome.effect
+        reason = _reason(
+            outcome=outcome,
+            match=match,
+            tool_name=spec.name,
+            kind=spec.kind.value,
+            mode=self._mode,
+        )
+        suggested_grant: Literal["once", "session"] | None = None
+        grant_pattern: str | None = None
+
+        if decision is PermissionEffect.ASK:
+            # The one identity-dependent step in this method, and it can only
+            # ever turn an ask into an allow: a deny (rule or plan floor) never
+            # reaches this branch, so no approval can override it (module
+            # docstring; ``PermissionResult.__post_init__`` pins the same).
+            hit = self._grant_hit(ctx, spec.name, target)
+            if hit is not None:
+                decision = PermissionEffect.ALLOW
+                grant_pattern = hit.pattern
+                reason = _grant_reason(
+                    grant=hit, match=match, kind=spec.kind.value, mode=self._mode
+                )
+            else:
+                scope = self._scope(spec.name, target, match)
+                if scope is None:
+                    suggested_grant = "once"
+                else:
+                    suggested_grant = "session"
+                    grant_pattern = scope
+
         return PermissionResult(
-            decision=outcome.effect,
+            decision=decision,
             rule=rule,
             mode=self._mode,
-            reason=_reason(
-                outcome=outcome,
-                match=match,
-                tool_name=spec.name,
-                kind=spec.kind.value,
-                mode=self._mode,
-            ),
-            suggested_grant=None,  # T7.4
+            reason=reason,
+            suggested_grant=suggested_grant,
+            grant_pattern=grant_pattern,
             suggested_rule_yaml=None,  # T7.5
         )
+
+    def _grant_hit(
+        self, ctx: ToolContext, tool_name: str, target: str | None
+    ) -> SessionGrant | None:
+        """A live grant of THIS user's THIS thread, under THIS snapshot.
+
+        All four parts of the key are load-bearing: drop the thread and one
+        approval blesses every conversation, drop the generation and a
+        ``SIGHUP`` that tightened a rule would leave the loosened approval
+        standing (invariant #6 says a run keeps its birth snapshot, so the
+        generation it carries is the only honest comparison).
+        """
+        if self._grants is None:
+            return None
+        return self._grants.match(
+            user_id=str(ctx.principal.user_id),
+            thread_id=ctx.thread_id,
+            tool_name=tool_name,
+            target=target,
+            generation=self._snapshot.version,
+        )
+
+    def _scope(
+        self, tool_name: str, target: str | None, match: RuleMatch | None
+    ) -> str | None:
+        """The pattern a session approval of this ask would be remembered as.
+
+        A rule that asked offers **its own pattern** — the scope the operator
+        wrote and the scope the card quotes, so "approve and remember" means
+        what the user read (a bare ``ask bash`` rule therefore offers the whole
+        tool, which is that rule's own reach; T8.2's copy has to say so). It is
+        offered only when it actually *covers* this call: an ask rule fires on
+        any one candidate of a chained command, and a scope that cannot answer
+        the next identical call would earn the user a second prompt for the
+        same string. An ask with no rule behind it (a mode default) falls back
+        to the exact call, and to ``None`` when no narrow spelling exists —
+        which the engine reads as "offer ``once``", because the alternative
+        would be blessing the whole tool.
+        """
+        if self._grants is None:
+            return None
+        if match is not None and covers(
+            match.pattern, tool_name=tool_name, target=target
+        ):
+            return match.pattern
+        return grantable_pattern(tool_name, target)
 
     async def decide(
         self,

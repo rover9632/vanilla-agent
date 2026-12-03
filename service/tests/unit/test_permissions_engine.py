@@ -116,9 +116,14 @@ def spec(
 
 
 def ctx(user: str = "user-1", thread: str = "thread-1") -> Any:
-    """Any identity-shaped object: the engine READS NONE of it (that is the
-    isolation mechanism), so a namespace suffices and proves the point —
-    a real ToolContext would only hide which fields matter."""
+    """Any identity-shaped object.
+
+    These cases inject no grant store, so the engine reads none of it (the
+    isolation mechanism) — a namespace suffices and proves the point, where a
+    real :class:`~app.tools.base.ToolContext` would only hide which fields
+    matter. The store path needs ``principal.user_id``, so those cases use a
+    real :class:`~app.core.principal.Principal` (``test_permissions_grants``).
+    """
     return SimpleNamespace(principal=user, thread_id=thread, run_id="run-1")
 
 
@@ -303,22 +308,37 @@ def _raise(_args: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-async def test_suggested_fields_are_none_until_their_slices() -> None:
+async def test_ask_offers_once_when_no_store_is_injected() -> None:
+    """T7.4 landed the producers; this engine has none of them.
+
+    Without a store a session scope can never be honored, so an ask offers the
+    one-shot scope and no pattern — ``grant_pattern`` staying ``None`` is what
+    lets T8.2 render "approve this call" instead of "approve and remember".
+    ``suggested_rule_yaml`` still has no producer (T7.5).
+    """
     engine = PermissionEngine(
         snapshot=snapshot(rules=[{"effect": "ask", "pattern": "bash"}], lines=[5]),
         mode=PermissionMode.DEFAULT,
     )
     result = engine.evaluate(ctx(), BASH, {"path": "x"})
     assert result.decision.value == "ask"
-    assert result.suggested_grant is None  # producer: T7.4
+    assert result.suggested_grant == "once"
+    assert result.grant_pattern is None
     assert result.suggested_rule_yaml is None  # producer: T7.5
     assert result.mode is PermissionMode.DEFAULT
+    assert (await engine.decide(ctx(), BASH, {"path": "x"})).grant_scope is None
 
 
 async def test_identity_cannot_leak_into_the_decision() -> None:
-    """Two callers, two threads, one engine: byte-identical results, because
-    ``evaluate`` accepts ctx and reads none of it. (The per-run engine and
-    snapshot sharing is assembly's; this is the function-level proof.)"""
+    """Two callers, two threads, one engine: byte-identical results.
+
+    T7.4 made ``ctx`` readable, but only by the grant lookup — and this engine
+    has no store, so the rule/mode layers are still a pure function of
+    (snapshot, mode, spec, args) and the deny below answers both principals
+    alike. The other half of the claim (a *live* grant never crosses a
+    user/thread boundary) needs a store, so it lives in
+    ``test_permissions_grants.py``.
+    """
     engine = PermissionEngine(
         snapshot=snapshot(
             rules=[{"effect": "deny", "pattern": "bash(rm -rf *)"}], lines=[16]

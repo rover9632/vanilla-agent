@@ -90,6 +90,7 @@ from app.db.sqlite import SqliteDatabase
 from app.db.threads import ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.permissions.grants import SessionGrantStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
 
@@ -144,6 +145,14 @@ class Runtime:
     #: per-thread concurrency guard, the run row, the user message, history, then
     #: supervision (T5.2a). The routes in T5.2b call `submit()`.
     assembler: RunAssembler
+    #: Session grants remembered by this process (T7.4). On ``Runtime`` rather than
+    #: only inside the assembler for the same reason ``artifacts`` is: T8.2's
+    #: ``/interrupts/{iid}/resolve`` has to write to the *same* object every live run
+    #: reads, and one process has one memory (ADR-014). Nothing writes it yet — that
+    #: is the point of the field being here before its writer: there is no other
+    #: handle on it, so no endpoint can be added by accident, and a restart clears it
+    #: without a sweeper (§13-D4).
+    grants: SessionGrantStore
     #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
     #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
     #: the assembler because T12.x's hooks and T13.x's export paths need the same one
@@ -271,6 +280,13 @@ async def build_runtime(
     # content-addressed under ``DATA_DIR``.
     artifacts = ArtifactStore(db, env.data_dir)
     tool_calls = ToolCallRepo(db)
+    # Session grants (T7.4): one per process, because the whole point is that a
+    # restart forgets them. Generation-scoping is inside the store — each entry
+    # carries the snapshot version that minted it — so a ``SIGHUP`` needs no hook
+    # here: new runs read a new version, and old approvals simply cannot match
+    # (§13-D4). Deliberately NOT in the DB: a durable grant would be a rule source
+    # no review ever read (ADR-015).
+    grants = SessionGrantStore()
     registries = ToolRegistries()
     sandbox, sandbox_probe = await _build_sandbox(env, store)
 
@@ -294,6 +310,7 @@ async def build_runtime(
         artifacts=artifacts,
         sandbox=sandbox,
         data_dir=env.data_dir,
+        grants=grants,
     )
     return Runtime(
         env=env,
@@ -307,6 +324,7 @@ async def build_runtime(
         events=events,
         clients=clients,
         assembler=assembler,
+        grants=grants,
         artifacts=artifacts,
         sandbox=sandbox,
         sandbox_probe=sandbox_probe,

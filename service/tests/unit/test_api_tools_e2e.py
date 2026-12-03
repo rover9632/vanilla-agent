@@ -323,7 +323,9 @@ async def test_a_read_file_call_streams_a_card_and_returns_its_result(
     # assertion with the file instead of breaking on them.
     assert row.permission_effect == "allow"
     assert row.rule_source == _shipped_rule_label("read_file")
-    assert row.grant_scope is None  # T7.4 fills grants; nothing grants yet
+    # T7.4 wired the store into the gate, but nothing can mint a grant yet:
+    # the only write path is T8.2 resolve endpoint (docs/plan.md §7).
+    assert row.grant_scope is None
 
     # The durable history carries both halves of the exchange.
     page = await user.get(f"/threads/{thread_id}/messages")

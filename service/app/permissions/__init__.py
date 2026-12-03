@@ -2,8 +2,9 @@
 
 Reads configuration, never writes it: the only rule source is
 ``config/permissions.yaml`` merged into ``ConfigSnapshot.permissions``
-(ADR-015). Authorizations granted at runtime live in a process-local TTL
-store (T7.4), and what an operator is offered instead of persistence is a
+(ADR-015). Authorizations granted at runtime live in a process-local store
+scoped to the config generation that minted them (T7.4) — no timer, no
+table — and what an operator is offered instead of persistence is a
 suggested YAML snippet to commit (T7.5).
 
 Landing order inside the package:
@@ -22,7 +23,13 @@ Landing order inside the package:
   floor and the ``policy.disallow_bypass`` refusal.
 * ``engine.py`` (T7.3) — the ``ToolGate`` implementation the dispatcher seam
   (``app.tools.dispatcher``, T6.2) already tolerates as ``None``.
-* ``grants.py`` (T7.4) — the in-process session-grant store.
+* :mod:`app.permissions.grants` (T7.4) — the in-process session-grant
+  store: ``(user, thread, pattern)`` remembered under one snapshot
+  generation, matched with the rule grammar so the two authorization shapes
+  cannot drift. Mechanism only: which ask is downgradable, and which pattern
+  is offerable, is the engine's call. Nothing in this package imports
+  ``app.db`` for it (a guard case pins that), which is what "no
+  runtime-written rule" actually means.
 
 The import direction mirrors the tool layer's: permissions reads config and
 the wire vocabulary, and the runtime reads permissions. ``app.tools`` must

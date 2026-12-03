@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**47 / 82 TODO 完成**（r3.54）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 进行中**——**T7.1-T7.3 ✅**。**下一项：T7.4**（`permissions/grants.py`：进程内 `SessionGrantStore`，命中即免询问）。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响。
+> 当前进度：**48 / 82 TODO 完成**（r3.55）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 进行中**——**T7.1-T7.4 ✅**。**下一项：T7.5**（`suggested_rule_yaml` 生成：把一次 ask 渲染成可提交进 `config/permissions.yaml` 的片段）。**接线后果**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -497,13 +497,15 @@ ToolDispatcher = 每 run 一个，实现 ToolRunner（接缝 `ToolOutcome`/`Tool
 #   的 label 从此是 `file:line`（可点开编辑的那行），无行号来源（插件贡献、
 #   mode_presets）退 `source#index`。PermissionResult 落 T7.3（见 engine.py），
 #   但为 **frozen dataclass 非 BaseModel**（无序列化消费者，本包一致用 dataclass）；
-#   suggested_grant/suggested_rule_yaml 字段就位但恒 None，生产者分别是 T7.4/T7.5。
+#   suggested_rule_yaml 仍恒 None（生产者 T7.5）；suggested_grant + T7.4 新增的
+#   grant_pattern 由 SessionGrantStore 填充，__post_init__ 钉住三字段的一致性。
 class PermissionResult:               # frozen dataclass
     decision: PermissionEffect
     rule: PermissionRuleRef | None   # 指向 config 文件 + 行/序号，不指向 DB 行
     mode: PermissionMode
     reason: str
-    suggested_grant: Literal["once","session"] | None = None  # T7.4
+    suggested_grant: Literal["once","session"] | None = None  # 仅 ask 非 None（T7.4）
+    grant_pattern: str | None = None  # T7.4：已被记住 / 可被记住的 pattern（§4 草图未列）
     suggested_rule_yaml: str | None = None                    # T7.5
 
 # app/hooks/types.py
@@ -531,9 +533,13 @@ class Interrupt(BaseModel):
     timeout_at: datetime
 async def raise_interrupt(...) -> dict   # 写 DB + 发事件 + await Future；resolve 端点唤醒
 
-# app/permissions/grants.py —— 取代原 DB 规则表
-class SessionGrantStore:      # key = (user_id, thread_id, rule_pattern_key) → 过期时间
-    """进程内 TTL；重启或 reload 即失效。不落库，因此不存在'运行时写的规则'变成隐式配置。"""
+# app/permissions/grants.py —— 取代原 DB 规则表（T7.4 落地）
+class SessionGrant:           # frozen: user_id + thread_id + pattern + generation
+class SessionGrantStore:      # (user, thread) → {pattern: 编译后的 ParsedPattern}
+    """不落库，因此不存在'运行时写的规则'变成隐式配置。存活边界 = 进程 × 快照代次：
+    generation 是 key 的一部分（§13-D4），reload 后旧条目既匹配不上也会被顺手清掉，
+    所以不需要 SIGHUP 钩子也不需要 TTL 计时器。匹配复用 rules 的 allow 语义
+    （复合目标必须单条 pattern 全覆盖，不并集）。"""
 ```
 
 ---
@@ -759,7 +765,7 @@ SSE 细节：
 | T7.1 | `permissions/types.py` + `rules.py`：pattern grammar（`ToolName`、`ToolName(prefix*)`、`mcp__srv__*`）、匹配器、**deny > ask > allow**（效果优先，不看特异性） | 表驱动单测（通配、命名空间、无前缀全匹配、冲突效果） | ✅ |
 | T7.2 | `permissions/modes.py`：`default/plan/acceptEdits/bypass` preset 与 tool 属性合成默认决策；`policy.disallow_bypass` 生效；plan 模式下写类工具强制 deny | 单测：mode × tool-kind 决策矩阵；disallow_bypass 时 snapshot 里的 bypass 请求被拒 | ✅ |
 | T7.3 | `permissions/engine.py`：以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call` | 集成：allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致，跨 thread 不串） | ✅ |
-| T7.4 | `permissions/grants.py`：进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点** | 单测：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单） | ⬜ |
+| T7.4 | `permissions/grants.py`：进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点**。**落地见 `progress.md` §2**：存活期实现为快照 `version` 进 key（无计时器、无 reload 钩子）；只降级 `ask`，deny/plan 地板不可翻越；`PermissionResult` 新增 `grant_pattern` | 单测：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单） | ✅ |
 | T7.5 | `suggested_rule_yaml` 生成：把"我刚想允许 `bash(git *)`"渲染成可提交到 `config/permissions.yaml` 的片段（含 note 字段），仅作为文本回给前端 | 单测：生成片段可被 `loader` 解析回等价规则 | ⬜ |
 
 ### M8 中断与 human-in-the-loop
@@ -767,7 +773,7 @@ SSE 细节：
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧 | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ⬜ |
-| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；拒绝回灌为模型可读的错误 + 建议规则；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
+| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误 + 建议规则；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
 | T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
 | T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + **once / session 两档** + "复制建议规则"按钮）、待办角标、重连后恢复 pending、取消按钮 | 手动验证 + vitest（store 状态迁移） | ⬜ |

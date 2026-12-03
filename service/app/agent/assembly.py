@@ -91,6 +91,12 @@ an ``ask`` decision is terminally refused (row ``denied``,
 ``permission_effect IS NULL`` means exactly what it always did: no engine
 looked at this call.
 
+Since T7.4 that engine also carries the process's
+:class:`~app.permissions.grants.SessionGrantStore`, so a remembered approval
+downgrades a later ask of the same thread — but nothing in this process can
+*make* one yet: the write path is T8.2's ``/interrupts/{iid}/resolve``, and T7.4
+deliberately ships no rule-writing endpoint (§7's endpoint list stays closed).
+
 Tools, since T6.8
 -----------------
 Two objects, one per lifetime:
@@ -150,6 +156,7 @@ from app.db.threads import Thread, ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
 from app.permissions.engine import PermissionEngine
+from app.permissions.grants import SessionGrantStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
 from app.tools.dispatcher import ArtifactWriter, ToolDispatcher, ToolGate
@@ -627,6 +634,13 @@ class RunAssembler:
         gate_factory: (
             Callable[[ConfigSnapshot, PermissionMode], ToolGate | None] | None
         ) = None,
+        #: T7.4 seam: the process's session-grant store. Injected by
+        #: :func:`app.main.build_runtime` so T8.2's resolve handler writes to the
+        #: same object every run reads; passed as ``None`` (tests, scripts that
+        #: build an assembler directly) this one is created here, because
+        #: "grants exist but nothing remembers them" is not a posture anyone
+        #: would choose deliberately.
+        grants: SessionGrantStore | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -655,6 +669,7 @@ class RunAssembler:
         self._skills = tuple(skills)
         self._clock = clock
         self._gate_factory = gate_factory
+        self._grants = grants if grants is not None else SessionGrantStore()
         if not self._tools_ready:
             # One INFO line, at boot, naming what is missing. The alternative — a
             # silent tool-less run — is how T6.6's hand-off note predicted this would
@@ -975,8 +990,12 @@ class RunAssembler:
         point of invariant #6 applied one layer below the prompt. The permission gate
         is built from the same two inputs the run was promised (snapshot + resolved
         mode), so the engine cannot disagree with the prompt's mode sentence (T4.3's
-        MODE_NOTES) — and the factory seam (T7.3) lets a test substitute an ungated
-        or scripted gate without editing production behavior.
+        MODE_NOTES), plus the process's grant store (T7.4) — which outlives the run
+        but is keyed by the run's snapshot generation, so a reload still cannot leak
+        an approval into a generation that did not mint it. The factory seam (T7.3)
+        lets a test substitute an ungated or scripted gate without editing
+        production behavior; a substituted gate has no store unless its factory
+        builds one.
 
         The workspace directory is created here, on a thread, because it is the first
         moment in the request that is allowed to have a side effect (see step 9b's
@@ -993,7 +1012,7 @@ class RunAssembler:
         gate = (
             self._gate_factory(snapshot, mode)
             if self._gate_factory is not None
-            else PermissionEngine(snapshot=snapshot, mode=mode)
+            else PermissionEngine(snapshot=snapshot, mode=mode, grants=self._grants)
         )
         return ToolDispatcher(
             principal=principal,

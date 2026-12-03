@@ -18,12 +18,14 @@ Deviations from the §4 contract sketch, deliberate and recorded here:
   seam in-process, and the DB persists only the three evidence columns), and
   every value type in this package is a dataclass — a lone pydantic model
   would be the second idiom for no benefit.
-* ``PermissionResult.suggested_grant`` and ``suggested_rule_yaml`` exist but
-  are always ``None`` right now: their producers are the session-grant store
-  (T7.4) and the snippet generator (T7.5). They are declared now because the
-  §4 sketch and the T7.3 row name the field set, and T8.2's approval prompt
-  reads one shape end to end — a documented ``None`` (with the producing TODO)
-  beats a field that appears in a later diff and silently breaks callers.
+* ``PermissionResult.suggested_grant`` was declared in T7.3 with no producer
+  and stayed ``None`` until T7.4's session-grant store filled it (together with
+  a fourth field the §4 sketch did not name, ``grant_pattern``);
+  ``suggested_rule_yaml`` is still ``None``-until-T7.5. Declaring the pair early
+  was deliberate — the §4 sketch and the T7.3 row name the field set, and T8.2's
+  approval prompt reads one shape end to end: a documented ``None`` (with the
+  producing TODO) beats a field that appears in a later diff and silently breaks
+  callers.
 * ``PermissionRuleRef`` carries ``file:line`` when the loader marked the
   operator permissions document (T7.3), falling back to ``source#index`` for
   line-less provenance (plugin rules, ``mode_presets`` entries). The sketch's
@@ -191,21 +193,75 @@ class PermissionResult:
 
     * ``rule`` is the winning rule's provenance (``None`` when a mode floor or
       the attribute table answered), which is what ``GateDecision.rule_source``
-      projects to its ``label``.
+      projects to its ``label``. A session grant does NOT replace it: the rule
+      that asked is still the evidence for why this call was interesting, and
+      the grant is recorded beside it (``grant_pattern``/``grant_scope``).
     * ``suggested_grant`` is the scope to offer the user (``once``/``session``)
-      when the decision is an ask — **always ``None`` until T7.4** builds the
-      session-grant store, so the field is contract, not yet a producer.
+      when the decision is an ask, and it is non-``None`` **only** for an ask —
+      a call that was allowed or denied has nothing to offer. Producer: T7.4.
+      ``session`` requires an expressible narrow scope (see
+      :attr:`grant_pattern`); otherwise the only honest offer is ``once``.
+    * ``grant_pattern`` (T7.4) is the pattern a session grant is spelled with:
+      the grant that already answered this call, or the one on offer. It is a
+      string, not the :class:`~app.permissions.grants.SessionGrant` record —
+      ``types`` sits one layer below ``grants`` (both read only ``rules``, and
+      only the engine sees both), so this module must not import it; nothing
+      downstream needs the record either.
+      §4's field list does not name it; the deviation is recorded in this
+      module's docstring because T8.2's approval card must show *exactly* what
+      would be remembered, and a card that re-derived the scope itself would be
+      a second scope language.
     * ``suggested_rule_yaml`` is the reviewed-snippet text the plan's config
       workflow offers instead of an ``always`` grant — **always ``None``
       until T7.5** generates it.
 
-    Both ``None``-until-later fields are declared now because §4 names them
-    and T8.2 renders one shape end to end; the producing TODO is on each.
+    ``suggested_rule_yaml`` is declared before its producer because §4 names it
+    and T8.2 renders one shape end to end; the producing TODO is on the field.
     """
 
     decision: PermissionEffect
     rule: PermissionRuleRef | None
     mode: PermissionMode
     reason: str
-    suggested_grant: Literal["once", "session"] | None = None  # T7.4
+    suggested_grant: Literal["once", "session"] | None = None
+    grant_pattern: str | None = None
     suggested_rule_yaml: str | None = None  # T7.5
+
+    def __post_init__(self) -> None:
+        """The grant fields must describe one coherent story (T7.4).
+
+        Each check forbids a shape that would make an approval card lie: an
+        offer on a call that was never asked about, or a remembered scope
+        attached to a denial (a grant downgrades ``ask`` and nothing else, so
+        ``deny`` + ``grant_pattern`` means someone let a grant win over a
+        deny — :attr:`~app.permissions.modes.ModeOutcome`'s ``ref``/``layer``
+        pairing is the same style of guard).
+        """
+        if (
+            self.suggested_grant is not None
+            and self.decision is not PermissionEffect.ASK
+        ):
+            raise ValueError(
+                f"suggested_grant {self.suggested_grant!r} on a "
+                f"{self.decision.value} decision: only an ask has a scope to offer"
+            )
+        if self.grant_pattern is not None and self.decision not in (
+            PermissionEffect.ASK,
+            PermissionEffect.ALLOW,
+        ):
+            raise ValueError(
+                f"grant_pattern {self.grant_pattern!r} on a "
+                f"{self.decision.value} decision: a grant never outranks a deny"
+            )
+        if self.suggested_grant == "session" and self.grant_pattern is None:
+            raise ValueError(
+                "a session offer without a grant_pattern would let the caller "
+                "invent the scope the user never saw"
+            )
+
+    @property
+    def granted(self) -> bool:
+        """This call was an ask that a live session grant answered."""
+        return (
+            self.grant_pattern is not None and self.decision is PermissionEffect.ALLOW
+        )
