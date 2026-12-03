@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**44 / 82 TODO 完成**（r3.51）。**M0-M5 收官**（T0.1–T5.5 全部 ✅）；**M6 收官（T6.1–T6.9 全部 ✅）**。下一项：**T7.1**（权限引擎的规则装载与 `permissions.yaml` 收口，含 §13.2 遗留的两处 `default_mode` 双写）。十个内置工具已实现并**接进 loop**：`make dev FAKE_PROVIDER=1` 第一回合就会调一次 `read_file`，前端出现工具卡片（参数增量 + 结果预览 + 失败码）。T6.9 把前端呈现收敛成**一次用户输入一张卡**（卡内 `process` 折叠区按时间序放每轮思考 / 中间文本 / 单次工具调用一行），流式与刷新后的历史渲染同一张卡。
+> 当前进度：**45 / 82 TODO 完成**（r3.52）。**M0-M6 收官**（T0.1–T6.9 全部 ✅）；**M7 开**——**T7.1 ✅**（下一项：**T7.2**（`permissions/modes.py`：default/plan/acceptEdits/bypass preset 与工具属性合成缺省决策）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -139,7 +139,7 @@ class ConfigSnapshot:
     version: int                              # 单调递增，写进 run.params_json 便于复现
     loaded_at: datetime
     sources: list[tuple[str, str /*sha256*/]] # 哪些文件组成了这份配置
-    settings: Settings     # provider/model/温度/max_turns/预算/sandbox 限额/default_mode/能力位
+    settings: Settings     # provider/model/温度/max_turns/预算/sandbox 限额/能力位（default_mode 归 permissions，T7.1）
     tools: ToolConfig      # 内置工具 enabled + timeout + max_result_bytes + 参数上限
     permissions: PermissionsConfig  # default_mode, rules[], mode preset, policy(禁 bypass 等)
     hooks: HookConfig      # event → matcher → command|python, timeout, on_timeout
@@ -490,9 +490,14 @@ ToolDispatcher = 每 run 一个，实现 ToolRunner（接缝 `ToolOutcome`/`Tool
     审计键写脏，而拒绝本身已经到达模型与事件流。
 
 # app/permissions/types.py
-Decision = Literal["allow","ask","deny"]
+# —— T7.1 落地口径（本块其余字段随 T7.2/T7.3/T7.5 出现）——
+#   Decision 复用 config.schema.PermissionEffect（同一 {allow,ask,deny}，不另造
+#   平行 Literal 词表）；本项只落 PermissionRuleRef（携 Origin 的 source#index，
+#   非 file:line——行号映射是 loader 关注点，留 T7.3 定）+ RuleEvaluation
+#   （无规则命中 = winner None，交 mode preset）。PermissionResult 本体在
+#   mode/reason/suggested_* 各有生产者后由 T7.3 组装，避免定义无生产者的字段。
 class PermissionResult(BaseModel):
-    decision: Decision
+    decision: PermissionEffect
     rule: PermissionRuleRef | None   # 指向 config 文件 + 序号，不指向 DB 行
     mode: PermissionMode
     reason: str
@@ -543,7 +548,7 @@ config/                              # 随项目提交，服务只读
                                      #   internal|per_user_bridge), max_live_containers, idle_ttl_s,
                                      #   pip_index_url/apt_mirror（仅 build 期与开了网络时才用）
                                      # registration: open(bool) / per_ip_rate / per_ip_daily
-                                     # permissions: default_mode / allowed_modes
+                                     # permissions: allowed_modes（default_mode 归 permissions.yaml，T7.1 收口）
   tools.yaml                         # 内置工具 enabled、timeout_s、max_result_bytes、参数上限、
                                      #   http_fetch 域名 allowlist、bash 硬超时
   permissions.yaml                   # default_mode + policy(disallow_bypass) + mode preset 覆写 +
@@ -749,7 +754,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T7.1 | `permissions/types.py` + `rules.py`：pattern grammar（`ToolName`、`ToolName(prefix*)`、`mcp__srv__*`）、匹配器、**deny > ask > allow**（效果优先，不看特异性） | 表驱动单测（通配、命名空间、无前缀全匹配、冲突效果） | ⬜ |
+| T7.1 | `permissions/types.py` + `rules.py`：pattern grammar（`ToolName`、`ToolName(prefix*)`、`mcp__srv__*`）、匹配器、**deny > ask > allow**（效果优先，不看特异性） | 表驱动单测（通配、命名空间、无前缀全匹配、冲突效果） | ✅ |
 | T7.2 | `permissions/modes.py`：`default/plan/acceptEdits/bypass` preset 与 tool 属性合成默认决策；`policy.disallow_bypass` 生效；plan 模式下写类工具强制 deny | 单测：mode × tool-kind 决策矩阵；disallow_bypass 时 snapshot 里的 bypass 请求被拒 | ⬜ |
 | T7.3 | `permissions/engine.py`：以 snapshot.rules 为唯一规则源；`PermissionResult` 带 `rule_source(file:line)` + `reason` + `suggested_rule_yaml`；结果写进 `tool_call` | 集成：allow/ask/deny 三路径；用户隔离（同一规则对所有用户一致，跨 thread 不串） | ⬜ |
 | T7.4 | `permissions/grants.py`：进程内 `SessionGrantStore`（key = user+thread+pattern，TTL 默认 = 进程/快照存活期），命中即免询问；**不落库、不提供写规则端点** | 单测：grant 后同类免问；重启/reload 后失效；无 HTTP 写路径（grep 端点清单） | ⬜ |

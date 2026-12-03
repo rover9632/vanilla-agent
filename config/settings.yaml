@@ -67,8 +67,9 @@ login:
   ip_window_s: 900 # 源地址失败窗口（15 分钟）
 
 permissions:
-  # 运行模式的可用集合在这里；默认规则集在 permissions.yaml。
-  default_mode: default
+  # 这里只放"运行模式的可用集合"。默认模式（default_mode）与规则一样，
+  # 单一真相在 permissions.yaml——T7.1 删掉了本块曾有的同名双写字段
+  # （没有消费者的默认值，迟早和真正被用的那个不一致）。
   # bypass 不在缺省集合（与 D8 同姿态：最严即默认）。要开需同时：
   # ① 这里加 bypass；② permissions.yaml 的 policy.disallow_bypass 保持
   # false——否则 config-check / 快照校验直接拒绝（T1.3 跨文件检查）。

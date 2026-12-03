@@ -292,7 +292,6 @@ def test_request_range_violation_stays_a_model_layer_error() -> None:
             {
                 "settings_permissions": {
                     "allowed_modes": ["default", "bypass"],
-                    "default_mode": "default",
                 }
             },
             "bypass",

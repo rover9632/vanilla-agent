@@ -1,0 +1,31 @@
+"""The permission engine (docs/plan.md M7, ADR-009).
+
+Reads configuration, never writes it: the only rule source is
+``config/permissions.yaml`` merged into ``ConfigSnapshot.permissions``
+(ADR-015). Authorizations granted at runtime live in a process-local TTL
+store (T7.4), and what an operator is offered instead of persistence is a
+suggested YAML snippet to commit (T7.5).
+
+Landing order inside the package:
+
+* :mod:`app.permissions.rules` (T7.1) — the pattern grammar and the matcher:
+  a stdlib-only leaf, importable by ``app.config.schema`` so a malformed
+  rule is refused at load time on every path (bootstrap, reload,
+  config-check).
+* :mod:`app.permissions.types` (T7.1) — the same engine in the config
+  vocabulary: rule refs (provenance from ``ConfigSnapshot.rule_origins``),
+  per-call :class:`~app.permissions.types.RuleEvaluation`. Pure functions of
+  a snapshot; user/thread-invisibility is the precondition for T7.3's
+  isolation acceptance.
+* ``modes.py`` (T7.2) — mode presets + tool ``read_only``/``destructive``
+  synthesis for calls no rule answered.
+* ``engine.py`` (T7.3) — the ``ToolGate`` implementation the dispatcher seam
+  (``app.tools.dispatcher``, T6.2) already tolerates as ``None``.
+* ``grants.py`` (T7.4) — the in-process session-grant store.
+
+The import direction mirrors the tool layer's: permissions reads config and
+the wire vocabulary, and the runtime reads permissions. ``app.tools`` must
+never import this package — the gate is injected (pinned by the AST guard in
+``tests/unit/test_tools_registry.py``), because a tool layer that could
+consult its own gate could also consult it wrongly.
+"""

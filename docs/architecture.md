@@ -79,9 +79,9 @@ v1 明确不做（防范围漂移，完整清单见 plan §1.2）：水平扩展
 
 | 路径 | 角色 |
 |---|---|
-| `config/settings.yaml` | provider（`base_url`/`api_key`/`model_name` + 通用参数）、limits（`max_turns`、预算、`global_hourly_tokens`）、sandbox 限额与网络档、registration 开关、permissions 默认 mode |
+| `config/settings.yaml` | provider（`base_url`/`api_key`/`model_name` + 通用参数）、limits（`max_turns`、预算、`global_hourly_tokens`）、sandbox 限额与网络档、registration 开关、permissions 模式可用集合 `allowed_modes` |
 | `config/tools.yaml` | 内置工具 enabled、timeout、`max_result_bytes`、参数上限、`http_fetch` 域名 allowlist、bash 硬超时 |
-| `config/permissions.yaml` | `default_mode` + `policy`（硬约束，如 disallow bypass）+ mode preset 覆写 + `rules[]` |
+| `config/permissions.yaml` | `default_mode` + `policy`（硬约束，如 disallow bypass）+ mode preset 覆写 + `rules[]`（pattern 语法与 deny>ask>allow 裁决由 `app/permissions/rules.py` 装载期校验，作者视角见 `config/README.md`） |
 | `config/hooks.yaml` | event → matcher → command/python、timeout、`on_timeout` |
 | `config/mcp.yaml` | MCP server 清单（stdio / streamable HTTP）、`requires_approval`、`enabled`、connect 超时 |
 | `config/plugins.yaml` | 插件 name/path/`enabled`/`trusted`（enable 与 trust 分离） |
@@ -95,7 +95,7 @@ v1 明确不做（防范围漂移，完整清单见 plan §1.2）：水平扩展
 - `${env:VAR}` 展开：secret/path 一律经环境变量引用；配置文件不得含明文密钥（`make config-check` 扫描，含未跟踪的 `*.local.yaml`）。禁止 `${file:}`。
 - 路径全部相对 `REPO_ROOT` 解析，禁止越出 `config/`。
 - 校验是**收集式**的：全部问题一次报全（`ConfigIssue`），不在第一条 fail-fast；`error` 非空拒绝启动（除非 dev 开关）。
-- 合并优先级：`settings.yaml` 默认 < 插件贡献 < `*.local.yaml` 覆盖（门控）。permission 规则取**所有来源并集，deny 永远赢**；插件不得声明 `bypass`、不得覆写 `permissions.yaml` 的 policy 段。同名冲突（skill slug / tool name / mcp server / hook matcher）一律 error，不允许静默覆盖。
+- 合并优先级：`settings.yaml` 默认 < 插件贡献 < `*.local.yaml` 覆盖（门控）。permission 规则取**所有来源并集，deny 永远赢**（T7.1 起是引擎事实：`deny > ask > allow` 按效果裁决，特异性与来源序不参与）；插件不得声明 `bypass`、不得覆写 `permissions.yaml` 的 policy 段。同名冲突（skill slug / tool name / mcp server / hook matcher）一律 error，不允许静默覆盖。
 - 部署面 env（`OPENAI_API_KEY`、`DATA_DIR`、`CONFIG_DIR`、`REPO_ROOT`、`SANDBOX_IMAGE`、dev 开关等）收口在 `app/core/env.py` 白名单；**能力参数一律不从 env 读**（ADR-015 / plan T0.2）。
 
 ### 4.3 快照与 reload

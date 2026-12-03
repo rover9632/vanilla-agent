@@ -1,6 +1,9 @@
-# 权限规则（ADR-009）：pattern 语法的引擎校验在 T7.1；效果优先级
-# deny > ask > allow，不看特异性。这里只允许"改文件 + 评审 + reload"，
-# 运行时不存在能写它的角色（ADR-015，授权只有 once/session 两档）。
+# 权限规则（ADR-009）：pattern 语法与效果优先级（deny > ask > allow，不看
+# 特异性）已随 T7.1 落地——坏语法的规则在装载期就拒绝整份文件（typo 的
+# deny 不许"生效但什么都不拦"），语法与匹配语义的作者视角见
+# `config/README.md`。本文件只有一个 default_mode：settings.yaml 的同名
+# 双写字段已在 T7.1 删除。这里只允许"改文件 + 评审 + reload"，运行时不存
+# 在能写它的角色（ADR-015，授权只有 once/session 两档）。
 default_mode: default
 policy:
   # 运维硬约束：bypass 模式整体禁用。plugins.yaml/插件在类型上就表达不了

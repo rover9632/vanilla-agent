@@ -144,6 +144,16 @@ async def test_permission_examples_cover_three_effects_with_provenance() -> None
     assert len(snap.permissions.rules) == 3
     assert all(o.source == "config/permissions.yaml" for o in snap.rule_origins)
     assert [o.index for o in snap.rule_origins] == [0, 1, 2]
+    # T7.1: every shipped rule is grammar-valid AND exercises a distinct
+    # matcher shape — a builtin bare name, a command-prefix principal, and
+    # the rm-deny that must catch chained invocations. The load path already
+    # guarantees parseability (the schema validator), so this pins the
+    # examples keep their pedagogical variety rather than all being one shape.
+    from app.permissions.rules import parse_pattern
+
+    parsed = [parse_pattern(r.pattern) for r in snap.permissions.rules]
+    assert [p.tool for p in parsed] == ["bash", "bash", "read_file"]
+    assert [p.principal_wildcard for p in parsed] == ["prefix", "prefix", None]
 
 
 async def test_env_references_resolve_to_the_single_global_key() -> None:

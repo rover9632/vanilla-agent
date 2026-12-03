@@ -28,5 +28,6 @@ registration:
   per_ip_rate: 3
   per_ip_daily: 6
 permissions:
-  default_mode: plan
+  # T7.1: the settings block owns only the mode allow-set; default_mode
+  # lives in permissions.yaml (single truth).
   allowed_modes: [default, plan, acceptEdits]

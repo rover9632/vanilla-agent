@@ -985,9 +985,11 @@ def _move_target(args: Mapping[str, Any]) -> str | None:
     """``"from -> to"``, because a move has two sides worth denying.
 
     A rule that names only the source could be dodged by moving *into* a protected
-    directory, and one that names only the destination by moving *out of* it; which
-    side a pattern matches is M7's grammar decision (T7.1), and this keeps both
-    facts available to it.
+    directory, and one that names only the destination by moving *out of* it. T7.1's
+    matcher splits this string back into **both** candidates
+    (``app.permissions.rules.candidate_principals``): deny/ask fire when either
+    side matches, allow needs both. A path containing the literal ``" -> "``
+    over-splits — the fail-safe direction.
     """
     src = args.get("path")
     dst = args.get("destination")

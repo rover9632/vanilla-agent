@@ -226,22 +226,106 @@ def test_agent_model_and_mode_are_bounded(tmp_path: Path) -> None:
     assert any("allowed_models" in i.message for i in errs(issues))
 
 
-def test_permission_rule_tool_segments_checked(tmp_path: Path) -> None:
+def test_permission_rule_unknown_tool_segments_checked(tmp_path: Path) -> None:
+    """Reference integrity for rules whose grammar is VALID but whose tool
+    name does not resolve (T7.1 turned pattern SYNTAX into a load error, so
+    the wildcard-bearing forms that survive to here are grammatical and get
+    their name/server segments checked). `read_fiile` is a typo'd builtin;
+    `mcp__ghost__*` wildcards an unregistered server — both errors at their
+    own ``rules[N].pattern`` path."""
     tree = build_tree(
         tmp_path,
         {
+            "mcp.yaml": """
+servers:
+  - {name: live-server, transport: stdio, command: "x"}
+""",
             "permissions.yaml": """
 rules:
   - {effect: allow, pattern: read_file}
   - {effect: ask, pattern: "read_fiile"}
   - {effect: ask, pattern: "mcp__ghost__*"}
-  - {effect: ask, pattern: "*"}
-"""
+  - {effect: ask, pattern: "mcp__live-server__*"}
+  - {effect: deny, pattern: "mcp__live-server__rm"}
+""",
         },
     )
     issues = check(tree)
     bad_paths = {i.path for i in errs(issues)}
     assert bad_paths == {"rules[1].pattern", "rules[2].pattern"}
+    # the valid wildcard + exact-mcp forms produce no finding of their own
+    assert "rules[3].pattern" not in bad_paths
+    assert "rules[4].pattern" not in bad_paths
+
+
+def test_permission_rule_mcp_all_needs_a_server(tmp_path: Path) -> None:
+    """`mcp__*` (every server's tools) is grammatical but references the
+    namespace as a whole: with NO server registered it protects nothing, so
+    the reference check flags it; register one and it is honest."""
+    tree = build_tree(
+        tmp_path,
+        {"permissions.yaml": "rules:\n  - {effect: deny, pattern: 'mcp__*'}\n"},
+    )
+    errs_paths = {i.path for i in errs(check(tree))}
+    assert "rules[0].pattern" in errs_paths
+    assert "no server is registered" in " ".join(i.message for i in errs(check(tree)))
+
+    tree2 = build_tree(
+        tmp_path,
+        {
+            "mcp.yaml": "servers:\n  - {name: s, transport: stdio, command: x}\n",
+            "permissions.yaml": "rules:\n  - {effect: deny, pattern: 'mcp__*'}\n",
+        },
+    )
+    assert "rules[0].pattern" not in {i.path for i in errs(check(tree2))}
+
+
+def test_bad_rule_pattern_is_a_load_error_not_a_reference_error(
+    tmp_path: Path,
+) -> None:
+    """Grammar rejection happens while parsing permissions.yaml, so the whole
+    document fails (snapshot is None) and the message is the grammar's own,
+    located at ``rules[N].pattern`` — it does NOT reach the tool-reference
+    pass (which never saw a model)."""
+    tree = build_tree(
+        tmp_path,
+        {"permissions.yaml": "rules:\n  - {effect: deny, pattern: '*'}\n"},
+    )
+    issues = check(tree)
+    assert any(
+        i.path.endswith("rules[0].pattern") and i.level == "error" for i in issues
+    ), issues
+    # the failure is a parse error, so no reference-integrity issue follows
+    assert not any("neither a builtin" in i.message for i in issues)
+
+
+def test_reference_pass_reports_grammar_failure_it_cannot_normaly_see(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The belt branch in ``_walk_rules``: the schema refuses bad grammar at
+    load, so a snapshot reaching the reference pass with an unparsable
+    pattern means it BYPASSED the schema (a future assembly bug, not a user
+    typo). The check must report it as a finding, not crash the run. Forced
+    by patching the grammar only in check.py's namespace — schema.py keeps
+    the real one, so a valid tree still loads and reaches the pass."""
+    from app.permissions.rules import PatternSyntaxError, parse_pattern
+
+    def exploding_parse(raw: str):  # type: ignore[no-untyped-def]
+        raise PatternSyntaxError(raw, "forced by test")
+
+    tree = build_tree(
+        tmp_path,
+        {"permissions.yaml": "rules:\n  - {effect: deny, pattern: read_file}\n"},
+    )
+    monkeypatch.setattr("app.config.check.parse_pattern", exploding_parse)
+    issues = check(tree)  # must not raise
+    assert any(
+        i.path == "rules[0].pattern" and "forced by test" in i.message
+        for i in errs(issues)
+    ), issues
+    monkeypatch.setattr("app.config.check.parse_pattern", parse_pattern)
+    assert check(tree) == []  # the tree itself is clean; only the patch was
 
 
 def test_plugin_directory_and_hook_script_must_exist(tmp_path: Path) -> None:

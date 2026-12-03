@@ -47,6 +47,42 @@
 | 放宽松箱网络（D8） | `settings.yaml` `sandbox.network_mode` 改 `internal`/`per_user_bridge`——每一次开网络都要有记录地评审（§8.4 内网可达代价） | T6.4 三条硬断言 |
 | 沙箱镜像加依赖 | 改 `sandbox/image/Dockerfile` + `make sandbox-build`（运行期无网，装不了包，T6.3） | T6.3、T13.7③ |
 
+## permissions.yaml 规则语法（T7.1；校验真源 `app/permissions/rules.py`）
+
+效果**优先**裁决：`deny > ask > allow`——特异性、书写顺序、来源文件都不参与，
+一条宽松的 deny 压过任意精确的 allow（ADR-009）。
+
+```text
+pattern   := name | name "(" principal ")"
+name      := 精确工具名 | "mcp__*" | "mcp__<server>__*"
+principal := 精确串 | "前缀*" | "*后缀"     # 至多一个 *，且只能锚在一端
+```
+
+- 工具名与 principal 都是**大小写敏感的精确字符串**；`*` 只是
+  startswith/endswith，不是正则，也没有转义字符。
+- 名字段的 `*` 只允许 MCP 命名空间两形态；`bash*` 被拒——普通名前缀会
+  静默延伸到未来新增的工具，授权面不许自己长大。
+- `git *` 里的空格是前缀的一部分（匹配 `git status`，不匹配 `gitstatus`
+  或光秃的 `git`）；想指目录却写 `secrets*` 会过匹配 `secretsaurus`——
+  边界要拼出来：`secrets/*`。
+- 裸 `*`（名字段或 principal）不合法：规则至少要锚定一个工具名或一段
+  非空字面量。"什么都放行"是 bypass 模式的职责（受 `policy.disallow_bypass`
+  闸门），不该由一个笔误得到。
+- **复合目标**：bash 命令按 `;`、`&&`、`||`、`|`、换行朴素拆分（不管引号，
+  误拦方向安全），`move_file` 的 src/dst 两侧都是目标。deny/ask 任一候选
+  命中即生效（`echo hi; rm -rf /` 逃不掉 `deny bash(rm -rf *)`）；allow
+  必须全部候选命中（`allow bash(git *)` 不会放行 `git log && rm -rf /`）。
+- **语法错误 = 装载失败**：坏规则的整份文件让启动与 `make config-check`
+  直接拒绝——typo 的 deny 不能"生效但什么都不拦"。名字/server 是否指向
+  真实工具/已注册 server（引用完整性）另在 `make config-check` 校验。
+- `http_fetch` 的 principal 是**规范化后的小写主机名**（不含路径/端口）。
+  注意它与 `tools.yaml` 的 `http_fetch.allowed_domains` 域名语法有一处刻意
+  不同：规则后缀 `*.example.com` **不含**裸 apex（`example.com` 不匹配），
+  而 allowlist 的 `*.` 前缀含 apex（T6.7 定稿）。要连裸域一起处置，写两条。
+
+出厂三条规则各示范一种效果：`deny bash(rm -rf *)`、`ask bash(git *)`、
+`allow read_file`（无 principal = 整个工具）。
+
 ## 信任边界（§8.7，重要）
 
 `config/` 的写权限 == agent 能力授权。因此：

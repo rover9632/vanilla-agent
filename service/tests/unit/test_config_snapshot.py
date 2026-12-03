@@ -143,7 +143,6 @@ async def test_load_config_refuses_cross_file_mode_conflicts(tmp_path: Path) -> 
               api_key: sk-test-not-a-real-key
               model_name: m
             permissions:
-              default_mode: default
               allowed_modes: [default, plan]
         """,
             "permissions.yaml": "default_mode: bypass\n",
@@ -170,7 +169,6 @@ async def test_disallow_bypass_conflicts_with_allowed_modes(tmp_path: Path) -> N
               api_key: sk-test-not-a-real-key
               model_name: m
             permissions:
-              default_mode: plan
               allowed_modes: [default, plan, acceptEdits, bypass]
         """,
             "permissions.yaml": "policy:\n  disallow_bypass: true\n",

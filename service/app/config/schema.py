@@ -9,8 +9,13 @@ One root model per configuration file — ``settings.yaml`` -> :class:`Settings`
 ``config/agents/<name>.md`` (:class:`AgentFrontmatter`).
 
 This module is *pure field vocabulary*: types, enums, required keys, ranges,
-and the cross-field checks a single file can answer on its own. Everything
-with filesystem or cross-file context belongs downstream, in plan order:
+and the cross-field checks a single file can answer on its own. The one
+imported authority is the permission pattern grammar
+(:func:`app.permissions.rules.parse_pattern`, T7.1): a malformed rule must
+refuse at EVERY parse path — bootstrap, reload, config-check, tests — and
+the grammar module is stdlib-only, so this direction opens no cycle.
+Everything with filesystem or cross-file context belongs downstream, in plan
+order:
 
 - YAML reading, ``${env:VAR}`` expansion, path resolution against
   ``REPO_ROOT``, and collect-all-issues reporting: the loader (T1.2);
@@ -60,6 +65,12 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
+# The permission pattern grammar, validated on load (see PermissionRule).
+# `app.permissions.rules` is a stdlib-only leaf by contract (a guard case in
+# tests/unit/test_permissions_rules.py pins it), so this is the one upward-
+# named import this vocabulary module makes — no cycle is reachable.
+from app.permissions.rules import parse_pattern
 
 # ---------------------------------------------------------------------------
 # Shared model policy and scalar aliases
@@ -340,13 +351,21 @@ class LoginConfig(BaseModel):
 
 
 class PermissionsDefaults(BaseModel):
-    """The ``permissions`` block inside settings.yaml: which modes exist for
-    threads (the per-file ``permissions.yaml`` default/rules come later);
-    §6 `thread.permission_mode` must be a member of ``allowed_modes``."""
+    """The ``permissions`` block inside settings.yaml: the mode VOCABULARY
+    only — which modes threads may use at all (§6 `thread.permission_mode`
+    must be a member of ``allowed_modes``).
+
+    T7.1 closed the double-write: this block once carried a ``default_mode``
+    too, with no consumer (the run assembly and thread creation both read
+    ``permissions.yaml``'s). A second default that nothing reads is a second
+    truth that eventually disagrees with the first, so the field is gone —
+    ``permissions.yaml default_mode`` is the single source, and the live
+    cross-file check (that default ∈ this list) is
+    :meth:`app.config.snapshot.ConfigSnapshot.validate`.
+    """
 
     model_config = MODEL_CONFIG
 
-    default_mode: PermissionModeInput = PermissionMode.DEFAULT
     #: `bypass` is NOT in the default set — same posture as D8: the strictest
     #: stance is the default, and reaching bypass is an explicit, reviewable
     #: authoring act (add it here *and* keep permissions.yaml
@@ -359,15 +378,6 @@ class PermissionsDefaults(BaseModel):
             PermissionMode.ACCEPT_EDITS,
         ]
     )
-
-    @model_validator(mode="after")
-    def _default_is_allowed(self) -> Self:
-        if self.default_mode not in self.allowed_modes:
-            raise ValueError(
-                f"default_mode {self.default_mode.value!r} must be listed in "
-                "allowed_modes"
-            )
-        return self
 
 
 class Settings(BaseModel):
@@ -516,9 +526,12 @@ class ToolConfig(BaseModel):
 
 
 class PermissionRule(BaseModel):
-    """One allow/ask/deny rule. ``pattern`` is the ADR-009 grammar
-    (``ToolName``, ``ToolName(principal*)``, ``mcp__srv__*``); its syntax is
-    validated by the engine (T7.1) — here it is just a non-empty string."""
+    """One allow/ask/deny rule. ``pattern`` follows the ADR-009 grammar
+    (``ToolName``, ``ToolName(prefix*)``, ``ToolName(*suffix)``,
+    ``mcp__srv__*``) — the spec and every rejection message live in
+    :mod:`app.permissions.rules` (T7.1); the field validator below runs it,
+    so a malformed rule — a typo'd deny included — refuses the whole load
+    instead of silently protecting nothing."""
 
     model_config = MODEL_CONFIG
 
@@ -528,6 +541,12 @@ class PermissionRule(BaseModel):
     #: §5 authorable provenance hint; the loader (T1.2) may stamp
     #: ``file:index`` for PermissionResult.rule_source (§4).
     source: NonEmptyStr | None = None
+
+    @field_validator("pattern")
+    @classmethod
+    def _pattern_grammar(cls, value: str) -> str:
+        parse_pattern(value)  # raises PatternSyntaxError (a ValueError)
+        return value
 
 
 class PermissionsPolicy(BaseModel):

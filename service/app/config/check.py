@@ -86,6 +86,11 @@ from app.config.schema import (
 from app.config.snapshot import ConfigLoadError, ConfigSnapshot, assemble_snapshot
 from app.config.trust import check_config_trust
 from app.core.env import DEPLOY_ENV_VARS, default_dotenv_path, read_dotenv
+from app.permissions.rules import (
+    MCP_TOOL_PREFIX,
+    PatternSyntaxError,
+    parse_pattern,
+)
 
 #: Stand-in value for unset env references during the audit ONLY.
 CHECK_PLACEHOLDER: Final = "config-check://placeholder-not-a-real-secret"
@@ -456,16 +461,37 @@ def _reference_issues(
 
     def _walk_rules(rules: Sequence[Any], source: str) -> None:
         for index, rule in enumerate(rules):
-            base = rule.pattern.split("(", 1)[0].strip()
-            if not base:
+            try:
+                parsed = parse_pattern(rule.pattern)
+            except PatternSyntaxError as exc:
+                # Belt: the schema validator (T7.1) refuses bad grammar at
+                # EVERY load path, so reaching here means a snapshot was
+                # assembled without going through the schema — report it as
+                # a config finding rather than crashing the check.
+                issues.append(
+                    ConfigIssue.error(source, f"rules[{index}].pattern", str(exc))
+                )
                 continue
-            if base.startswith("mcp__"):
-                pass  # the server segment is literal even if the tool
-                # part wildcards — the check tolerates "*" in tool slot
-            elif "*" in base:
-                continue  # wildcard grammar is T7.1's; literal names only
+            if parsed.tool_wildcard and parsed.tool == MCP_TOOL_PREFIX:
+                # `mcp__*`: every server's tools. There is no name segment to
+                # look up — the honest reference check is "is there a
+                # namespace to wildcard at all".
+                if not servers:
+                    issues.append(
+                        ConfigIssue.error(
+                            source,
+                            f"rules[{index}].pattern",
+                            "'mcp__*' opens the MCP namespace but no server "
+                            "is registered (config/mcp.yaml)",
+                        )
+                    )
+                continue
+            # Exact names (builtin or `mcp__srv__tool`) and `mcp__srv__*`
+            # (whose trailing "" segment the ref checker ignores) all go
+            # through the shared reference integrity; rules are guards, not
+            # grants, so a disabled target stays `must_be_enabled=False`.
             _check_tool_reference(
-                base,
+                parsed.tool,
                 where=source,
                 path=f"rules[{index}].pattern",
                 enabled=enabled,

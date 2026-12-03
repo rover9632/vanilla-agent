@@ -166,8 +166,12 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**
   "校验的 IP" 与 "连接的 IP" 之间存在极短的 rebinding 竞态。本切片定稿**不做
   IP 钉连**（代价/收益见 §13 决策记录）；可参与竞态的只有**运维已放行域名**的
   DNS，攻击面被 allowlist 本身界住。要关死这条 = 改 `net.py` 钉连 + 同步本节。
-- **授权（M7 接）**：`permission_target` 是 URL 的 hostname（不是整条 URL），
-  规则形如 `http_fetch(docs.example.com)`；spec 标 `read_only: False`，缺省姿态 ask。
+- **授权（引擎接线在 T7.3）**：`permission_target` 是 URL 的规范化小写 hostname
+  （不是整条 URL），规则形如 `http_fetch(docs.example.com)`；spec 标
+  `read_only: False`，缺省姿态 ask。T7.1 的规则语法允许后缀通配
+  `http_fetch(*.example.com)`——注意它**不含裸 apex**（`example.com` 不匹配），
+  而 `tools.yaml` 的 `allowed_domains` 里 `*.` 前缀**含** apex（T6.7 定稿）：
+  两套域名语法刻意不同，见 `config/README.md` 的规则语法节。
 - **取证**：`service/tests/docker/test_tools_net_e2e.py` 把不对称**执行**成断言
   （`internal` 档容器可直连宿主测试站点，而 `http_fetch` 对同一地址在 host 侧
   拒绝且未发出连接）；规则矩阵在 `tests/unit/test_tools_net.py`。

@@ -128,7 +128,8 @@ def test_valid_full_is_clean_and_expanded() -> None:
         settings.provider.api_key.get_secret_value() == FULL_ENV["VA_T12_PROVIDER_KEY"]
     )
     assert settings.provider.timeout_s == 90.0  # int widened
-    assert settings.permissions.default_mode is PermissionMode.PLAN
+    # T7.1 convergence: settings.yaml has no default_mode anymore — the
+    # single truth is permissions.yaml's, asserted on that model below.
     assert settings.sandbox.image_tag == "2026.11"  # quoted YAML stays a str
 
     assert loaded.tools is not None
@@ -142,6 +143,9 @@ def test_valid_full_is_clean_and_expanded() -> None:
     assert loaded.permissions is not None
     assert loaded.permissions.policy.disallow_bypass is True
     assert list(loaded.permissions.mode_presets) == [PermissionMode.PLAN]
+    # The one default_mode that exists is permissions.yaml's (T7.1 closed
+    # the settings.yaml twin; the fixture deliberately leaves it `default`).
+    assert loaded.permissions.default_mode is PermissionMode.DEFAULT
 
     assert loaded.hooks is not None
     assert loaded.hooks.hooks[0].kind is HookKind.COMMAND  # contained path ok

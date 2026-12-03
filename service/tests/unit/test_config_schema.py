@@ -227,7 +227,7 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "ip_max_failed",
         "ip_window_s",
     },
-    PermissionsDefaults: {"default_mode", "allowed_modes"},
+    PermissionsDefaults: {"allowed_modes"},
     ToolConfig: {"defaults", "tools"},
     ToolDefaults: {"timeout_s", "max_result_bytes", "max_args_bytes"},
     ToolEntry: {"enabled", "timeout_s", "max_result_bytes", "max_args_bytes"},
@@ -662,20 +662,25 @@ def test_provider_default_model_must_be_in_allowlist() -> None:
     assert ok.model_name == "vanilla-mini"
 
 
-def test_settings_permissions_default_must_be_allowed() -> None:
+def test_settings_permissions_block_is_vocabulary_only() -> None:
+    """T7.1 closed the default_mode double-write: settings.yaml owns the
+    allow-set, permissions.yaml owns the default. A settings block that
+    still spells a default_mode is now a HARD error (extra="forbid") — the
+    old field may not survive as a silently ignored key, or every stale
+    tree keeps pretending it has a second default."""
+    assert parse(
+        PermissionsDefaults, allowed_modes=["default", "plan"]
+    ).allowed_modes == [
+        PermissionMode.DEFAULT,
+        PermissionMode.PLAN,
+    ]
     with pytest.raises(ValidationError) as excinfo:
         parse(
             PermissionsDefaults,
-            default_mode="bypass",
+            default_mode="plan",
             allowed_modes=["default", "plan"],
         )
-    assert "allowed_modes" in str(excinfo.value)
-    assert (
-        parse(
-            PermissionsDefaults, default_mode="plan", allowed_modes=["default", "plan"]
-        ).default_mode
-        is PermissionMode.PLAN
-    )
+    assert "default_mode" in str(excinfo.value)
 
 
 def test_disallow_bypass_owns_its_file_default() -> None:
@@ -687,6 +692,36 @@ def test_disallow_bypass_owns_its_file_default() -> None:
     assert PermissionsConfig.model_validate(
         {"default_mode": "acceptEdits", "policy": {"disallow_bypass": True}}
     )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "*",  # bare wildcard: not a rule
+        "bash*",  # name-star only legal under mcp__
+        "bash(git * push)",  # interior star
+        "bash(*)",  # principal wildcard alone
+        "bash(",  # unbalanced
+    ],
+)
+def test_permission_rule_rejects_bad_grammar_at_load(pattern: str) -> None:
+    """The §4 "syntax validated by the engine" promise lands as a field
+    validator: a typo'd rule — deny included, which protects NOTHING if
+    mis-parsed — refuses the load on EVERY path rather than degrading to a
+    no-op. The error locates at ``pattern`` so the loader's per-file report
+    points at ``rules[N].pattern``."""
+    with pytest.raises(ValidationError) as excinfo:
+        PermissionRule.model_validate({"effect": "deny", "pattern": pattern})
+    assert excinfo.value.errors()[0]["loc"] == ("pattern",)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["read_file", "bash(git *)", "write_file(*.env)", "mcp__*", "mcp__demo__*"],
+)
+def test_permission_rule_accepts_grammar(pattern: str) -> None:
+    rule = PermissionRule.model_validate({"effect": "deny", "pattern": pattern})
+    assert rule.pattern == pattern
 
 
 @pytest.mark.parametrize(
@@ -848,7 +883,6 @@ def test_full_realistic_settings_document() -> None:
             },
             "registration": {"open": False, "per_ip_rate": 2, "per_ip_daily": 4},
             "permissions": {
-                "default_mode": "plan",
                 "allowed_modes": ["default", "plan", "acceptEdits"],
             },
         }
