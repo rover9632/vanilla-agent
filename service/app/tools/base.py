@@ -847,6 +847,15 @@ class ToolOutcome:
     content: str
     ok: bool = True
     artifact_id: str | None = None
+    #: Milliseconds this call spent waiting for a **human** (T8.2's permission
+    #: interrupt), as reported by the dispatcher that parked it. The loop adds it back
+    #: to the run's wall-clock budget: ``run.wall_clock_s`` bounds what the *agent*
+    #: takes, and an approval that needed five minutes of somebody's attention must not
+    #: be the reason a run reports ``wall_clock_exceeded`` — the same principle T6.2
+    #: applied to ``tool_call.duration_ms``, which measures execution and never the wait
+    #: before it. Zero for every call that did not park, so a tool-less run is
+    #: unaffected.
+    waited_ms: int = 0
     #: T6.8: the same four words as ``tool_call.status``, so the loop can emit
     #: ``tool_call.completed``/``tool_call.failed`` and let the card say *which*
     #: kind of non-success this was (denied is not failed) without reading text.

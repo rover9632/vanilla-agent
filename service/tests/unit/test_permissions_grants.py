@@ -864,9 +864,24 @@ WRITE_ROUTES: set[str] = {
     "POST /threads",
     "POST /threads/{thread_id}/messages",
     "POST /runs/{run_id}/cancel",
+    "POST /interrupts/{interrupt_id}/resolve",
 }
 
+#: The one route allowed to reach the grant store, and the shape of the difference
+#: between this and T7.4's promise: the endpoint exists, it writes grants, and the
+#: *pattern* it writes is the one the engine stored with the question
+#: (:meth:`app.hitl.permission.PermissionApprovals.answer`). The name check is on the
+#: path, not on a word list, because "resolve an interrupt" is the honest description of
+#: what it does — a route called ``/grant`` or ``/approve`` would be the hole, not this.
+GRANT_WRITING_ROUTES = {"POST /interrupts/{interrupt_id}/resolve"}
+
 _ROUTE_RE = re.compile(r"@router\.(get|post|put|patch|delete)\(\s*[\"']([^\"']+)[\"']")
+#: Two shapes, because two mistakes are being caught separately: constructing a store
+#: inside the HTTP layer would mean a second, unreachable memory (ADR-014), and calling
+#: ``.grant(`` anywhere outside the sanctioned module means a route can widen a
+#: permission without an interrupt row to point at.
+_GRANT_HANDLE_RE = re.compile(r"\.grant\(|SessionGrantStore\(")
+_GRANT_WRITE_RE = re.compile(r"\.grant\(")
 
 
 def test_no_http_route_writes_grants_or_rules() -> None:
@@ -882,3 +897,22 @@ def test_no_http_route_writes_grants_or_rules() -> None:
     assert not [r for r in routes if any(word in r.lower() for word in forbidden)], (
         "an authorization-writing route exists; T7.4 forbids one"
     )
+
+
+def test_only_the_resolve_route_reaches_the_grant_store() -> None:
+    """Nothing under :mod:`app.api` writes a grant, and exactly one module outside it
+    does. A route could still reach the store through a collaborator — which is why this
+    scans the whole HTTP surface for the call itself, and then asserts that the single
+    writer in ``app/`` is :mod:`app.hitl.permission` (the file whose docstring says it is
+    the sanctioned one)."""
+    for source in sorted(API_DIR.glob("*.py")):
+        assert not _GRANT_HANDLE_RE.search(source.read_text(encoding="utf-8")), (
+            f"{source.name} holds or writes the grant store itself"
+        )
+    writers = sorted(
+        str(path.relative_to(APP_ROOT.parent))
+        for path in APP_ROOT.rglob("*.py")
+        if "__pycache__" not in path.parts
+        and _GRANT_WRITE_RE.search(path.read_text(encoding="utf-8"))
+    )
+    assert writers == ["app/hitl/permission.py"], writers

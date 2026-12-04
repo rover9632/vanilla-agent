@@ -24,6 +24,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 
+from app.agent.assembly import ClientFactory
 from app.agent.model import ScriptedModelClient, ScriptedTurn, TextDelta
 from app.core.env import REPO_ROOT, EnvSettings
 from app.main import create_app
@@ -109,8 +110,14 @@ def test_env(tmp_path: Any) -> EnvSettings:
     )
 
 
-async def boot(env: EnvSettings, provider: ProviderFactory) -> tuple[FastAPI, Any]:
-    """The assembled app plus its runtime (the caller closes the DB)."""
+async def boot(env: EnvSettings, provider: ClientFactory) -> tuple[FastAPI, Any]:
+    """The assembled app plus its runtime (the caller closes the DB).
+
+    ``provider`` is typed as the seam the assembler actually accepts
+    (:data:`app.agent.assembly.ClientFactory`), not as :class:`ProviderFactory`: the tool
+    and HITL suites queue their own scripted turns and pass their own factory double, and
+    the harness must not be the place that decides which shape a provider may take.
+    """
     app = await create_app(
         env=env,
         environ={"OPENAI_API_KEY": "test-key-not-a-secret"},

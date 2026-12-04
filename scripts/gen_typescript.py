@@ -88,8 +88,10 @@ from app.agent.events import (
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
 )
-from app.api import auth, capabilities, messages, runs, threads
+from app.api import auth, capabilities, interrupts, messages, runs, threads
 from app.core.errors import VALIDATION_FAILED_CODE, AppError
+from app.hitl.interrupts import Interrupt
+from app.hitl.prompts import PermissionAnswer, PermissionPrompt
 
 #: §11's landing place for generated client types. Committed on purpose: the
 #: frontend must build without running codegen, and a reviewer must see a wire change
@@ -146,10 +148,20 @@ WIRE: tuple[Wire, ...] = (
     Wire(ToolCallOutcomePayload, "response"),
     # Interrupt payloads (T8.1). The pair the approval dialog keys on: raised
     # carries the render-ready prompt, resolved one ``status`` for all three
-    # endings (the frozen vocabulary has no expired/cancelled event). The
-    # resolve *endpoint's* request/response types arrive with T8.2's router.
+    # endings (the frozen vocabulary has no expired/cancelled event).
     Wire(InterruptRaisedPayload, "response"),
     Wire(InterruptResolvedPayload, "response"),
+    # The interrupt row as a contract object, and the permission kind's two shapes
+    # (T8.2). ``Interrupt`` is what ``GET /interrupts`` pages with and what a resolve
+    # answers with — the dialog must be able to attribute an answer, not just render the
+    # question. ``PermissionPrompt``/``PermissionAnswer`` are registered here as well as
+    # nested inside the row, because the prompt also travels on the SSE frame's open
+    # ``payload`` dict: a reducer that narrows it has to get the shape from the producer,
+    # and §13-D6's rule ("no configuration identity in a prompt") is only checkable in
+    # the client once the client has the field names.
+    Wire(Interrupt, "response"),
+    Wire(PermissionPrompt, "response"),
+    Wire(PermissionAnswer, "response"),
     # Threads.
     Wire(threads.ThreadView, "response"),
     Wire(threads.ActiveRunView, "response"),
@@ -162,6 +174,10 @@ WIRE: tuple[Wire, ...] = (
     Wire(messages.MessagePage, "response"),
     Wire(messages.PostMessageBody, "request"),
     Wire(messages.RunAccepted, "response"),
+    # Interrupts (T8.2): the badge page and the resolve pair.
+    Wire(interrupts.InterruptPage, "response"),
+    Wire(interrupts.ResolveBody, "request"),
+    Wire(interrupts.ResolveResponse, "response"),
     # Runs.
     Wire(runs.TokenTotals, "response"),
     Wire(runs.RunView, "response"),

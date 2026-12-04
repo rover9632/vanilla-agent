@@ -237,6 +237,43 @@ class InterruptRepo:
 
         return await self._db.read(op)
 
+    async def latest_for_tool_call(
+        self, principal: Principal, tool_call_id: int
+    ) -> InterruptRecord | None:
+        """The newest wait recorded against one ``tool_call`` row, or ``None``.
+
+        This is the read that makes a **cross-restart approval** deliverable
+        (docs/plan.md T8.2): a resumed run re-dispatches the call that was parked, the
+        gate answers ``ask`` again as if nothing had happened (its snapshot has no
+        memory of the wait), and the answer of record is not a resurrected Future — it
+        is this row. ``tool_call_id`` rather than ``(run_id, call_id)`` because the
+        ``interrupt`` table already names the call it belongs to, and the row id is the
+        one key that survives a restart.
+
+        Newest, not "the" one: more than one wait can legitimately be recorded for the
+        same call across a resume (a re-ask after a config generation change), and the
+        live answer is the latest one — an older settled row is history, and history is
+        what the other reads are for.
+
+        Ownership is the run JOIN again (§8.2): a foreign caller reads ``None``, never
+        "forbidden", and cannot learn that the approval exists.
+        """
+        tcid = int(tool_call_id)
+        user_id = principal.user_id
+        cols = f"i.{_INTERRUPT_COLUMNS.replace(', ', ', i.')}"
+
+        def op(conn) -> InterruptRecord | None:
+            row = conn.execute(
+                f"SELECT {cols} FROM interrupt i"
+                " JOIN run r ON r.id = i.run_id"
+                " WHERE i.tool_call_id = ? AND r.user_id = ?"
+                " ORDER BY i.created_at DESC, i.id DESC LIMIT 1",
+                (tcid, user_id),
+            ).fetchone()
+            return _record(row) if row is not None else None
+
+        return await self._db.read(op)
+
     async def list(
         self,
         principal: Principal,

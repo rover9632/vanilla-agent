@@ -100,7 +100,7 @@ What is deliberately not here
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -314,6 +314,25 @@ class LoopDeps:
         return self.clock or clock_mod.get_clock()
 
 
+@dataclass(frozen=True)
+class ResumePoint:
+    """The calls a **resumed** run must answer before it asks the model anything.
+
+    T8.2's crash recovery, stated as the one fact the loop cannot derive: an assistant
+    turn whose tool call is still unanswered is *normally* a hole to patch (see
+    :func:`repair_history`), and *occasionally* a question that was answered while nobody
+    was watching. Only the caller knows which — :meth:`app.agent.assembly.RunAssembler.
+    resume` reads the ``tool_call`` rows and their settled interrupts, then says "these
+    ones are live, dispatch them".
+
+    Presence rather than emptiness is the signal: a resumed run with nothing pending still
+    runs under a different config generation than the one its row names, and that changes
+    the consistency check (see :func:`_require_consistent`).
+    """
+
+    calls: tuple[ModelToolCall, ...] = ()
+
+
 # ---------------------------------------------------------------------------
 # Result
 # ---------------------------------------------------------------------------
@@ -347,8 +366,18 @@ class LoopResult:
 
 def repair_history(
     messages: Sequence[ModelMessage],
+    *,
+    pre_answered: Collection[str] = (),
 ) -> tuple[tuple[ModelMessage, ...], tuple[str, ...]]:
     """Make a stored history sendable, and report what was changed.
+
+    *pre_answered* names call ids that are **about to be answered for real** — T8.2's
+    resume path, where the assistant turn that opened them is still the last thing in the
+    conversation and the approval that was parked on them has just arrived. Leaving them
+    out of the synthesis is not an optimization: a synthesized answer plus the real one is
+    two ``tool`` messages for one call id, which is the exact provider-invalid shape this
+    function exists to remove. Ids that are not in the history at all are simply absent
+    from both sets, so a caller may pass the whole resume list unfiltered.
 
     A resumed thread can carry two provider-invalid shapes, both produced by
     runs that ended unexpectedly (§4's "历史完整性可查不拒构造" is precisely why
@@ -372,12 +401,15 @@ def repair_history(
     """
     _unanswered, stray = check_tool_call_integrity(messages)
     stray_set = set(stray)
+    waiting = set(pre_answered)
     notes: list[str] = []
 
     # Pass 1: drop stray results, and record which call ids *are* answered by a
-    # surviving tool message.
+    # surviving tool message. The ids this run is about to answer itself join that set
+    # here rather than in pass 2, because "answered" is one question and a resume must
+    # not have to restate it in two places to be believed.
     kept: list[ModelMessage] = []
-    answered: set[str] = set()
+    answered: set[str] = set(waiting)
     dropped = 0
     for message in messages:
         if message.role.value == "tool":
@@ -411,6 +443,14 @@ def repair_history(
             )
     if synthesized:
         notes.append(f"repaired_unanswered_calls:{synthesized}")
+    # The ids this run will answer itself are recorded rather than quietly skipped:
+    # "this run continued an approval that arrived while no task held it" is the one
+    # fact that makes the following turn's tool rows understandable (T8.2).
+    resumed = sum(
+        1 for message in kept for call in message.tool_calls if call.id in waiting
+    )
+    if resumed:
+        notes.append(f"resumed_pending_calls:{resumed}")
     return tuple(repaired), tuple(notes)
 
 
@@ -424,6 +464,7 @@ async def run_turns(
     *,
     identity: RunTarget,
     history: Sequence[ModelMessage] = (),
+    resume: ResumePoint | None = None,
 ) -> LoopResult:
     """Drive one run to a terminal state. See the module docstring for the
     taxonomy; :class:`LoopDeps` for what must be injected.
@@ -435,6 +476,10 @@ async def run_turns(
     is known without a query, and re-reading would let a concurrent writer into
     this run's context (invariant #1).
 
+    *resume* names the parked calls a **resumed** run answers first (T8.2). It is the
+    only parameter that may relax the row/consistency check below, and it cannot relax
+    the model half of it — see :func:`_require_consistent`.
+
     Raises only for ``LoopDeps`` misuse: :class:`app.core.errors.NotFoundError`
     when the named run is absent, and ``ValueError`` when the run row and the injected
     :class:`ContextBuilder` disagree (that is a wiring bug in the caller, and
@@ -444,9 +489,21 @@ async def run_turns(
     run = await deps.runs.get(identity.principal, identity.run_id)
     if run is None:
         raise NotFoundError("run not found")
-    _require_consistent(run, params.model, params.config_version)
+    _require_consistent(
+        run, params.model, params.config_version, resumed=resume is not None
+    )
 
-    repaired, notes = repair_history(history)
+    resumed_calls = () if resume is None else resume.calls
+    if resume is not None and run.config_version != params.config_version:
+        # Recorded before anything else is appended, so the note is in the params
+        # snapshot of every exit path — including a run that fails on its first turn.
+        notes = (f"resumed_on_config_version:{params.config_version}",)
+    else:
+        notes = ()
+    repaired, repair_notes = repair_history(
+        history, pre_answered=[call.id for call in resumed_calls]
+    )
+    notes = _merge_notes(notes, repair_notes)
     context: list[ModelMessage] = list(repaired)
     clock = deps.time
     started = clock.monotonic()
@@ -462,6 +519,13 @@ async def run_turns(
     total_tokens = 0
     message_ids: list[str] = []
     final_text = ""
+    # Seconds this run spent waiting for a **human** (T8.2), subtracted from the
+    # wall-clock budget at each turn boundary: ``wall_clock_s`` bounds what the agent
+    # takes, and its default (1800) is the same order as the approval window, so an
+    # unanswered-for-ten-minutes permission question would otherwise be the reason a run
+    # reports ``wall_clock_exceeded`` — the same principle T6.2 applied to
+    # ``tool_call.duration_ms``, one level up.
+    waited_s = 0.0
 
     last_built: BuiltContext | None = None
     message_open = False
@@ -516,13 +580,27 @@ async def run_turns(
         await _announce_running(
             deps, identity, notes=notes, history_len=len(context), turn_budget=max_turns
         )
+        if resumed_calls:
+            # Answered first, asked second. The cancel check comes *before* the dispatch
+            # because a run the user cancelled while their question sat unanswered must not
+            # execute the thing they just declined to wait for; and the dispatch comes
+            # before any model call because the history is invalid until every call the
+            # assistant opened has an answer behind it (§4's pairing rule).
+            if await deps.is_cancelled(identity):
+                return await finish(RunOutcome.CANCELLED)
+            outcomes, outcome_notes = await _dispatch_calls(
+                deps, identity, calls=resumed_calls
+            )
+            notes = _merge_notes(notes, outcome_notes)
+            context = _splice_tool_results(context, outcomes)
+            waited_s += sum(outcome.waited_ms for outcome in outcomes) / 1000.0
         # The budget starts where the row already is, not at 1: T8 resumes an
         # interrupted run on the *same* row, so a run that already spent 4 of
         # 30 turns must not be given 30 more (§8.10's per-run gate).
         for turn_index in range(turn_count + 1, max_turns + 1):
             if await deps.is_cancelled(identity):
                 return await finish(RunOutcome.CANCELLED)
-            elapsed = clock.monotonic() - started
+            elapsed = clock.monotonic() - started - waited_s
             if elapsed >= params.wall_clock_s:
                 return await finish(
                     RunOutcome.FAILED,
@@ -586,10 +664,16 @@ async def run_turns(
                 return await finish(RunOutcome.FAILED, CONTENT_FILTERED)
 
             if turn.tool_calls:
-                context, outcome_notes = await _answer_calls(
-                    deps, identity, calls=turn.tool_calls, context=context
+                outcomes, outcome_notes = await _dispatch_calls(
+                    deps, identity, calls=turn.tool_calls
                 )
                 notes = _merge_notes(notes, outcome_notes)
+                # Model order, and the tail: this turn's assistant message is already
+                # the last thing in the context, so "after the turn that opened them"
+                # and "at the end" are the same position here (T8.2's resume path is the
+                # one case where they differ — see :func:`_splice_tool_results`).
+                context.extend(_tool_message(outcome) for outcome in outcomes)
+                waited_s += sum(o.waited_ms for o in outcomes) / 1000.0
                 continue
 
             return await finish(RunOutcome.COMPLETED)
@@ -750,14 +834,20 @@ async def _forward(
             )
 
 
-async def _answer_calls(
+async def _dispatch_calls(
     deps: LoopDeps,
     identity: RunTarget,
     *,
     calls: Sequence[ModelToolCall],
-    context: list[ModelMessage],
-) -> tuple[list[ModelMessage], tuple[str, ...]]:
-    """Answer every call the assistant made, in order, and keep the history paired.
+) -> tuple[list[ToolOutcome], tuple[str, ...]]:
+    """Answer every call the assistant made, in model order.
+
+    Returns the outcomes and the notes — the *history* is the caller's business, because
+    the two places that answer calls put the answers in different positions: a live turn
+    appends (its assistant message is already last), while a resumed run splices (the
+    turn that opened the calls is not, T8.2). Getting one row into both places is the
+    provider-invalid shape :func:`check_tool_call_integrity` exists to catch, so the
+    decision is made once, by the caller, instead of twice by convention.
 
     Unwired (M4) or missing from the runner's answer both get a refusal result
     rather than silence: an unanswered call makes the *next* request invalid for
@@ -829,8 +919,51 @@ async def _answer_calls(
                 artifact_id=outcome.artifact_id,
             ).model_dump(),
         )
-        context.append(_tool_message(outcome))
-    return context, tuple(notes)
+    return list(ordered), tuple(notes)
+
+
+def _splice_tool_results(
+    context: list[ModelMessage],
+    outcomes: Sequence[ToolOutcome],
+) -> list[ModelMessage]:
+    """Put each answered call **behind the assistant message that opened it**.
+
+    The same placement rule :func:`repair_history` documents for the rows it synthesizes
+    (plan §4: a ``tool`` message must follow the turn that called it, and §7's ``/steer``
+    can land a user row in between): appending at the tail would take a history the
+    provider accepts and hand it back one a strict gateway answers 400 to — which, for a
+    resumed run, would make the thread permanently unresumable, the opposite of the point.
+
+    A call whose opening assistant turn is the last message lands in the same place the
+    live path would have put it, so the two paths agree byte for byte.
+    """
+    opener_at: dict[str, int] = {}
+    for at, message in enumerate(context):
+        for call in message.tool_calls:
+            # First opener wins: an id that appears twice in one conversation is already
+            # the malformed shape T6.2 refuses at dispatch, and placing its answer behind
+            # the first turn is the only reading that keeps any request sendable.
+            opener_at.setdefault(call.id, at)
+    inserts: dict[int, list[ModelMessage]] = {}
+    tail: list[ModelMessage] = []
+    for outcome in outcomes:
+        at = opener_at.get(outcome.call.id)
+        message = _tool_message(outcome)
+        if at is None:
+            # No assistant turn in this history opened it. Dropping it would be quieter;
+            # keeping it at the tail makes the next :func:`check_tool_call_integrity`
+            # report a *stray result* — a visible fact — instead of an answer that simply
+            # never existed. Reachable only if the caller's resume list and the rows
+            # disagree, which is a wiring bug worth seeing.
+            tail.append(message)
+            continue
+        inserts.setdefault(at, []).append(message)
+    out: list[ModelMessage] = []
+    for at, message in enumerate(context):
+        out.append(message)
+        out.extend(inserts.get(at, ()))
+    out.extend(tail)
+    return out
 
 
 def _preview(content: str) -> str | None:
@@ -1122,7 +1255,9 @@ async def _emit(
     )
 
 
-def _require_consistent(run: Run, model: str, config_version: int) -> None:
+def _require_consistent(
+    run: Run, model: str, config_version: int, *, resumed: bool = False
+) -> None:
     """Refuse to run a row whose recorded capabilities disagree with the
     injected snapshot.
 
@@ -1130,6 +1265,22 @@ def _require_consistent(run: Run, model: str, config_version: int) -> None:
     only way to keep that promise is to make the one place two authorities could
     disagree fail loudly at the boundary instead of spending tokens under a
     model the row does not claim.
+
+    ``resumed`` relaxes **one half** of that, and the split is the whole point.
+    :attr:`run.config_version` names a config *generation*, and generations are
+    process-scoped (:meth:`app.config.snapshot.ConfigStore.bootstrap` starts every
+    process at 1) — so a run continued after a restart cannot be handed its birth
+    snapshot back, by construction rather than by oversight. The row's value is
+    therefore kept as the evidence of what the run *started* on (it is never rewritten:
+    a run row is a record), the resumed segment runs on the snapshot the caller built,
+    and the difference is recorded as a note in ``run.params_json``
+    (:func:`app.agent.assembly.RunAssembler.resume` owns that decision and its
+    precondition — a thread is only resumed when the current generation is the one this
+    process would give any new run, so the note is the only lie available, and it is a
+    note about a number, not about what the model may do).
+    What ``resumed`` does **not** relax is the model: a row that records a different
+    model than the request will be built for is a capability claim the transcript
+    already contradicts, and no restart makes that a generation-numbering artifact.
     """
     if run.model != model:
         raise ValueError(
@@ -1138,11 +1289,15 @@ def _require_consistent(run: Run, model: str, config_version: int) -> None:
             " from a different snapshot than the one this run was created with"
         )
     if run.config_version != config_version:
-        raise ValueError(
-            f"run {run.id} records config_version {run.config_version} but the"
-            f" injected snapshot is version {config_version}: a run must hold"
-            " the snapshot it was born with"
-        )
+        if not resumed:
+            raise ValueError(
+                f"run {run.id} records config_version {run.config_version} but the"
+                f" injected snapshot is version {config_version}: a run must hold"
+                " the snapshot it was born with"
+            )
+        # The one legal disagreement in this file, and it is written down rather than
+        # hidden: the resumed segment's own generation goes into params_json below.
+        return
 
 
 def _safe_error_details(exc: ProviderError) -> dict[str, Any]:
@@ -1192,6 +1347,7 @@ __all__ = [
     "EventSink",
     "LoopDeps",
     "LoopResult",
+    "ResumePoint",
     "RunOutcome",
     "RunTarget",
     "ToolOutcome",

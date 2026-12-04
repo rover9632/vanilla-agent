@@ -143,6 +143,29 @@ export type EventType =
   | "error"
   | "heartbeat";
 
+export interface Interrupt {
+  id: string;
+  run_id: string;
+  tool_call_id: number | null;
+  type: "permission" | "question" | "plan_approval" | "elicitation";
+  prompt: {
+    [k: string]: unknown;
+  };
+  status: "pending" | "resolved" | "expired" | "cancelled";
+  response: {
+    [k: string]: unknown;
+  } | null;
+  created_at: string;
+  timeout_at: string;
+  resolved_at: string | null;
+  resolver_user_id: string | null;
+}
+
+export interface InterruptPage {
+  interrupts: Interrupt[];
+  truncated: boolean;
+}
+
 export interface InterruptRaisedPayload {
   interrupt_id: string;
   type: "permission" | "question" | "plan_approval" | "elicitation";
@@ -221,6 +244,21 @@ export interface PasswordChangeResponse {
   sessions_revoked: number;
 }
 
+export interface PermissionAnswer {
+  decision: "allow" | "deny";
+  scope: ("once" | "session") | null;
+}
+
+export interface PermissionPrompt {
+  tool: string;
+  kind: string;
+  target: string | null;
+  mode: string;
+  reason: string;
+  grant_pattern: string | null;
+  scopes: ("once" | "session")[];
+}
+
 export interface PostMessageBody {
   content: string;
   attachments?: {
@@ -236,6 +274,20 @@ export interface RegisterBody {
 
 export interface RegisterResponse {
   user: AuthUser;
+}
+
+export interface ResolveBody {
+  response?: {
+    [k: string]: unknown;
+  };
+  scope?: ("once" | "session") | null;
+}
+
+export interface ResolveResponse {
+  interrupt: Interrupt;
+  delivered: "waiter" | "resumed" | "recorded";
+  resume_reason: string | null;
+  resumed_calls: number;
 }
 
 export interface RunAccepted {

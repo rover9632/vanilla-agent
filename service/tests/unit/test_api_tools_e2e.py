@@ -35,6 +35,7 @@ are ``tests/docker/test_tools_sandbox_e2e.py``.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -398,34 +399,76 @@ async def test_a_disabled_tool_is_classified_not_merely_failed(
 async def test_the_gate_answers_before_the_sandbox_ever_sees_bash(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """Since T7.3 the bash refusal in this deployment is a PERMISSION answer, not a
-    substrate answer — and the ORDER is the point: the gate runs after arguments
-    validate and before the handler, so ``SANDBOX_MODE=off`` no longer even decides
-    what bash callers read. default mode + no bash-allow rule ⇒ ``ask`` ⇒ terminal
-    refusal naming approval (M8's channel), while ``permission_effect='ask'`` keeps
-    the audit question "what was refused for approval" answerable without parsing.
+    """Since T7.3 the bash answer in this deployment is a PERMISSION one, not a substrate
+    one — and the ORDER is the point: the gate runs after arguments validate and before
+    the handler, so ``SANDBOX_MODE=off`` does not decide what an unapproved bash caller
+    reads. Since T8.2 the same order is what makes the wait meaningful: default mode + no
+    bash-allow rule ⇒ ``ask`` ⇒ the call parks, the handler is never reached, and the
+    substrate's words appear only after a human said yes.
 
-    The ``sandbox_unavailable`` handler path itself stays covered where it lives —
-    ``tests/unit/test_tools_exec.py`` (the seam) and the docker suite; what THIS
-    file proves is that production cannot reach it without passing the gate.
+    That is the stronger version of the old assertion. While parked there is no
+    ``tool_call.*`` outcome frame at all (so nothing the handler could have said is on the
+    stream) and no ``started_at`` in the row; after the approval the handler does run, and
+    in this deployment its answer is the missing container — which is exactly the ordering
+    being pinned. The ``sandbox_unavailable`` handler path itself stays covered where it
+    lives (``tests/unit/test_tools_exec.py``, and the docker suite); what THIS file proves
+    is that production cannot reach it without passing the gate.
     """
+    _app, runtime = booted
     h = await served(booted, user, provider)
-    run_id, _thread, frames = await h.run(
-        call_turn("bash", '{"command": "echo hi"}'), ScriptedTurn.text("moved on")
+    thread_id = await new_thread(user)
+    provider.queue(
+        call_turn("bash", '{"command": "echo hi"}', call_id="c0"),
+        ScriptedTurn.text("moved on"),
     )
-    outcome = payloads(frames, "tool_call.failed")[0]
-    assert outcome["status"] == "denied" and outcome["code"] == "denied", outcome
-    assert "approval" in outcome["preview"].lower()
-    assert "sandbox" not in outcome["preview"].lower(), (
-        "the handler never ran; its words must not appear"
-    )
+    posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "go"})
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+
+    parked = await _wait_for_pending(user)
+    assert parked["run_id"] == run_id, parked
     (row,) = await h.tool_rows(run_id)
-    assert row.status == "denied" and row.started_at is None, (
+    assert row.status == "pending" and row.started_at is None, (
         "an asked call never ran — the row may not claim a start"
     )
-    assert row.permission_effect == "ask"
-    # attribute default answered: there is no rule to point a refusal at
-    assert row.rule_source is None
+    # Nothing was announced about the call's outcome, because nothing decided it: the
+    # frames so far are the streaming turn plus interrupt.raised.
+    events = await user.get(f"/runs/{run_id}/events", limit=200)
+    types = [e["type"] for e in events.json()["events"]]
+    assert "interrupt.raised" in types and "tool_call.failed" not in types, types
+
+    answered = await user.post(
+        f"/interrupts/{parked['id']}/resolve",
+        json={"response": {"decision": "allow"}, "scope": "once"},
+    )
+    assert answered.status_code == 200, answered.text
+    await wait_status(user, run_id, "completed")
+    (row,) = await h.tool_rows(run_id)
+    assert row.started_at is not None and row.permission_effect == "ask"
+    assert row.grant_scope == "once"
+    # The handler ran only now, and its own words are the answer.
+    events = await user.get(f"/runs/{run_id}/events", limit=200)
+    previews = [
+        e["payload"].get("preview") or ""
+        for e in events.json()["events"]
+        if e["type"] == "tool_call.failed"
+    ]
+    assert any("sandbox" in p.lower() for p in previews), previews
+    assert runtime.grants.observed_threads() == 0
+
+
+async def _wait_for_pending(user: Session) -> dict[str, Any]:
+    """The first pending interrupt, once the run has parked (poll, never sleep)."""
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while True:
+        page = await user.get("/interrupts", status="pending")
+        assert page.status_code == 200, page.text
+        rows = page.json()["interrupts"]
+        if rows:
+            return dict(rows[0])
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("the ask never parked")
+        await asyncio.sleep(0.01)
 
 
 async def test_malformed_arguments_are_the_registrys_answer(
@@ -480,20 +523,17 @@ async def test_a_tool_that_answered_badly_is_the_tools_own_failure(
 async def test_a_refused_call_is_recorded_as_denied_with_its_rule_line(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """The parked assertion, now live: the engine exists, so a refused call is
-    recorded through the FULL stack with the evidence the §6 row promises.
-
-    Two refusals, two distinct audits — and the third path (allow) is already
-    the read_file card above, so this file covers all three of T7.3's
-    acceptance words:
+    """A refused call is recorded through the FULL stack with the evidence the §6 row
+    promises, and the third path (allow) is already the ``read_file`` card above.
 
     * ``rm -rf`` hits the shipped DENY rule: row ``denied``/``permission_effect
-      = 'deny'`` and ``rule_source`` naming the rule's LINE — the line lives in
-      the column, which no endpoint serves, and never in the model-readable
-      result text (§13-D6, T7.6).
-    * ``git status`` hits the shipped ASK rule: same terminal shape (no channel
-      until M8) but ``permission_effect = 'ask'`` and the ask rule's line —
-      deny-vs-ask stays answerable by column, never by parsing prose.
+      = 'deny'`` and ``rule_source`` naming the rule's LINE — the line lives in the
+      column, which no endpoint serves, and never in the model-readable result text
+      (§13-D6, T7.6).
+
+    A DENY is still terminal here because a deny is not a question: T8.2 parked the
+    ``ask`` path onto an interrupt and left this one alone, which is the assertion worth
+    reading — the upgrade had to reach no row, no code and no column that a deny uses.
     """
     h = await served(booted, user, provider)
     run_id, _thread, frames = await h.run(
@@ -515,16 +555,12 @@ async def test_a_refused_call_is_recorded_as_denied_with_its_rule_line(
     for identity in ("config/", "permissions.yaml"):
         assert identity not in denied_text, denied_text
 
-    run_id2, _t2, frames2 = await h.run(
-        call_turn("bash", '{"command": "git status"}', call_id="c1"),
-        ScriptedTurn.text("understood"),
-    )
-    (asked,) = await h.tool_rows(run_id2)
-    assert (asked.status, asked.permission_effect) == ("denied", "ask")
-    assert asked.rule_source == _shipped_rule_label("bash(git *)")
-    (asked_text,) = [o["preview"] for o in payloads(frames2, "tool_call.failed")]
-    assert "bash(git *)" in asked_text and "git 会改动仓库状态" in asked_text
-    assert "permissions.yaml" not in asked_text
+    # The ASK half of this assertion changed shape in T8.2: a call that needs approval no
+    # longer ends ``denied``, it sits ``pending`` with an interrupt row beside it, and the
+    # flow that answers it is asserted end to end in ``test_api_hitl_e2e.py`` (including
+    # that ``permission_effect='ask'`` and ``rule_source`` still name the asking rule
+    # there). What this file keeps is the half that never needed M8: a DENY is terminal,
+    # and deny-vs-ask stay two answerable questions in columns, not in prose.
 
 
 # ---------------------------------------------------------------------------

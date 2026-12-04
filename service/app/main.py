@@ -66,6 +66,7 @@ from app.agent.sse import EventHub
 from app.api.auth import build_router as build_auth_router
 from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
+from app.api.interrupts import build_router as build_interrupts_router
 from app.api.messages import build_router as build_messages_router
 from app.api.runs import build_router as build_runs_router
 from app.api.stream import build_router as build_stream_router
@@ -92,6 +93,7 @@ from app.db.threads import ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
 from app.hitl.interrupts import InterruptService
+from app.hitl.permission import PermissionApprovals
 from app.permissions.grants import SessionGrantStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
@@ -167,6 +169,12 @@ class Runtime:
     #: the waiter futures are process memory, so a second instance would park
     #: waits that the first one cannot wake (ADR-014's one memory, one node).
     hitl: InterruptService
+    #: What a permission ``ask`` means on both sides of the wait (T8.2): the channel
+    #: every run's dispatcher parks on, and the only writer of a session grant in the
+    #: process. One instance for both jobs because they must agree by construction —
+    #: the pattern the card quotes is the pattern the resolve handler mints, and a
+    #: second object would be a second answer to "what did the user approve".
+    approvals: PermissionApprovals
     #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
     #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
     #: the assembler because T12.x's hooks and T13.x's export paths need the same one
@@ -310,6 +318,22 @@ async def build_runtime(
     # (§13-D4). Deliberately NOT in the DB: a durable grant would be a rule source
     # no review ever read (ADR-015).
     grants = SessionGrantStore()
+    # Permission HITL (T8.2): the channel every run's dispatcher parks an ``ask`` on, and
+    # the only writer of a session grant in this process. Built here because it needs both
+    # of the objects above; one instance for both jobs because they must agree by
+    # construction — the pattern the approval card quotes is the pattern the resolve
+    # handler mints, and a second object would be a second answer to "what did the user
+    # approve". ``current_version`` is read lazily on purpose: the generation a *resumed*
+    # run uses is whatever the store holds when the answer lands, so a reload between boot
+    # and resolve cannot mint a grant under a number that answers nothing (§13-D4).
+    approvals = PermissionApprovals(
+        hitl=hitl,
+        interrupts=interrupts,
+        runs=runs,
+        grants=grants,
+        audits=audit,
+        current_version=lambda: store.current.version,
+    )
     registries = ToolRegistries()
     sandbox, sandbox_probe = await _build_sandbox(env, store)
 
@@ -334,6 +358,7 @@ async def build_runtime(
         sandbox=sandbox,
         data_dir=env.data_dir,
         grants=grants,
+        approvals=approvals,
     )
     return Runtime(
         env=env,
@@ -350,6 +375,7 @@ async def build_runtime(
         grants=grants,
         interrupts=interrupts,
         hitl=hitl,
+        approvals=approvals,
         artifacts=artifacts,
         sandbox=sandbox,
         sandbox_probe=sandbox_probe,
@@ -530,6 +556,10 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
         build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)
     )
     api.include_router(build_stream_router(threads, runs, runtime.events))
+    # T8.2's HITL pair. The route module holds no policy of its own: the answer's shape,
+    # the grant it may mint, and the resume it triggers all live in
+    # :mod:`app.hitl.permission` and :meth:`RunAssembler.resume`.
+    api.include_router(build_interrupts_router(runtime.approvals, runtime.assembler))
     app.include_router(api, prefix="/api/v1")
 
     app.add_middleware(CsrfMiddleware, api_prefix="/api/v1")

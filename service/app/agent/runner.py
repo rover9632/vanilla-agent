@@ -103,6 +103,7 @@ from app.agent.loop import (
     INTERNAL_ERROR,
     LoopDeps,
     LoopResult,
+    ResumePoint,
     RunOutcome,
     RunTarget,
     run_turns,
@@ -205,11 +206,18 @@ class RunSpec:
 
     ``deps.cancel`` is honoured, never replaced: :meth:`RunManager.start`
     composes the in-process token with whatever probe the caller supplied.
+
+    ``resume`` is T8.2's continuation marker — the calls a restarted run must answer
+    before it asks the model anything. ``None`` (every run this process started from a
+    message) leaves the loop's history repair in charge of any hole, exactly as before;
+    carrying it here rather than in ``deps`` is deliberate, because it describes *this
+    turn sequence*, not a capability the loop reaches through.
     """
 
     identity: RunTarget
     deps: LoopDeps
     history: Sequence[ModelMessage] = ()
+    resume: ResumePoint | None = None
 
     def __post_init__(self) -> None:
         if not self.identity.run_id.strip() or not self.identity.thread_id.strip():
@@ -887,7 +895,12 @@ class RunManager:
         """
         deps = self._deps_with_cancel(handle, spec.deps)
         try:
-            result = await run_turns(deps, identity=spec.identity, history=spec.history)
+            result = await run_turns(
+                deps,
+                identity=spec.identity,
+                history=spec.history,
+                resume=spec.resume,
+            )
         except asyncio.CancelledError:
             report = await self._record(
                 spec.identity, RunOutcome.CANCELLED, TerminalBy.CANCEL

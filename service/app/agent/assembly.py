@@ -134,8 +134,14 @@ from pathlib import Path
 from typing import Any, Final
 
 from app.agent.context import ContextBuilder, ContextError, ThreadParams, render_history
-from app.agent.loop import INTERNAL_ERROR, LoopDeps, RunOutcome, RunTarget
-from app.agent.model import ModelClient, ModelMessage
+from app.agent.loop import (
+    INTERNAL_ERROR,
+    LoopDeps,
+    ResumePoint,
+    RunOutcome,
+    RunTarget,
+)
+from app.agent.model import ModelClient, ModelMessage, ModelToolCall
 from app.agent.openai_client import OpenAIModelClient
 from app.agent.runner import RunHandle, RunManager, RunSpec
 from app.agent.sse import EventHub
@@ -153,13 +159,18 @@ from app.core.principal import Principal
 from app.db.messages import Message, MessageRepo, PartInput
 from app.db.runs import Run, RunRepo
 from app.db.threads import Thread, ThreadRepo
-from app.db.tool_calls import ToolCallRepo
+from app.db.tool_calls import ToolCallRecord, ToolCallRepo
 from app.db.usage import UsageRepo
 from app.permissions.engine import PermissionEngine
 from app.permissions.grants import SessionGrantStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
-from app.tools.dispatcher import ArtifactWriter, ToolDispatcher, ToolGate
+from app.tools.dispatcher import (
+    ApprovalChannel,
+    ArtifactWriter,
+    ToolDispatcher,
+    ToolGate,
+)
 from app.tools.registry import ToolRegistry, ToolRegistryError
 from app.workspace.paths import WorkspacePaths
 
@@ -170,6 +181,14 @@ _logger = get_logger("vanilla.agent.assembly")
 #: is exactly what T4.5's boot sweep exists to clean up — and it is not an
 #: ``internal_error``, which would say "our bug" about a client's double-click.
 DUPLICATE_CLIENT_MSG: Final = "duplicate_client_msg_id"
+
+#: A parked run this process cannot continue, recorded instead of re-driven
+#: (:meth:`RunAssembler.resume`'s fourth check): the current generation resolves a
+#: different model than the row claims, so the transcript and the capabilities would
+#: disagree from the first token. ``run.error_code`` is free-form text (§6), and this is
+#: the one code that means "the answer landed, the run could not" — distinct from
+#: ``process_restarted``, which the boot sweep writes for a run nobody answered.
+NOT_RESUMABLE: Final = "not_resumable"
 
 #: A message is a prompt, not a document. Stored verbatim and replayed into every
 #: later request of this thread, so one oversized turn would degrade the thread for its
@@ -497,6 +516,71 @@ class SubmittedRun:
         return self.started
 
 
+@dataclass(frozen=True)
+class ResumedRun:
+    """The answer to one :meth:`RunAssembler.resume`.
+
+    ``started=False`` is never an exception: a run that cannot be continued is a fact
+    about a row, and the caller (T8.2's resolve route) reports it beside an answer that
+    definitely landed. ``reason`` is the machine-readable why — a run status, ``live``,
+    ``model_changed``, ``tools_unwired``, ``thread_archived``, ``start_refused``.
+
+    ``unattributed`` counts pending ``tool_call`` rows this resume could **not** place
+    back into the conversation (their assistant turn is not in the history — a row written
+    by a build older than this one, or a repair that dropped the turn). They are reported
+    rather than dispatched blindly: a call the model never made would answer nothing, and
+    a stray tool message makes every later request for the thread invalid (§4).
+    """
+
+    run_id: str
+    thread_id: str
+    started: bool
+    reason: str | None = None
+    resumed_calls: int = 0
+    unattributed: int = 0
+    handle: RunHandle | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.started
+
+
+def _resumable_calls(
+    history: Sequence[ModelMessage], rows: Sequence[ToolCallRecord]
+) -> tuple[tuple[ModelToolCall, ...], dict[str, int], int]:
+    """The parked calls of a resumed run: ``(calls, call_id -> row id, unattributed)``.
+
+    The **history is the source of the arguments**, not the ``tool_call`` row: the
+    assistant part stores the model's own JSON text verbatim (T4.4) and that byte-for-byte
+    value is what the registry validates and what the approval card quoted, so a resume
+    that re-dispatched a re-serialized dict could present the user a call slightly
+    different from the one they answered. The row's ``args_json`` (persisted since this
+    milestone) stays the audit of what the handler was given — a record, not an input.
+
+    Only ``pending`` rows qualify. A row that reached a terminal state belongs to a turn
+    whose tool message is already in the history, and re-dispatching it would run a handler
+    twice for one audit row — the case :meth:`ToolDispatcher._invoke`'s ``mark_running`` CAS
+    exists to refuse; this function is where that refusal stops being needed.
+    """
+    open_calls: dict[str, ModelToolCall] = {}
+    for message in history:
+        for call in message.tool_calls:
+            open_calls.setdefault(call.id, call)
+    calls: list[ModelToolCall] = []
+    row_ids: dict[str, int] = {}
+    unattributed = 0
+    for row in rows:
+        if row.status != "pending":
+            continue
+        call = open_calls.get(row.call_id)
+        if call is None:
+            unattributed += 1
+            continue
+        calls.append(call)
+        row_ids[call.id] = row.id
+    return tuple(calls), row_ids, unattributed
+
+
 # ---------------------------------------------------------------------------
 # The assembler
 # ---------------------------------------------------------------------------
@@ -641,6 +725,14 @@ class RunAssembler:
         #: "grants exist but nothing remembers them" is not a posture anyone
         #: would choose deliberately.
         grants: SessionGrantStore | None = None,
+        #: T8.2 seam: the HITL wait an ``ask`` parks on
+        #: (:class:`app.tools.dispatcher.ApprovalChannel`, implemented by
+        #: :class:`app.hitl.permission.PermissionApprovals`). Injected rather than built
+        #: here because its lifetime is the process's — the waiter registry is one memory
+        #: (ADR-014) — and ``None`` is a real deployment posture, not a missing one: with
+        #: no channel an ask keeps M7's terminal refusal, because the alternative
+        #: (parking a call nobody can answer) is the dangling state invariant #4 forbids.
+        approvals: ApprovalChannel | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -670,6 +762,7 @@ class RunAssembler:
         self._clock = clock
         self._gate_factory = gate_factory
         self._grants = grants if grants is not None else SessionGrantStore()
+        self._approvals = approvals
         if not self._tools_ready:
             # One INFO line, at boot, naming what is missing. The alternative — a
             # silent tool-less run — is how T6.6's hand-off note predicted this would
@@ -972,6 +1065,182 @@ class RunAssembler:
                     )
                 raise
 
+    # —— the resume entry point (T8.2) ——
+
+    async def resume(self, principal: Principal, run_id: str) -> ResumedRun:
+        """Continue a run that is parked on an answer this process just received.
+
+        The counterpart of :meth:`submit` for the one case M8 creates: a run row is
+        ``awaiting_input``, its task died with an earlier process, and
+        :meth:`app.hitl.permission.PermissionApprovals.answer` has now settled the wait
+        (docs/plan.md T8.2's "重启后同一 interrupt 可 resolve，run 继续"). Nothing here
+        invents a new run or a new message — the same row is supervised again, its turn
+        budget continues from ``run.turn_count`` (the loop reads it from the row, §4), and
+        the calls it was parked on are handed to the loop to answer *before* it asks the
+        model anything (:class:`app.agent.loop.ResumePoint`).
+
+        Four checks decide it, in this order, each refusing for a reason a caller can act
+        on rather than an exception:
+
+        1. **the row is ``awaiting_input``** — any other active state means something else
+           owns this run's continuation, and a terminal row is a record (:attr:`RunReport`'s
+           absorbing rule), not a resumable handle.
+        2. **no task here supervises it** — :meth:`RunManager.start` would refuse the
+           collision anyway, and reporting ``live`` beats raising a 409 on a request whose
+           answer definitely landed.
+        3. **the thread is still open** — writing a turn into an archived conversation is
+           not a continuation of anything.
+        4. **the current snapshot resolves the model the row names** — the one half of
+           invariant #6 a restart cannot paper over. A row that records a different model
+           is retired to a recorded ``not_resumable`` rather than run under capabilities its
+           own transcript contradicts; the generation *number* is the half that is allowed
+           to differ, and the loop notes it (:func:`app.agent.loop._require_consistent`).
+
+        Under the same per-thread lock :meth:`submit` takes, so a resume and a new message
+        cannot both decide a thread has no live run.
+        """
+        run = await self._runs.get(principal, run_id)
+        if run is None:
+            raise NotFoundError("run not found")
+        async with self._gate.hold(run.thread_id):
+            # Re-read under the lock: the check below is check-then-act like submit's own,
+            # and the race it must not lose is the one where a submit archived or cancelled
+            # the thread's run while this call was waiting for the gate.
+            run = await self._runs.get(principal, run_id)
+            if run is None:
+                raise NotFoundError("run not found")
+            if run.status != "awaiting_input":
+                return ResumedRun(
+                    run_id, run.thread_id, started=False, reason=run.status
+                )
+            if self._runner.live(run_id) is not None:
+                return ResumedRun(run_id, run.thread_id, started=False, reason="live")
+            thread = await self._threads.get(principal, run.thread_id)
+            if thread is None:
+                raise NotFoundError("thread not found")
+            if thread.status != "open":
+                return ResumedRun(
+                    run_id, run.thread_id, started=False, reason="thread_archived"
+                )
+            snapshot = self._store.current
+            registry = (
+                self._registries.get(snapshot) if self._registries is not None else None
+            )
+            builder = self._context(
+                snapshot,
+                thread,
+                tools=registry.catalog() if registry is not None else (),
+            )
+            if builder.params.model != run.model:
+                await self._retire(
+                    principal,
+                    run,
+                    RunOutcome.FAILED,
+                    NOT_RESUMABLE,
+                    why="the current generation resolves a different model",
+                )
+                return ResumedRun(
+                    run_id, run.thread_id, started=False, reason="model_changed"
+                )
+            if not self._tools_ready:
+                # Checked after the model, because the two refusals are not equally
+                # permanent: an unwired build leaves the row where it is (the wiring is a
+                # property of this process, and the next one may have it — and the answer
+                # is already durable either way), while a row naming a model that no
+                # longer resolves can never be driven again anywhere. Starting a resumed
+                # run with no tool runner would re-ask a question its dispatcher cannot
+                # park, so it is refused rather than run into ``not_wired``.
+                return ResumedRun(
+                    run_id, run.thread_id, started=False, reason="tools_unwired"
+                )
+
+            assert self._tool_calls is not None  # narrowed by _tools_ready
+            lease = self._clients.acquire(snapshot)
+            recorder = self._hub.recorder(
+                principal, thread_id=run.thread_id, run_id=run_id
+            )
+            try:
+                history = render_history(await self._history(principal, run.thread_id))
+                calls, row_ids, orphaned = _resumable_calls(
+                    history.messages,
+                    await self._tool_calls.list_by_run(principal, run_id),
+                )
+                tools = await self._runner_tools(
+                    principal,
+                    run.thread_id,
+                    run_id,
+                    snapshot,
+                    registry,
+                    builder.params.permission_mode,
+                    resumed_calls=row_ids,
+                )
+                spec = RunSpec(
+                    identity=RunTarget(
+                        principal=principal, thread_id=run.thread_id, run_id=run_id
+                    ),
+                    deps=LoopDeps(
+                        runs=self._runs,
+                        messages=self._messages,
+                        usage=self._usage,
+                        context=builder,
+                        model=lease.client,
+                        events=recorder,
+                        tools=tools,
+                        clock=self._clock,
+                    ),
+                    history=history.messages,
+                    resume=ResumePoint(calls=calls),
+                )
+                try:
+                    handle = await self._runner.start(spec)
+                except (
+                    Exception
+                ) as exc:  # deliberately blind: same rule as submit step 10
+                    _logger.error(
+                        "a resumed run could not be started",
+                        exc_info=exc,
+                        extra={
+                            "run_id": run_id,
+                            "thread_id": run.thread_id,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                    await self._close_out(recorder, lease)
+                    await self._retire(
+                        principal,
+                        run,
+                        RunOutcome.FAILED,
+                        INTERNAL_ERROR,
+                        why="start refused",
+                    )
+                    return ResumedRun(
+                        run_id, run.thread_id, started=False, reason="start_refused"
+                    )
+            except BaseException:
+                # Same rule as submit's outermost handler: a row that exists without a
+                # task is a lie a later reader trusts, so it is retired, the borrowed
+                # pieces are returned, and the exception keeps travelling — it is the
+                # evidence, and the next boot's sweep is only the backstop.
+                await self._close_out(recorder, lease)
+                await self._retire(
+                    principal,
+                    run,
+                    RunOutcome.FAILED,
+                    INTERNAL_ERROR,
+                    why="resume failed",
+                )
+                raise
+            self._release_with_run(handle, lease, recorder)
+            return ResumedRun(
+                run_id,
+                run.thread_id,
+                started=True,
+                reason=None,
+                resumed_calls=len(calls),
+                unattributed=orphaned,
+                handle=handle,
+            )
+
     # —— pieces ——
 
     async def _runner_tools(
@@ -982,6 +1251,7 @@ class RunAssembler:
         snapshot: ConfigSnapshot,
         registry: ToolRegistry | None,
         mode: PermissionMode,
+        resumed_calls: Mapping[str, int] | None = None,
     ) -> ToolDispatcher | None:
         """This run's tool runner, or ``None`` when the build has no tool wiring.
 
@@ -1026,6 +1296,8 @@ class RunAssembler:
             sandbox=self._sandbox,
             clock=self._clock,
             gate=gate,
+            approvals=self._approvals,
+            resumed_calls=resumed_calls,
         )
 
     def _context(
@@ -1214,9 +1486,11 @@ __all__ = [
     "MAX_CLIENT_MSG_ID_CHARS",
     "MAX_CONTENT_CHARS",
     "MAX_HISTORY_PAGES",
+    "NOT_RESUMABLE",
     "ClientFactory",
     "ClientLease",
     "ProviderClients",
+    "ResumedRun",
     "RunAssembler",
     "SubmittedRun",
     "build_context",

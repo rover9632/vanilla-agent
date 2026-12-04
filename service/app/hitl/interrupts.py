@@ -59,9 +59,10 @@ from app.agent.events import (
     InterruptResolvedPayload,
 )
 from app.agent.runner import RunEventBus
-from app.core.errors import ConflictError
+from app.core import clock
+from app.core.errors import ConflictError, NotFoundError
 from app.core.principal import Principal
-from app.db.interrupts import InterruptRecord, InterruptRepo
+from app.db.interrupts import INTERRUPT_PENDING, InterruptRecord, InterruptRepo
 from app.db.runs import RunRepo
 
 log = logging.getLogger("app.hitl.interrupts")
@@ -77,6 +78,26 @@ DEFAULT_INTERRUPT_TIMEOUT_S: Final = 1800.0
 #: A wait's state as the wire sees it: the repo's vocabulary, restated as a
 #: :class:`~typing.Literal` for the pydantic model below.
 InterruptStatus = Literal["pending", "resolved", "expired", "cancelled"]
+
+
+def _seconds_until(stamp: str) -> float:
+    """Seconds from now until an ``interrupt.timeout_at`` value, negative if past.
+
+    Parsing rather than the repo's lexicographic comparison (the sweep that ages overdue
+    rows explains in its own docstring why text order is time order *there*): this one
+    needs a number, because it becomes the countdown for a live ``asyncio.timeout``, and
+    the ±1 s coarseness that docstring admits is invisible at a wait's scale either way. A
+    malformed stamp is treated as overdue — a row this module cannot read must not become
+    a wait that never ends.
+    """
+    try:
+        deadline = datetime.fromisoformat(stamp)
+    except ValueError:
+        log.warning(
+            "interrupt timeout_at %r is unparseable; treating it as overdue", stamp
+        )
+        return -1.0
+    return (deadline - clock.now()).total_seconds()
 
 
 class Interrupt(BaseModel):
@@ -199,6 +220,91 @@ class InterruptService:
             timeout_s=timeout,
             tool_call_id=tool_call_id,
         )
+        return await self._wait(
+            principal, record, run_id=run_id, thread_id=thread_id, timeout=timeout
+        )
+
+    async def await_open(
+        self,
+        principal: Principal,
+        interrupt_id: str,
+        *,
+        run_id: str,
+        thread_id: str,
+    ) -> Interrupt:
+        """Block on a wait that already exists, without announcing it again.
+
+        T8.2's cross-restart path. A run resumed after a process death re-dispatches
+        the call it was parked on, and a call whose question is *still* pending has to
+        park again rather than be asked twice: a second row for one question would be
+        two badges for one decision, and two answers that the row's CAS cannot arbitrate.
+
+        Differences from :meth:`raise_interrupt`, each for a fact that is already
+        durable: no row is written (the wait exists), no ``interrupt.raised`` is
+        published (the announcement happened when it opened — a reconnecting client
+        reads it from ``event_log`` or from ``GET /interrupts?status=pending``, which is
+        exactly why T8.1's boot sweep expires overdue rows *without* events), and the
+        deadline is the row's ``timeout_at`` rather than a fresh interval, so a restart
+        cannot extend a wait that was already halfway through.
+
+        A row that is already terminal is returned, not waited on — that is the answer
+        of record the resuming run needed, and the caller (:class:`app.hitl.permission.
+        PermissionApprovals`) reads it either way.
+        """
+        record = await self._interrupts.get(principal, interrupt_id)
+        if record is None:
+            raise NotFoundError("interrupt not found")
+        if record.status != INTERRUPT_PENDING:
+            return Interrupt.from_record(record)
+        remaining = _seconds_until(record.timeout_at)
+        if remaining <= 0:
+            # The deadline passed while nobody was watching. Settle it here rather than
+            # parking a wait that is already overdue: the boot sweep is the bound for
+            # rows no waiter ever returns to, and a run that just resumed is not one.
+            final, wrote = await self._interrupts.settle(
+                principal, record.id, status="expired"
+            )
+            if wrote:
+                await self._publish_resolved(
+                    principal, run_id, thread_id, final, status="expired"
+                )
+            return Interrupt.from_record(final)
+        return await self._wait(
+            principal,
+            record,
+            run_id=run_id,
+            thread_id=thread_id,
+            timeout=remaining,
+            announce=False,
+        )
+
+    def has_waiter(self, interrupt_id: str) -> bool:
+        """Whether a task **in this process** is parked on this wait.
+
+        The one question a resolver needs and cannot derive from the row: ``pending``
+        says nobody answered, not whether anybody is here to be woken. ``False`` is the
+        restart case (T8.2's ``/resolve`` resumes the run instead of waking it) and
+        never an error — the future is this process's memory, never the authority
+        (module docstring).
+        """
+        return interrupt_id in self._waiters
+
+    async def _wait(
+        self,
+        principal: Principal,
+        record: InterruptRecord,
+        *,
+        run_id: str,
+        thread_id: str,
+        timeout: float,
+        announce: bool = True,
+    ) -> Interrupt:
+        """The shared wait body: status → announcement → await → settle → restore.
+
+        Both entries want exactly this, and the ordering rules in this module's
+        docstring are the reason it is one block: the rollback seams are where a
+        half-opened wait becomes visible, so they must not be reimplemented twice.
+        """
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[InterruptRecord] = loop.create_future()
         self._waiters[record.id] = fut
@@ -211,7 +317,7 @@ class InterruptService:
                 self._waiters.pop(record.id, None)
                 await self._settle_quietly(principal, record.id)
                 raise
-            if self._events is not None:
+            if announce and self._events is not None:
                 try:
                     await self._events.emit(
                         principal=principal,
@@ -225,8 +331,8 @@ class InterruptService:
                         ).model_dump(),
                     )
                 except Exception as exc:
-                    # ``exc.__class__``, not ``type(exc)``: the ``type``
-                    # parameter of this method shadows the builtin.
+                    # ``exc.__class__``, not ``type(exc)``: ``type`` is a parameter of
+                    # raise_interrupt, and shadowing the builtin is why this reads oddly.
                     log.warning(
                         "interrupt %s raised but could not be announced: %s",
                         record.id,

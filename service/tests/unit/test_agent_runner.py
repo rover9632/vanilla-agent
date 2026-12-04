@@ -1506,7 +1506,12 @@ async def test_refusing_to_invent_a_record_when_the_sweep_is_pending(
 
     with pytest.raises(RuntimeError, match="without a terminal record"):
         await handle.wait()
-    assert (await h.run_row()).status == "pending"
+    # Deliberately no assertion about the row *here*: the orphan sweep the done-callback
+    # scheduled is already free to land its write during any await, so "still pending"
+    # was never a fact of this design — only a scheduling accident that held while the
+    # suite was small. What the test owns is the pair below: ``wait`` refused to guess,
+    # and the sweep is what produced the real record.
+    assert handle.report is None or handle.report.status is RunOutcome.CANCELLED
 
     report = await h.manager.drain(grace_s=0.02)
     assert report.unrecorded == ()

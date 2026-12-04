@@ -36,7 +36,7 @@ from app.permissions.engine import PermissionEngine, project
 from app.permissions.modes import ModePolicyError
 from app.permissions.types import PermissionResult
 from app.tools.base import ToolKind, ToolSpec
-from app.tools.dispatcher import GateDecision
+from app.tools.dispatcher import GateDecision, PermissionAsk
 
 ENGINE_PATH = Path(__file__).resolve().parents[2] / "app/permissions/engine.py"
 
@@ -449,15 +449,36 @@ def test_project_covers_the_whole_effect_vocabulary() -> None:
         (PermissionEffect.ASK, "ask"),
         (PermissionEffect.DENY, "deny"),
     ]:
+        ask = (
+            PermissionAsk(
+                tool="bash", kind="exec", target="ls", mode="default", reason="r"
+            )
+            if effect is PermissionEffect.ASK
+            else None
+        )
         gate = project(
             PermissionResult(
                 decision=effect,
                 rule=None,
                 mode=PermissionMode.DEFAULT,
                 reason="r",
-            )
+            ),
+            ask=ask,
         )
         assert gate.effect == wire
+        # T8.2's pairing, asserted from the seam rather than trusted: a projection that
+        # could carry an ask with no question would be an approval dialog with nothing in
+        # it, and GateDecision.__post_init__ is the only thing standing between.
+        assert gate.ask is ask
+    with pytest.raises(ValueError):
+        project(
+            PermissionResult(
+                decision=PermissionEffect.ASK,
+                rule=None,
+                mode=PermissionMode.DEFAULT,
+                reason="r",
+            )
+        )
 
 
 # ---------------------------------------------------------------------------

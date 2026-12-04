@@ -38,7 +38,8 @@ override: two facts, two columns, §6).
 
 Two audiences, one sentence per layer (tests pin both; T8.2 renders them):
 the dispatcher copies ``reason`` into the tool result content the MODEL reads
-(``app/tools/dispatcher.py:471`` deny, ``:507`` ask), so this text is written for
+(its deny branch, and the ask branch since T8.2 — where the sentence a refusal
+carries is the engine's, plus the answer of record), so this text is written for
 whoever the call stopped — it says which mechanism answered ("plan floor",
 "bypass mode", the attribute default, a configuration rule) and quotes the rule's
 ``pattern`` and ``note``, because "why was this stopped" deserves the rule's own
@@ -49,6 +50,13 @@ registered user is a reader of their own refusals — while the pointer itself s
 travels the other way, through :func:`project` into ``tool_call.rule_source``,
 which no endpoint serves. Hiding behind "something denied it" is not allowed
 either: the mechanism is named, just not its address.
+
+Since T8.2 the same discipline reaches the **approval card**: :meth:`decide` projects
+an ask into :class:`app.tools.dispatcher.PermissionAsk`, which the HITL channel renders
+into :class:`app.hitl.prompts.PermissionPrompt` and writes into
+``interrupt.prompt_json`` and the ``interrupt.raised`` event — i.e. into ``event_log``,
+forever. ``PermissionRuleRef.label`` cannot reach it (the seam has no such field), and
+neither can the configuration's file name.
 """
 
 from __future__ import annotations
@@ -71,7 +79,7 @@ from app.permissions.types import (
     RuleEvaluation,
     RuleMatch,
 )
-from app.tools.dispatcher import GateDecision
+from app.tools.dispatcher import GateDecision, PermissionAsk
 
 if TYPE_CHECKING:
     from app.tools.base import ToolContext, ToolSpec
@@ -89,7 +97,9 @@ _GATE_EFFECTS: Final[dict[PermissionEffect, Literal["allow", "ask", "deny"]]] = 
 }
 
 
-def project(result: PermissionResult) -> GateDecision:
+def project(
+    result: PermissionResult, *, ask: PermissionAsk | None = None
+) -> GateDecision:
     """Narrow a :class:`PermissionResult` to what the dispatcher persists.
 
     ``grant_scope`` is ``"session"`` for the one shape that means it: an ask a
@@ -97,15 +107,24 @@ def project(result: PermissionResult) -> GateDecision:
     projected because a one-shot approval is not a gate decision — the caller
     that grants it (T8.2's resolve) simply lets the call through, and a gate
     that reports ``once`` would be claiming knowledge of a decision it did not
-    make. The richer fields (mode, rule ref, suggested_*) stay on the result for
-    T8.2's interrupt prompt — this projection is the seam, not a lossy
-    round-trip.
+    make. **T8.2 changed that sentence's second half, not its first**: an
+    approved ``once`` now reaches the row through the dispatcher's own evidence
+    write (:attr:`app.tools.dispatcher.Approval.scope`), never through here, so
+    ``project`` still claims no knowledge of an answer it did not give.
+
+    ``ask`` is the render-ready question, supplied by :meth:`PermissionEngine.
+    decide` (the only caller that knows the tool's name and kind) and never
+    derived from the projection — and :class:`app.tools.dispatcher.GateDecision`
+    refuses the pairing ``effect="ask"`` with ``ask=None``, so a call that stopped
+    somewhere without a question to show is a construction error rather than a
+    dialog that renders an empty card.
     """
     return GateDecision(
         effect=_GATE_EFFECTS[result.decision],
         reason=result.reason,
         rule_source=result.rule.label if result.rule is not None else None,
         grant_scope="session" if result.granted else None,
+        ask=ask,
     )
 
 
@@ -288,6 +307,7 @@ class PermissionEngine:
             reason=reason,
             suggested_grant=suggested_grant,
             grant_pattern=grant_pattern,
+            target=target,
         )
 
     def _grant_hit(
@@ -344,9 +364,33 @@ class PermissionEngine:
     ) -> GateDecision:
         """The :class:`~app.tools.dispatcher.ToolGate` method.
 
-        Sync work behind an async shell: the whole decision is pure
-        computation over the snapshot, so the ``await`` exists only because
-        T8.2's real gate will park on a Future here (the interrupt wait).
-        Keeping the split now means M8 changes the body, not the seam.
+        Still pure computation behind an async shell — T8.2's wait is deliberately
+        **not** here. The gate answers *"this call needs an approval"*, and the layer
+        that owns the call's ``tool_call`` row is the one that parks it in ``pending``,
+        closes it on a refusal, and bills the waiting somewhere
+        (:meth:`app.tools.dispatcher.ToolDispatcher._await_approval`). Giving this class
+        a database, an event bus and a run-status transition would buy nothing it has
+        not already said: the question, in the words §13-D6 lets a user read, travels
+        out through :attr:`GateDecision.ask`.
+
+        The prompt is built here rather than in :meth:`evaluate` because the tool's name
+        and kind are the caller's inputs, not snapshot data, and it is built from
+        :attr:`PermissionResult.target` rather than a second ``spec.target_for(args)``
+        call — the card must quote the string the rule actually matched, and re-deriving
+        a permission principal is a second answer to one question.
         """
-        return project(self.evaluate(ctx, spec, args))
+        result = self.evaluate(ctx, spec, args)
+        ask = (
+            PermissionAsk(
+                tool=spec.name,
+                kind=spec.kind.value,
+                target=result.target,
+                mode=self._mode.value,
+                reason=result.reason,
+                grant_pattern=result.grant_pattern,
+                suggested_grant=result.suggested_grant,
+            )
+            if result.decision is PermissionEffect.ASK
+            else None
+        )
+        return project(result, ask=ask)

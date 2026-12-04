@@ -52,9 +52,12 @@ from app.agent.loop import (
     CancelCheck,
     LoopDeps,
     LoopResult,
+    ResumePoint,
     RunOutcome,
     RunTarget,
     ToolOutcome,
+    _preview,
+    _splice_tool_results,
     repair_history,
     run_turns,
 )
@@ -864,6 +867,230 @@ async def test_repaired_history_is_what_the_model_sees(db: SqliteDatabase) -> No
     ]
 
 
+# ---------------------------------------------------------------------------
+# 验收（T8.2）：跨重启续跑 —— 先答挂起的调用，再问模型
+# ---------------------------------------------------------------------------
+
+
+def _parked_history(call_id: str = "p1") -> list[ModelMessage]:
+    """An assistant turn that asked for one call and never got an answer — the exact shape
+    a restart leaves behind (the row was written before the wait opened)."""
+    return [
+        ModelMessage.user("go"),
+        ModelMessage.assistant(
+            "let me check", [ModelToolCall(id=call_id, name="bash", arguments="{}")]
+        ),
+    ]
+
+
+async def test_resume_answers_the_parked_call_before_the_model_is_asked(
+    db: SqliteDatabase,
+) -> None:
+    """The loop's half of T8.2's restart: the approved call is dispatched *first*, its
+    answer is spliced behind the turn that opened it, and the model's next request is
+    therefore a valid conversation rather than a hole the repair invented.
+
+    The two assertions that separate this from an ordinary run: the tool runner is called
+    before the model is (order, not just presence), and the request the model sees carries
+    one tool message for that call id — a synthesized answer plus the real one would be
+    two, which is the provider-invalid shape this whole path exists to avoid.
+    """
+    h = Harness(db, ["after the approval"])
+    await h.start()
+    tools = FakeTools()
+    result = await run_turns(
+        h.deps(tools=tools),
+        identity=h.identity(),
+        history=_parked_history(),
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+    )
+    assert result.status is RunOutcome.COMPLETED
+    assert [c[0].id for c in tools.calls] == ["p1"], tools.calls
+    sent = h.model.requests[0]
+    answers = [m for m in sent.messages if m.role.value == "tool"]
+    assert [m.tool_call_id for m in answers] == ["p1"], answers
+    assert "result for bash" in answers[0].content
+    assert CALL_UNANSWERED_MESSAGE not in answers[0].content
+    # The resume note, so the rows beside it are interpretable later.
+    assert "resumed_pending_calls:1" in result.notes
+    # And the message row: the tool answer belongs to the conversation, not only to the run.
+    assert (await h.roles()).count("tool") == 1
+
+
+async def test_resume_splices_behind_a_steered_message(db: SqliteDatabase) -> None:
+    """Placement is the point, and a steer is what makes it non-trivial: §7 lets a user
+    row land between an assistant turn and its answer, and appending the resumed answer at
+    the tail would put a ``tool`` message after a ``user`` one — a 400 from a strict
+    gateway, i.e. a thread that can never be resumed again."""
+    h = Harness(db, ["ok"])
+    await h.start()
+    history = [
+        *_parked_history(),
+        ModelMessage.user("actually, hurry"),
+    ]
+    result = await run_turns(
+        h.deps(tools=FakeTools()),
+        identity=h.identity(),
+        history=history,
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+    )
+    assert result.status is RunOutcome.COMPLETED
+    sent = h.model.requests[0]
+    order = [
+        m.role.value
+        for m in sent.messages
+        if m.role.value in ("assistant", "tool", "user")
+    ]
+    assert order[-2:] == ["tool", "user"], order
+    assert check_tool_call_integrity(sent.messages) == ((), ())
+
+
+async def test_resume_credits_the_wait_to_the_wall_clock(db: SqliteDatabase) -> None:
+    """A twenty-minute approval must not be the reason the run reports
+    ``wall_clock_exceeded``: the dispatcher reports the wait, and the loop takes it back
+    out of the elapsed budget (T6.2's ``duration_ms`` rule, one layer up)."""
+    clock = FakeClock()
+
+    class Waited(FakeTools):
+        async def run_calls(
+            self, calls: Sequence[ModelToolCall]
+        ) -> Sequence[ToolOutcome]:
+            self.calls.append(tuple(calls))
+            clock.advance(1_200.0)  # twenty minutes of somebody's attention
+            return [
+                ToolOutcome(call=call, content="approved", ok=True, waited_ms=1_200_000)
+                for call in calls
+            ]
+
+    h = Harness(db, ["done"], wall_clock_s=900.0, clock=clock)
+    await h.start()
+    result = await run_turns(
+        h.deps(tools=Waited()),
+        identity=h.identity(),
+        history=_parked_history(),
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+    )
+    assert result.status is RunOutcome.COMPLETED, (result.status, result.error_code)
+
+
+async def test_wall_clock_still_binds_a_resumed_run_without_a_wait(
+    db: SqliteDatabase,
+) -> None:
+    """The credit is for waiting, not a reset: a resumed run that then spends its budget
+    computing still ends ``wall_clock_exceeded``."""
+    clock = FakeClock()
+
+    class Slow(FakeTools):
+        async def run_calls(
+            self, calls: Sequence[ModelToolCall]
+        ) -> Sequence[ToolOutcome]:
+            self.calls.append(tuple(calls))
+            clock.advance(1_200.0)
+            return [
+                ToolOutcome(
+                    call=call, content="late", ok=False, status="failed", code="timeout"
+                )
+                for call in calls
+            ]
+
+    h = Harness(db, ["never asked"], wall_clock_s=60.0, clock=clock)
+    await h.start()
+    result = await run_turns(
+        h.deps(tools=Slow()),
+        identity=h.identity(),
+        history=_parked_history(),
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+    )
+    assert (result.status, result.error_code) == (
+        RunOutcome.FAILED,
+        WALL_CLOCK_EXCEEDED,
+    )
+
+
+async def test_a_cancelled_run_does_not_dispatch_the_approved_call(
+    db: SqliteDatabase,
+) -> None:
+    """The cancel check runs *before* the resume dispatch: a user who cancelled while the
+    question was on screen must not have the call executed by the answer that arrived
+    anyway. Invariant #3, with a side effect attached."""
+    h = Harness(db, ["never"])
+    await h.start()
+    tools = FakeTools()
+    result = await run_turns(
+        h.deps(tools=tools, cancel=lambda: _always()),
+        identity=h.identity(),
+        history=_parked_history(),
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+    )
+    assert result.status is RunOutcome.CANCELLED
+    assert tools.calls == []
+
+
+async def _always() -> bool:
+    return True
+
+
+async def test_resume_relaxes_the_generation_check_and_notes_it(
+    db: SqliteDatabase,
+) -> None:
+    """The one legal run/snapshot disagreement in this file, and what it costs: the
+    generation number may differ (the birth snapshot died with its process), the model may
+    not, and the difference lands in the run's params note instead of in a rewrite of the
+    row."""
+    h = Harness(db, ["resumed"])
+    await h.start()
+    row = await h.current_run()
+    assert row is not None and row.config_version == h.snap.version
+    await h.db.write(
+        lambda conn: conn.execute(
+            "UPDATE run SET config_version = 3 WHERE id = ?", (h.run_id,)
+        )
+    )
+    result = await run_turns(
+        h.deps(),
+        identity=h.identity(),
+        history=[h.user_message()],
+        resume=ResumePoint(),
+    )
+    assert result.status is RunOutcome.COMPLETED
+    assert any(note.startswith("resumed_on_config_version") for note in result.notes), (
+        result.notes
+    )
+    # The row keeps its birth number: a run row is a record, not a re-writable field.
+    after = await h.current_run()
+    assert after is not None and after.config_version == 3
+
+
+async def test_a_resumed_run_still_refuses_a_different_model(
+    db: SqliteDatabase,
+) -> None:
+    """The half of the guard a restart cannot excuse."""
+    h = Harness(db, ["no"])
+    await h.start()
+    await h.db.write(
+        lambda conn: conn.execute(
+            "UPDATE run SET model = 'other' WHERE id = ?", (h.run_id,)
+        )
+    )
+    with pytest.raises(ValueError, match="model"):
+        await run_turns(
+            h.deps(),
+            identity=h.identity(),
+            history=[h.user_message()],
+            resume=ResumePoint(),
+        )
+
+
 async def test_run_and_snapshot_must_agree(db: SqliteDatabase) -> None:
     """§3 invariant #6's enforcement point: a run row and the context serving it
     cannot claim different capabilities."""
@@ -1402,3 +1629,24 @@ async def test_dead_database_leaves_the_row_active_for_reconciliation(
     with pytest.raises(RuntimeError, match="db is down"):
         await drive(h, runs=DeadWrites(h.db))
     assert (await h.current_run()).status == "pending"
+
+
+def test_splice_keeps_an_unopened_answer_visible_at_the_tail() -> None:
+    """The one branch of :func:`_splice_tool_results` that a well-behaved caller never
+    reaches: an outcome whose call no assistant turn opened. Dropping it would be quieter
+    and wrong — the next integrity check reports a *stray result*, which is a fact,
+    instead of an answer that simply never existed."""
+    call = ModelToolCall(id="ghost", name="bash", arguments="{}")
+    outcome = ToolOutcome(call=call, content="answered", ok=True)
+    context = [ModelMessage.user("go")]
+    out = _splice_tool_results(context, [outcome])
+    assert out[-1].role.value == "tool" and out[-1].tool_call_id == "ghost"
+    unanswered, stray = check_tool_call_integrity(out)
+    assert tuple(stray) == ("ghost",) and not unanswered, (unanswered, stray)
+
+
+def test_preview_reports_nothing_as_nothing() -> None:
+    """``None`` and ``""`` are two facts on a card: a tool that returned nothing versus a
+    result with nothing to show. The helper is the only place that decides."""
+    assert _preview("") is None
+    assert _preview("x") == "x"

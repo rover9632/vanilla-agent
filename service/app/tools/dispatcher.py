@@ -5,8 +5,19 @@
 two together (the loop keeps its own re-export of the seam types).
 It owns everything between "the model asked for a call" and "the history has an
 answer for it": argument validation (delegated to the registry), the permission
-seam (M7 fills it), concurrency, the per-tool timeout, result truncation and
-artifact spill, and the ``tool_call`` audit row.
+seam (M7 fills it), the HITL wait an ``ask`` parks on (M8, see below), the
+per-tool timeout, result truncation and artifact spill, and the ``tool_call``
+audit row.
+
+The approval wait
+-----------------
+Since T8.2 an ``ask`` decision is not an answer, it is a *pause*, and this layer is
+where the pause happens — not inside the gate. The gate is a pure function of the run's
+snapshot (invariant #6 and T7.3's isolation acceptance), while waiting needs the call's
+row: park it in ``pending`` before :meth:`ToolCallRepo.mark_running`, restore it to
+``running`` on an approval, close it as ``denied`` on a refusal or an expiry, and hand
+the human's elapsed attention back to the loop as :attr:`ToolOutcome.waited_ms` so the
+run's wall clock is not billed for somebody else's thinking time.
 
 What it deliberately does *not* own
 -----------------------------------
@@ -14,12 +25,18 @@ What it deliberately does *not* own
   emits ``started``/``args_delta`` as it parses the assistant turn and
   ``completed``/``failed`` when the batch is answered). Two writers for one event
   family would need an ordering argument to defend, and there is none worth having.
+  The approval's own two frames (``interrupt.raised``/``interrupt.resolved``) belong to
+  :mod:`app.hitl.interrupts` for the same reason: they describe the wait, not the call.
 * **History.** The loop writes the ``role='tool'`` message part (single-writer
   rule, §3 invariant #1). The dispatcher's rows are the *audit* of the call; the
   message part is the model's memory of it. They agree because both come from the
   same ``ToolOutcome``.
 * **Whether a tool may run.** That was decided when the registry built this
   generation (T6.1). The dispatcher reads the registry's four answers and obeys.
+* **What an approval means.** The engine words the question
+  (:class:`PermissionAsk`), the HITL channel decides what a card shows and which answer
+  unlocks what (:class:`app.hitl.permission.PermissionApprovals`); this file only
+  measures the pause and records its outcome.
 
 Scheduling
 ----------
@@ -48,6 +65,7 @@ each in-flight row is closed as ``cancelled`` on the way out.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -63,6 +81,7 @@ from app.db.artifacts import ArtifactRecord, ArtifactTooLargeError
 from app.db.tool_calls import ToolCallRepo
 from app.tools.base import (
     ArgsCode,
+    ArgsOutcome,
     ToolContext,
     ToolContractError,
     ToolFailure,
@@ -76,8 +95,11 @@ from app.workspace.paths import WorkspacePaths
 
 __all__ = [
     "ERROR_MESSAGE_MAX_CHARS",
+    "Approval",
+    "ApprovalChannel",
     "ArtifactWriter",
     "GateDecision",
+    "PermissionAsk",
     "ToolDispatcher",
     "ToolGate",
     "truncate_text",
@@ -102,28 +124,99 @@ _SPILL_MARKER_UNSTORED: Final = (
 
 
 @dataclass(frozen=True)
+class PermissionAsk:
+    """The gate's question, in the shape the dispatcher can hand on.
+
+    A seam type, not the wire record: what the approval dialog shows is
+    :class:`app.hitl.prompts.PermissionPrompt`, and the conversion lives there
+    (:func:`app.hitl.prompts.permission_prompt`). The split is forced by a rule worth
+    stating rather than routing around — :mod:`app.tools` may not import the runtime it
+    serves (a guard case in ``tests/unit/test_tools_registry.py`` scans every module in
+    the package, ``TYPE_CHECKING`` blocks included), so the dispatcher's vocabulary cannot
+    name a HITL model even for an annotation. What the two types share is only field
+    names, and each is described once: this object says what the *decision* contained, the
+    prompt says what a *user is shown*.
+
+    No configuration identity is anywhere in here (§13-D6): the fields are the mechanism
+    sentence (``reason``, carrying the rule's ``note`` and pattern), the call's own
+    subject (``target``), and the scope the engine would remember (``grant_pattern``).
+    """
+
+    #: The tool being asked about — ``tool_call.tool_name``, the same string the card
+    #: already shows for a call that ran.
+    tool: str
+    #: ``tool_call.kind`` vocabulary: what class of effect is on the table.
+    kind: str
+    #: The permission principal the engine decided with (:attr:`app.permissions.types.
+    #: PermissionResult.target`). ``None`` means the tool declares no target, which is
+    #: why a ``session`` scope is then not on offer.
+    target: str | None = None
+    #: The run's mode, by name. Explains a re-ask the card cannot otherwise account for.
+    mode: str = ""
+    #: The engine's sentence for the layer that answered (§13-D6's discipline).
+    reason: str = ""
+    #: The pattern a ``session`` approval would be remembered as, or ``None``.
+    grant_pattern: str | None = None
+    #: Which scope the engine considers expressible (T7.4): ``session`` requires a
+    #: pattern, and an offer that cannot be honored would earn a second prompt.
+    suggested_grant: Literal["once", "session"] | None = None
+
+
+@dataclass(frozen=True)
 class GateDecision:
     """M7's answer for one call, in the shape T6.2 can already persist.
 
     All three effects exist since T7.3 (:class:`app.permissions.engine.
-    PermissionEngine`). ``ask`` is currently terminally refused — the row
-    finishes ``denied`` with ``permission_effect='ask'`` and the model is
-    told approval is not wired yet — because the interrupt channel that
-    would park it in ``pending`` arrives with T8.2. The row vocabulary does
-    not change for that upgrade: ``started_at`` was already written by
-    :meth:`ToolCallRepo.mark_running` (never ``start``), so a parked
-    ``pending`` row keeps meaning "asked, unanswered" instead of a new state,
-    and the ask/deny *distinction* lives in ``permission_effect`` — which is
-    why no fourth status or failure code was invented here (§6 audit: one
-    fact, one column).
+    PermissionEngine`). Since T8.2 an ``ask`` is no longer terminally refused:
+    it is handed to :class:`ApprovalChannel`, which parks the call's
+    ``pending`` row on an interrupt while a human answers, and this object's
+    ``ask`` payload is what that wait shows them. The row vocabulary did not
+    change for the upgrade — ``permission_effect`` still records *ask* (which
+    is the question the rule asked) while ``grant_scope`` records what the
+    answer was worth, and no fourth status or failure code was invented (§6
+    audit: one fact, one column).
+
+    ``ask`` is present exactly when ``effect == "ask"``: an allow that a session
+    grant answered has nothing to show anybody, and a dialog that rendered a
+    prompt for a call that never asked would be a second, quieter approval flow
+    around the engine. The check is in :meth:`__post_init__` rather than in prose.
     """
 
     effect: Literal["allow", "deny", "ask"]
     reason: str = ""
     #: ``config/permissions.yaml:12``-shaped evidence (§6: evidence only, never
-    #: a foreign key back to a writable rule row — ADR-015).
+    #: a foreign key back to a writable rule row — ADR-015). This is the one field
+    #: on this object that is *not* user-visible: §13-D6 keeps the configuration's
+    #: identity in the ``tool_call`` column and out of every prompt, event and
+    #: model-facing sentence.
     rule_source: str | None = None
     grant_scope: Literal["once", "session", "none"] | None = None
+    #: The question this decision asks, present exactly when ``effect == "ask"`` (the
+    #: check is in :meth:`__post_init__`). The dispatcher never reads a field of it — it
+    #: hands the whole object to its :class:`ApprovalChannel`, which decides what a human
+    #: is shown. Keeping it opaque is what lets :mod:`app.tools` stay import-clean.
+    ask: PermissionAsk | None = None
+
+    def __post_init__(self) -> None:
+        if (self.effect == "ask") != (self.ask is not None):
+            raise ValueError(
+                f"GateDecision carries an ask prompt for a {self.effect!r} "
+                "decision: only a question has a question to show"
+            )
+
+
+@dataclass(frozen=True)
+class _Registration:
+    """One call's ``tool_call`` row: its id, or the outcome that replaces it.
+
+    Private and one-use because it crosses exactly one method pair in this file. The
+    invariant the rest of :meth:`ToolDispatcher._execute` relies on: ``row_id`` and
+    ``outcome`` are set on opposite branches — a call with no row is a call that already
+    has its answer, and a call with a row will get one written before it returns.
+    """
+
+    row_id: int | None
+    outcome: ToolOutcome | None = None
 
 
 class ArtifactWriter(Protocol):
@@ -164,6 +257,59 @@ class ToolGate(Protocol):
     async def decide(
         self, ctx: ToolContext, spec: ToolSpec, args: Mapping[str, Any]
     ) -> GateDecision: ...
+
+
+@dataclass(frozen=True)
+class Approval:
+    """One human answer, as the dispatcher needs it (T8.2).
+
+    Four facts and no mechanism: *whether* the call may run, *what the answer is
+    worth* (so ``tool_call.grant_scope`` records the truth the row already tells —
+    ``once`` is not a gate decision, it is this call only), *why* it may not (the
+    model-readable sentence, authored where the audience rule lives), and *how long
+    a person took*.
+
+    ``waited_ms`` is not decoration. ``run.wall_clock_s`` defaults to 1800 and so does
+    the interrupt's own timeout, so billing human attention to the run's clock would
+    make a slow approval kill the run it was asked about — the same reasoning T6.2
+    applied to ``tool_call.duration_ms``, which measures execution and never the wait
+    before it.
+    """
+
+    approved: bool
+    scope: Literal["once", "session"] | None = None
+    reason: str = ""
+    waited_ms: int = 0
+
+
+class ApprovalChannel(Protocol):
+    """The one capability :class:`ToolDispatcher` needs to park an ``ask`` (T8.2).
+
+    Stated as a protocol for the same reason :class:`ToolGate` and
+    :class:`ArtifactWriter` are: the dispatcher's job is "this call needs an answer
+    before it runs — get one, and tell me how long it took", and a test that had to
+    build a database, an event bus and a grant store to ask that question would be
+    testing M8, not scheduling one call.
+
+    The implementation is :class:`app.hitl.permission.PermissionApprovals`. Two of
+    these arguments exist only to be *recorded*: ``thread_id``/``run_id`` live on
+    ``ctx`` (ownership is the repo's run JOIN, §8.2), and ``tool_call_id`` is the row
+    this wait hangs off — the key that lets a resumed run adopt an answer that arrived
+    while its waiter was dead.
+
+    Contract: runs **inside the run's task**, raises :class:`asyncio.CancelledError` if
+    the run is cancelled while parked (the wait is an intent, never a result —
+    invariant #3), and never returns ``approved=True`` for a call the gate denied.
+    """
+
+    async def await_approval(
+        self,
+        *,
+        ctx: ToolContext,
+        spec: ToolSpec,
+        decision: GateDecision,
+        tool_call_id: int | None,
+    ) -> Approval: ...
 
 
 def _clamp_text(value: str, limit: int) -> str:
@@ -233,6 +379,8 @@ class ToolDispatcher:
         snapshot: ConfigSnapshot,
         sandbox: object | None = None,
         gate: ToolGate | None = None,
+        approvals: ApprovalChannel | None = None,
+        resumed_calls: Mapping[str, int] | None = None,
         clock: Clock | None = None,
     ) -> None:
         self._principal = principal
@@ -245,6 +393,17 @@ class ToolDispatcher:
         self._snapshot = snapshot
         self._sandbox = sandbox
         self._gate = gate
+        #: The HITL wait an ``ask`` parks on (T8.2). ``None`` keeps M7's interim
+        #: semantics — a terminal, readable refusal — which is what a build without
+        #: the interrupt wiring must do: fail closed, never silently run an unasked
+        #: call and never strand a row in ``pending`` with nobody able to answer it.
+        self._approvals = approvals
+        #: ``call_id`` -> the ``tool_call`` row already registered for it, for the
+        #: calls a **resumed** run re-dispatches (T8.2's cross-restart path). Their
+        #: rows exist and are ``pending``; :meth:`_start_row` therefore adopts them
+        #: instead of inserting, because ``UNIQUE(run_id, call_id)`` would refuse the
+        #: insert and a replayed call id is a different fact from a resumed one.
+        self._resumed_calls = dict(resumed_calls or {})
         self._clock = clock or get_clock()
 
     # --- ToolRunner -------------------------------------------------------
@@ -374,6 +533,22 @@ class ToolDispatcher:
             # neither — inventing one would corrupt the audit key for the sake of
             # a row nobody can interpret. The refusal still reaches the model (and
             # so the event stream), which is where the actionable fact lives.
+            #
+            # One exception, T8.2's: a *resumed* call already has a row (it was
+            # registered by the run that parked it), and a row nobody will finish is
+            # the dangling state the boot sweep exists to retire. So the row is closed
+            # here — the tool vanished from the catalog between the ask and the answer
+            # (a config change while the process was down), which is a fact the trace
+            # should hold rather than a call that never existed.
+            if call.id in self._resumed_calls:
+                await self._finish(
+                    call,
+                    status="failed",
+                    error_message=_clamp_text(
+                        found.reason or "the tool is no longer available",
+                        ERROR_MESSAGE_MAX_CHARS,
+                    ),
+                )
             return ToolOutcome(
                 call=call,
                 content=_failure_text(call.name, found.reason or "unknown tool"),
@@ -384,21 +559,9 @@ class ToolDispatcher:
 
         binding = found.binding
         spec = binding.spec
-        refused = await self._start_row(call, spec)
-        if refused is not None:
-            # Two different reasons, both meaning "there is no row for us to
-            # finish": a replayed call id (the UNIQUE) and a run this principal can
-            # no longer see (deleted mid-flight, or a wiring mistake). Naming them
-            # separately is the point — the second is our bug, and a generic
-            # "already dispatched" would hide it for a week.
-            refusal, refusal_code = refused
-            return ToolOutcome(
-                call=call,
-                content=refusal,
-                ok=False,
-                status="failed",
-                code=refusal_code,
-            )
+        registered = await self._start_row(call, spec, args_outcome)
+        if registered.outcome is not None:
+            return registered.outcome
 
         if not args_outcome.ok:
             await self._finish(
@@ -479,49 +642,173 @@ class ToolDispatcher:
                 status="denied",
                 code="denied",
             )
+        waited_ms = 0
         if decision is not None and decision.effect == "ask":
-            # T7.3 interim semantics, replaced wholesale by T8.2: there is no
-            # channel to ask over yet, so the ask is *terminally refused* —
-            # the honest fail-closed reading of "requires approval" with no
-            # approver reachable. The row still finishes (never parked
-            # ``pending``): a dispatched call without an interrupt owner
-            # would strand until the next boot's reclaim, and a model waiting
-            # on an answer nobody can give is worse than one it can route
-            # around. ``permission_effect`` records the truth — ``ask`` — so
-            # the audit answers "what was refused for approval" without
-            # parsing text, and ``started_at`` stays NULL exactly as for a
-            # deny: nothing ran.
+            if self._approvals is None:
+                # M7's interim semantics, kept for the build that has no interrupt
+                # wiring: the ask is *terminally refused* — the honest fail-closed
+                # reading of "requires approval" with no approver reachable. The row
+                # still finishes (never parked ``pending``): a dispatched call without
+                # an interrupt owner would strand until the next boot's reclaim, and a
+                # model waiting on an answer nobody can give is worse than one it can
+                # route around.
+                return await self._refuse_unrouted_ask(call, decision)
+            answered = await self._await_approval(
+                call, ctx, spec, decision, registered.row_id
+            )
+            if isinstance(answered, ToolOutcome):
+                # The wait itself broke; the row and the refusal are already written.
+                return answered
+            if not answered.approved:
+                return await self._refuse_approval(call, decision, answered)
+            approval = answered
+            # Approved: the gate's answer stays ``ask`` in the evidence column (that is
+            # what the rule asked, and §9's column semantics are unchanged), and only
+            # ``grant_scope`` gets the new value — which is the whole point of two
+            # columns: "who asked" and "what the answer was worth" are different facts.
+            decision = dataclasses.replace(decision, grant_scope=approval.scope)
+            waited_ms = approval.waited_ms
+
+        return await self._invoke(
+            call, ctx, spec, args_outcome.args, decision, waited_ms=waited_ms
+        )
+
+    # --- the HITL wait (T8.2) ----------------------------------------------
+
+    async def _await_approval(
+        self,
+        call: ModelToolCall,
+        ctx: ToolContext,
+        spec: ToolSpec,
+        decision: GateDecision,
+        tool_call_id: int | None,
+    ) -> Approval | ToolOutcome:
+        """Park this call on its answer, and never leave the row dangling.
+
+        The wait is entered here rather than inside the gate because this is the layer
+        that owns the call's row: the gate's ``ask`` is a policy answer, and "stopped,
+        in ``pending``, with a durable question beside it" is a lifecycle fact. The
+        three exits that are not an approval all close the row first — a cancellation
+        (``cancelled``, then re-raised: an intent, never a result — invariant #3), a
+        broken channel (``failed``/``gate_error``, the same fail-closed reading the gate
+        itself gets above), and the refusal the caller builds from a ``deny``/expiry.
+
+        ``tool_call_id`` is the row's own id, which is what an answered-after-a-restart
+        wait is found by again (:meth:`app.db.interrupts.InterruptRepo.
+        latest_for_tool_call`). ``None`` — reachable only if the registration lied —
+        still asks, and simply records no link.
+
+        The return is a union, and the two halves are the two things this call can end
+        up being: an :class:`Approval` for the caller to act on (approved, or refused
+        with a reason to hand back), or the call's terminal :class:`ToolOutcome`
+        already written because the *wait itself* broke — a refusal whose row says
+        ``failed``/``gate_error`` must not be re-labelled ``denied`` by the branch that
+        renders an answer.
+        """
+        assert self._approvals is not None  # caller checked; keep the union honest
+        started = self._clock.monotonic()
+        try:
+            return await self._approvals.await_approval(
+                ctx=ctx, spec=spec, decision=decision, tool_call_id=tool_call_id
+            )
+        except (asyncio.CancelledError, ToolContractError):
+            # The two things a dispatcher must never absorb, and the one place in this
+            # file where a cancel arrives from *outside* the handler: the user pressed
+            # cancel while their question was still on screen. The interrupt row is
+            # already settled ``cancelled`` by the waiter's own path; this row has to
+            # say the same thing about the same moment, or the trace shows a call that
+            # is still waiting for a question that stopped existing.
             await self._finish(
                 call,
-                status="denied",
+                status="cancelled",
+                error_message="cancelled while awaiting approval",
+                duration_ms=None,
+                permission_effect="ask",
+                rule_source=decision.rule_source,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - a broken channel fails closed
+            reason = (
+                f"the approval could not be recorded ({type(exc).__name__}), so the "
+                "call was refused"
+            )
+            await self._finish(
+                call,
+                status="failed",
                 error_message=_clamp_text(
-                    decision.reason or "approval required",
+                    f"approval wait failed: {type(exc).__name__}: {exc}",
                     ERROR_MESSAGE_MAX_CHARS,
                 ),
                 permission_effect="ask",
                 rule_source=decision.rule_source,
-                grant_scope=decision.grant_scope,
             )
             return ToolOutcome(
                 call=call,
-                content=_failure_text(
-                    call.name,
-                    "it needs user approval ("
-                    + (decision.reason or "the configuration requires it")
-                    + "); approval is not wired yet (M8), so the call was "
-                    "refused",
-                ),
+                content=_failure_text(call.name, reason),
                 ok=False,
-                status="denied",
-                # reused, not renamed: the model's next move ("ask the user,
-                # change approach") is the same for deny and unresolvable ask;
-                # the distinction is evidence (`permission_effect`), and
-                # inventing a 21st ToolFailure code would churn the wire,
-                # the TS types, and the card badges for one sentence.
-                code="denied",
+                status="failed",
+                code="gate_error",
+                waited_ms=self._duration(started),
             )
 
-        return await self._invoke(call, ctx, spec, args_outcome.args, decision)
+    async def _refuse_approval(
+        self, call: ModelToolCall, decision: GateDecision, approval: Approval
+    ) -> ToolOutcome:
+        """Close a call whose answer was no, or whose wait ended without one.
+
+        ``permission_effect`` stays ``ask`` — the rule asked, and a refusal is the
+        answer to that question, not a different rule. ``started_at`` stays NULL:
+        nothing ran.
+        """
+        reason = approval.reason or "the user did not approve this call"
+        await self._finish(
+            call,
+            status="denied",
+            error_message=_clamp_text(reason, ERROR_MESSAGE_MAX_CHARS),
+            permission_effect="ask",
+            rule_source=decision.rule_source,
+            grant_scope=None,
+        )
+        return ToolOutcome(
+            call=call,
+            content=_failure_text(call.name, reason),
+            ok=False,
+            status="denied",
+            # reused, not renamed: the model's next move ("ask the user, change
+            # approach") is the same for a deny and for a refusal, and inventing a
+            # 21st ToolFailure code would churn the wire, the TS types and the card
+            # badges for one sentence. What differs is evidence, and that is already in
+            # two columns.
+            code="denied",
+            waited_ms=approval.waited_ms,
+        )
+
+    async def _refuse_unrouted_ask(
+        self, call: ModelToolCall, decision: GateDecision
+    ) -> ToolOutcome:
+        """M7's interim terminal refusal, for a dispatcher with no channel wired."""
+        await self._finish(
+            call,
+            status="denied",
+            error_message=_clamp_text(
+                decision.reason or "approval required", ERROR_MESSAGE_MAX_CHARS
+            ),
+            permission_effect="ask",
+            rule_source=decision.rule_source,
+            grant_scope=decision.grant_scope,
+        )
+        return ToolOutcome(
+            call=call,
+            content=_failure_text(
+                call.name,
+                "it needs user approval ("
+                + (decision.reason or "the configuration requires it")
+                + "); approval is not wired in this build, so the call was refused",
+            ),
+            ok=False,
+            status="denied",
+            code="denied",
+        )
 
     async def _invoke(
         self,
@@ -530,6 +817,8 @@ class ToolDispatcher:
         spec: ToolSpec,
         args: Mapping[str, Any],
         decision: GateDecision | None,
+        *,
+        waited_ms: int = 0,
     ) -> ToolOutcome:
         assert spec.handler is not None  # registry: handler=None is never offered
 
@@ -566,6 +855,7 @@ class ToolDispatcher:
                 f"timed out after {ctx.limits.timeout_s:g}s "
                 f"(this build's limit for {spec.name})",
                 duration_ms=self._duration(started),
+                waited_ms=waited_ms,
             )
         except asyncio.CancelledError:
             # Invariant #3: cancellation propagates and is never a result. The row
@@ -594,6 +884,7 @@ class ToolDispatcher:
                 "handler_error",
                 f"{type(exc).__name__}: {exc}",
                 duration_ms=self._duration(started),
+                waited_ms=waited_ms,
             )
 
         if not isinstance(result, ToolResult):
@@ -613,7 +904,9 @@ class ToolDispatcher:
             )
             raise ToolContractError(message)
 
-        return await self._settle(call, ctx, result, self._duration(started), decision)
+        return await self._settle(
+            call, ctx, result, self._duration(started), decision, waited_ms=waited_ms
+        )
 
     async def _settle(
         self,
@@ -622,6 +915,8 @@ class ToolDispatcher:
         result: ToolResult,
         duration_ms: int,
         decision: GateDecision | None,
+        *,
+        waited_ms: int = 0,
     ) -> ToolOutcome:
         """Truncate/spill, write the terminal row, hand the loop its outcome.
 
@@ -659,6 +954,7 @@ class ToolDispatcher:
             content=kept,
             ok=result.ok,
             artifact_id=artifact_id,
+            waited_ms=waited_ms,
             status="completed" if result.ok else "failed",
             # The handler's own reason wins when it declared one: `handler_error`
             # means "the tool ran and said no", which is a different badge from
@@ -717,12 +1013,17 @@ class ToolDispatcher:
         reason: str,
         *,
         duration_ms: int,
+        waited_ms: int = 0,
     ) -> ToolOutcome:
         """Refuse a call and close its row with the same reason.
 
         ``code`` is a required argument rather than a default precisely so that
         adding a failure path here forces the question "what is this one called" —
         a call the UI cannot classify is the failure mode T6.8 exists to remove.
+
+        ``waited_ms`` rides through because a call that was approved and *then*
+        failed still spent the human's time answering it, and the run's wall clock owes
+        that span back either way (T8.2; see :attr:`Approval.waited_ms`).
         """
         await self._finish(
             call,
@@ -736,49 +1037,78 @@ class ToolDispatcher:
             ok=False,
             status="failed",
             code=code,
+            waited_ms=waited_ms,
         )
 
     async def _start_row(
-        self, call: ModelToolCall, spec: ToolSpec
-    ) -> tuple[str, ToolFailure] | None:
-        """Register the call. Returns ``None`` on success, else the refusal's
-        ``(model-facing text, code)`` pair — the text for the history, the code for
-        the row the trace reads.
+        self,
+        call: ModelToolCall,
+        spec: ToolSpec,
+        args_outcome: ArgsOutcome,
+    ) -> _Registration:
+        """Register the call: its ``tool_call`` row id, or the refusal that replaces it.
 
-        ``args_json`` is left at its ``'{}'`` default here: the model's verbatim
-        JSON text is already preserved in the assistant part (T4.4), and this column
-        is the audit of *what the handler was given* — storing a dict the validator
-        refused, or one a lax coercion invented, would make the row disagree with the
-        call. M7/M8 can pass the canonical validated dict once the approval path
-        makes the distinction matter.
+        Two exits, and the row id is not a convenience — it is the key an approval is
+        recorded against (:attr:`app.db.interrupts.InterruptRecord.tool_call_id`), so
+        the wait has to be able to name the call it is asking about even after the task
+        that started it is gone (T8.2's adoption read).
+
+        A **resumed** call (``call.id`` in :attr:`_resumed_calls`) writes nothing: the
+        row is already there, ``pending``, registered by the run that parked it, and
+        re-dispatching it adopts that row. The distinction from a replayed call id is
+        the whole point of the map — an id nobody re-dispatched that arrives twice in
+        one run is still the bug T6.2 refuses with ``replayed_call``, because two
+        handlers answering one audit row is exactly the effect nobody can account for.
+
+        ``args_json`` is now the validated dict (T6.2 left it ``'{}'`` and said M7/M8
+        would make the distinction matter; the approval card, and a trace that must
+        show what was actually approved, are that moment). The model's verbatim JSON
+        text stays where it always was — the assistant part (T4.4) — and nothing is
+        stored for a call the validator refused, because a row claiming the handler was
+        given a dict that failed to parse would make the audit disagree with the call.
         """
+        resumed = self._resumed_calls.get(call.id)
+        if resumed is not None:
+            return _Registration(row_id=resumed)
         try:
-            await self._tool_calls.start(
+            row_id = await self._tool_calls.start(
                 self._principal,
                 self._run_id,
                 call_id=call.id,
                 tool_name=spec.name,
                 namespace=spec.namespace.value,
                 kind=spec.kind.value,
-                args=None,
+                args=args_outcome.args if args_outcome.ok else None,
             )
         except sqlite3.IntegrityError:
-            return (
-                _failure_text(
-                    call.name,
-                    f"call id {call.id!r} was already dispatched in this run",
+            return _Registration(
+                row_id=None,
+                outcome=ToolOutcome(
+                    call=call,
+                    content=_failure_text(
+                        call.name,
+                        f"call id {call.id!r} was already dispatched in this run",
+                    ),
+                    ok=False,
+                    status="failed",
+                    code="replayed_call",
                 ),
-                "replayed_call",
             )
         except NotFoundError:
-            return (
-                _failure_text(
-                    call.name,
-                    "its run is no longer visible, so the call was not executed",
+            return _Registration(
+                row_id=None,
+                outcome=ToolOutcome(
+                    call=call,
+                    content=_failure_text(
+                        call.name,
+                        "its run is no longer visible, so the call was not executed",
+                    ),
+                    ok=False,
+                    status="failed",
+                    code="run_invisible",
                 ),
-                "run_invisible",
             )
-        return None
+        return _Registration(row_id=row_id)
 
     async def _finish(self, call: ModelToolCall, **fields: Any) -> None:
         """Terminal write, best-effort by construction.

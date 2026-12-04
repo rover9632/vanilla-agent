@@ -1,0 +1,747 @@
+"""Permission HITL through the real stack (docs/plan.md T8.2's acceptance column).
+
+The plan's row asks for two things — *"e2e"* and *"重启测试：进程重启后同一 interrupt 可
+resolve，run 继续"* — and this file is both. Everything is production: the shipped
+``config/permissions.yaml`` (so the ``ask`` rule under test is the one a deployment
+serves), the session and CSRF gates, :class:`app.agent.runner.RunManager`,
+:class:`app.agent.sse.EventHub`, :class:`app.hitl.permission.PermissionApprovals` as the
+boot wires it, and the real SQLite writer. Only the provider is scripted, because paying
+a model to learn it may call ``bash`` is not what this milestone changed.
+
+What each case proves, in order:
+
+* the whole live loop — park, announce, answer, continue:
+  :func:`test_an_ask_parks_the_run_and_an_approval_resumes_it`;
+* that ``session`` means *remembered*, with the pattern the engine named:
+  :func:`test_a_session_approval_silences_the_next_call_and_remembers_that_pattern`;
+* that a refusal is an answer the model can act on, and that it widens nothing:
+  :func:`test_a_denied_approval_refuses_the_call_in_words_the_model_can_read` and
+  :func:`test_session_scope_the_engine_could_not_express_is_refused`;
+* the audience boundary (§13-D6), asserted on bytes rather than on trust:
+  :func:`test_the_prompt_names_the_rule_and_never_the_configuration`;
+* idempotency, ownership, and the other interrupt kinds:
+  :func:`test_a_replayed_resolve_is_the_same_answer`,
+  :func:`test_a_foreign_interrupt_reads_as_absent`,
+  :func:`test_a_question_interrupt_is_not_resolvable_here_yet`;
+* the queue a badge counts: :func:`test_the_pending_page_is_the_badge`;
+* cancel while parked: :func:`test_cancelling_a_parked_run_settles_both_rows`;
+* and the restart, twice over — the answer lands against a dead waiter and the run
+  rebuilds and **executes the approved call**:
+  :func:`test_a_parked_run_survives_a_restart_and_still_continues`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from http_app import (
+    API,
+    DEFAULT_MODEL,
+    Session,
+    boot,
+    close_live_streams,
+    open_client,
+    sign_in,
+    wait_status,
+)
+from test_api_tools_e2e import Scripts, call_turn, payloads
+
+from app.agent.model import ScriptedTurn
+from app.core.principal import Principal
+from app.db.tool_calls import ToolCallRepo
+from app.hitl.prompts import PermissionPrompt
+
+pytestmark = pytest.mark.anyio
+
+#: The shipped ask rule's own note (``config/permissions.yaml``). Quoted here because the
+#: assertions below are about *this* rule reaching *this* card — if the note moves, the
+#: test should notice, not silently compare against a string of its own invention.
+GIT_NOTE = "git 会改动仓库状态"
+
+
+@dataclass(frozen=True)
+class Parked:
+    """One run parked on one approval, plus the question it is parked on."""
+
+    thread_id: str
+    run_id: str
+    interrupt_id: str
+    tool_call_id: int | None
+    prompt: PermissionPrompt
+
+
+@pytest.fixture
+def provider() -> Scripts:
+    """Overrides ``conftest.provider``: these runs are tool calls, not prose."""
+    return Scripts()
+
+
+#: What the model says once the approval is dealt with. Default rather than required
+#: because a parked run needs a second turn after the tool answers, and forgetting one
+#: surfaces as ``ScriptExhaustedError`` — a failure that says nothing about M8.
+_FOLLOW_UP = ScriptedTurn.text("done")
+
+
+async def park(
+    app: FastAPI,
+    user: Session,
+    provider: Scripts,
+    *,
+    command: str = "git status",
+    follow_up: Any = _FOLLOW_UP,
+) -> Parked:
+    """Send one bash call and wait until it is parked on an approval.
+
+    Polls ``GET /interrupts?status=pending`` rather than sleeping: the park happens on
+    the run's task, so a test that read the queue too early would see an empty page for a
+    reason that has nothing to do with M8. The frame list is read afterwards from the run
+    bound to the thread — an awaiting run's stream is still open, which is exactly why
+    ``Harness.run`` in the tools e2e file cannot be reused here.
+    """
+    thread_id = await _new_thread(user)
+    turns: list[Any] = [
+        call_turn("bash", json.dumps({"command": command}), call_id="c0")
+    ]
+    if follow_up is not None:
+        turns.append(follow_up)
+    provider.queue(*turns)
+    posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "go"})
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+
+    interrupts = await _pending(user)
+    deadline = 200
+    while not interrupts and deadline:
+        await _yield()
+        interrupts = await _pending(user)
+        deadline -= 1
+    assert interrupts, f"nothing was asked for run {run_id}"
+    row = next(i for i in interrupts if i["run_id"] == run_id)
+    return Parked(
+        thread_id=thread_id,
+        run_id=run_id,
+        interrupt_id=row["id"],
+        tool_call_id=row["tool_call_id"],
+        prompt=PermissionPrompt.model_validate(row["prompt"]),
+    )
+
+
+async def _new_thread(user: Session) -> str:
+    response = await user.post("/threads", json={})
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+async def _pending(user: Session) -> list[dict[str, Any]]:
+    response = await user.get("/interrupts", status="pending")
+    assert response.status_code == 200, response.text
+    return list(response.json()["interrupts"])
+
+
+async def _yield() -> None:
+    await asyncio.sleep(0.01)
+
+
+async def resolve(
+    user: Session,
+    interrupt_id: str,
+    *,
+    decision: str = "allow",
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """``POST /interrupts/{iid}/resolve`` with §7's ``{response, scope?}`` body."""
+    body: dict[str, Any] = {"response": {"decision": decision}}
+    if scope is not None:
+        body["scope"] = scope
+    response = await user.post(f"/interrupts/{interrupt_id}/resolve", json=body)
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+async def principal_of(runtime: Any, user: Session) -> Principal:
+    """The session's principal, read from the row (no ``GET /auth/me``: that route mints a
+    fresh CSRF cookie and would invalidate the token every later POST uses)."""
+    row = await runtime.db.read(
+        lambda conn: conn.execute(
+            "SELECT id FROM users WHERE email = ?", (user.email,)
+        ).fetchone()
+    )
+    assert row is not None
+    return Principal(str(row["id"]))
+
+
+async def rows_of(runtime: Any, user: Session, run_id: str) -> list[Any]:
+    return await ToolCallRepo(runtime.db).list_by_run(
+        await principal_of(runtime, user), run_id
+    )
+
+
+# ---------------------------------------------------------------------------
+# the live loop
+# ---------------------------------------------------------------------------
+
+
+async def test_an_ask_parks_the_run_and_an_approval_resumes_it(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """T8.2's headline path, end to end: the call stops in ``pending``, the question is
+    announced, the answer wakes the waiter **in this process**, and the handler runs after.
+
+    The three assertions that make this more than a happy-path smoke:
+
+    * ``delivered == "waiter"`` — the resume path was not taken, so the run continued
+      because a future woke, not because a task was rebuilt;
+    * ``grant_scope == 'once'`` beside ``permission_effect == 'ask'`` — two columns, two
+      facts (§9's rule that the upgrade changes no column semantics);
+    * ``started_at`` was NULL while parked and is set after — ``pending`` and ``running``
+      really are the two states T6.2 created them to be.
+    """
+    app, runtime = booted
+    parked = await park(app, user, provider, follow_up=ScriptedTurn.text("done"))
+    assert parked.prompt.tool == "bash"
+    assert parked.prompt.kind == "exec"
+    assert parked.prompt.grant_pattern == "bash(git *)"
+    assert "git" in (parked.prompt.target or "")
+
+    (row,) = await rows_of(runtime, user, parked.run_id)
+    assert (row.status, row.permission_effect) == ("pending", None), (
+        "a parked call has not been answered yet, so it may not claim an effect"
+    )
+    assert row.started_at is None, "the handler has not run"
+    run = await user.get(f"/runs/{parked.run_id}")
+    assert run.json()["status"] == "awaiting_input", run.json()
+
+    answer = await resolve(user, parked.interrupt_id, scope="once")
+    assert answer["delivered"] == "waiter", answer
+    await wait_status(user, parked.run_id, "completed")
+
+    (row,) = await rows_of(runtime, user, parked.run_id)
+    assert row.status in {"completed", "failed"} and row.started_at is not None
+    assert row.permission_effect == "ask" and row.grant_scope == "once"
+    # The grant store stayed empty: "once" answers this call and nothing else (§8.9).
+    assert runtime.grants.observed_threads() == 0
+
+
+async def test_a_session_approval_silences_the_next_call_and_remembers_that_pattern(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """``session`` is the only effect this endpoint may produce, and it is worth exactly
+    one pattern: the next call of the same thread must not ask again, and the row it
+    produces says ``grant_scope='session'`` while ``rule_source`` still names the rule
+    that asked (who asked / who let it through — §6's two columns)."""
+    app, runtime = booted
+    uid = await principal_of(runtime, user)
+    parked = await park(app, user, provider)
+    answer = await resolve(user, parked.interrupt_id, scope="session")
+    assert answer["delivered"] == "waiter"
+    assert answer["interrupt"]["response"] == {"decision": "allow", "scope": "session"}
+    # The first run reaches its own end first: §7's per-thread rule (one conversation at a
+    # time) is not something an approval wait suspends, and a test that posted over it
+    # would be testing a 409.
+    await wait_status(user, parked.run_id, "completed")
+    assert runtime.grants.observed_threads() == 1
+
+    # Second run, same thread: the grant answers the ask, so nothing is parked.
+    thread = parked.thread_id
+    provider.queue(
+        call_turn("bash", '{"command": "git log"}', call_id="c1"),
+        ScriptedTurn.text("both ran"),
+    )
+    posted = await user.post(
+        f"/threads/{thread}/messages", json={"content": "again", "client_msg_id": "x2"}
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+    await wait_status(user, run_id, "completed")
+    rows = await ToolCallRepo(runtime.db).list_by_run(uid, run_id)
+    # The grant downgrades ask -> allow (that is T7.4's rule), while grant_scope
+    # records that a remembered approval is why — two columns, two facts, and no
+    # column that says "the rule did not ask".
+    assert [(r.status, r.permission_effect, r.grant_scope) for r in rows] == [
+        ("failed", "allow", "session")
+    ], rows[0].error_message
+    assert not await _pending(user)
+
+
+async def test_a_denied_approval_refuses_the_call_in_words_the_model_can_read(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """A refusal is an outcome, not a crash: the row ends ``denied`` with
+    ``permission_effect='ask'``, the model reads who said no and the rule's own note, and
+    no grant is remembered (§8's self-approval row, read from the other side)."""
+    app, runtime = booted
+    parked = await park(app, user, provider, follow_up=ScriptedTurn.text("ok then"))
+    answer = await resolve(user, parked.interrupt_id, decision="deny")
+    assert answer["interrupt"]["response"] == {"decision": "deny"}
+    await wait_status(user, parked.run_id, "completed")
+
+    (row,) = await rows_of(runtime, user, parked.run_id)
+    assert row.status == "denied" and row.permission_effect == "ask"
+    assert row.grant_scope is None and row.started_at is None
+    assert "declined" in (row.error_message or "")
+    assert GIT_NOTE in (row.error_message or ""), (
+        "the rule's explanation reaches the model"
+    )
+    assert runtime.grants.observed_threads() == 0
+
+
+async def test_session_scope_the_engine_could_not_express_is_refused(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The widening attempt, answered by construction rather than by policy prose.
+
+    A chained command has two permission candidates, so no single pattern covers the call
+    (:func:`app.permissions.grants.grantable_pattern` returns ``None``) and the engine
+    offers ``once`` only. A client that asks for ``session`` anyway is refused — the
+    alternative is minting a pattern nobody showed the user, which is §8's self-approval
+    hole wearing a scope field.
+    """
+    app, runtime = booted
+    parked = await park(app, user, provider, command="git status; echo hi")
+    assert "session" not in parked.prompt.scopes, parked.prompt.scopes
+    body: dict[str, Any] = {"response": {"decision": "allow"}, "scope": "session"}
+    response = await user.post(f"/interrupts/{parked.interrupt_id}/resolve", json=body)
+    assert response.status_code == 400, response.text
+    assert envelope_code(response) == "invalid_request"
+    assert runtime.grants.observed_threads() == 0
+    # Still parked: a refused request changed nothing, which is the point of validating
+    # before the CAS rather than after it.
+    assert [i["id"] for i in await _pending(user)] == [parked.interrupt_id]
+    await resolve(user, parked.interrupt_id, scope="once")
+    await wait_status(user, parked.run_id, "completed")
+
+
+async def test_the_prompt_names_the_rule_and_never_the_configuration(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """§13-D6, on the bytes a user's browser will hold and ``event_log`` will keep
+    forever: pattern and note yes, file name / line / YAML no."""
+    app, _runtime = booted
+    parked = await park(app, user, provider)
+    blob = json.dumps(parked.prompt.model_dump(), ensure_ascii=False)
+    for identity in ("config/", "permissions.yaml", ".yaml", "rule_source", ":1"):
+        assert identity not in blob, blob
+    assert "bash(git *)" in blob and GIT_NOTE in blob
+
+    # The same fact on the stream: the interrupt.raised frame carries the prompt, so the
+    # dialog needs no follow-up read — and it inherits the same boundary.
+    frames = await _frames(user, parked.thread_id, parked.run_id)
+    raised = payloads(frames, "interrupt.raised")
+    assert raised and raised[0]["type"] == "permission"
+    assert "permissions.yaml" not in json.dumps(raised[0]["prompt"], ensure_ascii=False)
+
+
+async def _frames(user: Session, thread_id: str, run_id: str) -> list[dict[str, str]]:
+    """The run's own event page, read over HTTP (no stream to hang a parked run on)."""
+    response = await user.get(f"/runs/{run_id}/events", limit=200)
+    assert response.status_code == 200, response.text
+    # ``payloads``/``data_of`` read ``data`` as the SSE wire does: a JSON document, not a
+    # dict. Re-encoding is what keeps this list a stand-in for frames a client parsed.
+    return [
+        {"event": event["type"], "data": json.dumps(event, ensure_ascii=False)}
+        for event in response.json()["events"]
+    ]
+
+
+def envelope_code(response: Any) -> str:
+    body = response.json()
+    assert set(body) == {"error"}, body
+    return str(body["error"]["code"])
+
+
+# ---------------------------------------------------------------------------
+# idempotency, ownership, other kinds
+# ---------------------------------------------------------------------------
+
+
+async def test_a_replayed_resolve_is_the_same_answer(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """A double-click is not a second approval: the row's first answer is what both
+    requests report, and the replay wakes or resumes nothing (T8.1's row-level 幂等, now
+    behind an endpoint that could have quietly re-run the call)."""
+    app, _runtime = booted
+    parked = await park(app, user, provider, follow_up=ScriptedTurn.text("fine"))
+    first = await resolve(user, parked.interrupt_id, scope="once")
+    await wait_status(user, parked.run_id, "completed")
+    second = await resolve(user, parked.interrupt_id, scope="session")
+    assert second["interrupt"]["response"] == first["interrupt"]["response"], (
+        "a replay cannot change what was answered"
+    )
+    assert second["delivered"] == "recorded", second
+    assert second["interrupt"]["status"] == "resolved"
+
+
+async def test_a_foreign_interrupt_reads_as_absent(
+    booted: tuple[FastAPI, Any], user: Session, other_user: Session, provider: Scripts
+) -> None:
+    """§8.2 on the approval path: another account cannot answer — or learn the existence
+    of — someone's pending permission. Ownership is the run JOIN, so this is a 404."""
+    app, _runtime = booted
+    parked = await park(app, user, provider)
+    response = await other_user.post(
+        f"/interrupts/{parked.interrupt_id}/resolve",
+        json={"response": {"decision": "allow"}},
+    )
+    assert response.status_code == 404, response.text
+    assert envelope_code(response) == "not_found"
+    # And the queue stays private to its owner.
+    assert not await _pending(other_user)
+    assert [i["id"] for i in await _pending(user)] == [parked.interrupt_id]
+    await resolve(user, parked.interrupt_id)
+    await wait_status(user, parked.run_id, "completed")
+
+
+async def test_anonymous_resolve_is_refused_by_the_gate(
+    booted: tuple[FastAPI, Any], anonymous: Any, user: Session, provider: Scripts
+) -> None:
+    """No route here is on §7's exemption list, so an approval without a session is a 401
+    before it is anything else — §8.9's "审批必须带身份" enforced by the stack."""
+    app, _runtime = booted
+    parked = await park(app, user, provider)
+    response = await anonymous.post(
+        f"{API}/interrupts/{parked.interrupt_id}/resolve",
+        json={"response": {"decision": "allow"}},
+    )
+    assert response.status_code == 401, response.text
+
+
+async def test_a_question_interrupt_is_not_resolvable_here_yet(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """One endpoint, four kinds, and a kind with no answer schema is *refused* rather than
+    accepted-and-ignored (T8.3 owns ``question``). The row this test writes by hand is the
+    only way to get one before that milestone exists."""
+    app, runtime = booted
+    parked = await park(app, user, provider)
+    iid = await runtime.interrupts.create(
+        await principal_of(runtime, user),
+        parked.run_id,
+        type="question",
+        prompt={"question": "which one?"},
+        timeout_s=60.0,
+    )
+    response = await user.post(
+        f"/interrupts/{iid.id}/resolve", json={"response": {"answer": "first"}}
+    )
+    assert response.status_code == 400, response.text
+    details = response.json()["error"]["details"]
+    assert details["lands_with"] == "T8.3", details
+    await resolve(user, parked.interrupt_id)
+    await wait_status(user, parked.run_id, "completed")
+
+
+# ---------------------------------------------------------------------------
+# the queue, and cancel
+# ---------------------------------------------------------------------------
+
+
+async def test_the_pending_page_is_the_badge(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """``GET /interrupts`` answers the two questions a badge has: how many are open, and
+    what each one is. Statuses are the repo's filter, not a client-side one, and the
+    answer's full fact set (``resolver_user_id``, ``tool_call_id``) is on the row so a
+    dialog can attribute an answer instead of only rendering a question."""
+    app, _runtime = booted
+    parked = await park(app, user, provider)
+    page = await user.get("/interrupts")
+    assert page.status_code == 200, page.text
+    body = page.json()
+    assert body["truncated"] is False
+    (row,) = body["interrupts"]
+    assert row["id"] == parked.interrupt_id and row["type"] == "permission"
+    assert row["status"] == "pending" and row["response"] is None
+    assert row["tool_call_id"] is not None
+    assert row["timeout_at"] > row["created_at"]
+    assert await _pending(user) == [row]
+    await resolve(user, parked.interrupt_id)
+    await wait_status(user, parked.run_id, "completed")
+    assert not await _pending(user)
+    resolved = await user.get("/interrupts", status="resolved")
+    assert [i["id"] for i in resolved.json()["interrupts"]] == [parked.interrupt_id]
+
+
+async def test_cancelling_a_parked_run_settles_both_rows(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """A cancel during the wait is an intent, never a result (invariant #3): the
+    interrupt goes ``cancelled`` with no answer and no resolver, the call's row goes
+    ``cancelled`` rather than sitting ``pending`` for a question that stopped existing,
+    and the run ends ``cancelled`` — not ``failed``, and not completed."""
+    app, runtime = booted
+    parked = await park(app, user, provider)
+    cancelled = await user.post(f"/runs/{parked.run_id}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    body = await user.get(f"/runs/{parked.run_id}")
+    assert body.json()["status"] == "cancelled", body.json()
+
+    (row,) = await rows_of(runtime, user, parked.run_id)
+    assert row.status == "cancelled"
+    stored = await runtime.interrupts.get(
+        await principal_of(runtime, user), parked.interrupt_id
+    )
+    assert stored is not None and stored.status == "cancelled"
+    assert stored.response is None and stored.resolver_user_id is None
+    # A cancelled wait is not an answer: resolving it now is a conflict, not a revive.
+    response = await user.post(
+        f"/interrupts/{parked.interrupt_id}/resolve",
+        json={"response": {"decision": "allow"}},
+    )
+    assert response.status_code == 409, response.text
+
+
+# ---------------------------------------------------------------------------
+# the restart (T8.2's acceptance half)
+# ---------------------------------------------------------------------------
+
+
+async def test_a_parked_run_survives_a_restart_and_still_continues(
+    env: Any, provider: Scripts
+) -> None:
+    """The row is the wait; the future is not (ADR-014, invariant #4).
+
+    Boot process A, park a run on an approval, then shut A down completely and boot B on
+    the same data directory — the state a crash leaves behind. Four things must all be
+    true, and each one fails without a different piece of this milestone:
+
+    * B's boot sweep **keeps** the ``awaiting_input`` row (T8.1's narrowing) instead of
+      writing it off;
+    * the interrupt is still pending and answerable over B's HTTP surface;
+    * resolving it rebuilds the run (:meth:`RunAssembler.resume`) — ``delivered`` says
+      ``resumed``, because no future in B was ever parked on it;
+    * and the **approved call actually runs**: the resume re-dispatches the parked
+      ``tool_call``, the gate's ask finds the settled interrupt by row id and adopts it,
+      so the user's yes is honored rather than lost.
+
+    A second run on the same thread proves nothing about that — only the same ``run_id``
+    continuing does.
+    """
+    app_a, runtime_a = await boot(env, provider)
+    client = open_client(app_a)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        parked = await park(app_a, user, provider)
+        uid = await principal_of(runtime_a, user)
+    finally:
+        await _shutdown(runtime_a, client)
+
+    app_b, runtime_b = await boot(env, provider)
+    client_b = open_client(app_b)
+    try:
+        user_b = await _login(client_b, "ada@example.test")
+        # The wait survived: B sees the same pending row (its boot sweep expired nothing,
+        # because the timeout is far in the future).
+        rows = await _pending(user_b)
+        assert [r["id"] for r in rows] == [parked.interrupt_id], rows
+        run = await user_b.get(f"/runs/{parked.run_id}")
+        assert run.json()["status"] == "awaiting_input", run.json()
+
+        provider.client.queue(ScriptedTurn.text("continued after restart"))
+        answer = await resolve(user_b, parked.interrupt_id, scope="once")
+        assert answer["delivered"] == "resumed", answer
+        assert answer["resumed_calls"] == 1, answer
+        await wait_status(user_b, parked.run_id, "completed")
+
+        (row,) = await ToolCallRepo(runtime_b.db).list_by_run(uid, parked.run_id)
+        assert row.status in {"completed", "failed"} and row.started_at is not None, (
+            "the approved call ran: an approval that only moved a status column is a lie"
+        )
+        assert row.permission_effect == "ask" and row.grant_scope == "once"
+        assert not await _pending(user_b)
+    finally:
+        await _shutdown(runtime_b, client_b)
+
+
+async def test_a_restart_then_a_cancel_is_not_resumed(
+    env: Any, provider: Scripts
+) -> None:
+    """The resume's first check, from the dead-waiter side: an answer that lands for a
+    run the user already cancelled must not start it again. The cancel is durable
+    (``cancel_requested``), so the loop refuses at its first boundary and the approved
+    call never runs — the answer is still recorded, which is the honest outcome for a run
+    whose owner stopped caring."""
+    app_a, runtime_a = await boot(env, provider)
+    client = open_client(app_a)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        parked = await park(app_a, user, provider)
+        uid = await principal_of(runtime_a, user)
+        cancelled = await user.post(f"/runs/{parked.run_id}/cancel")
+        assert cancelled.status_code == 200, cancelled.text
+    finally:
+        await _shutdown(runtime_a, client)
+
+    app_b, runtime_b = await boot(env, provider)
+    client_b = open_client(app_b)
+    try:
+        user_b = await _login(client_b, "ada@example.test")
+        run = await user_b.get(f"/runs/{parked.run_id}")
+        # Either the row already reached its terminal cancelled state, or the cancel bit
+        # is set and B's boot sweep owns it; in both cases nothing is parked any more.
+        assert run.json()["status"] in {"cancelled", "failed"}, run.json()
+        (row,) = await ToolCallRepo(runtime_b.db).list_by_run(uid, parked.run_id)
+        assert row.status == "cancelled"
+    finally:
+        await _shutdown(runtime_b, client_b)
+
+
+# ---------------------------------------------------------------------------
+# teardown helpers (a restart test owns two processes, so the fixtures do not)
+# ---------------------------------------------------------------------------
+
+
+async def _login(client: Any, email: str) -> Session:
+    """Sign in an account that already exists — the restart case, where process B must
+    not register (the row is the durable one, and a 409 is not a test failure)."""
+    from http_app import PW
+
+    response = await client.post(
+        f"{API}/auth/login", json={"email": email, "password": PW}
+    )
+    assert response.status_code == 200, response.text
+    token = client.cookies["vanilla_csrf"]
+    assert token
+    return Session(client, email, token)
+
+
+async def _shutdown(runtime: Any, client: Any) -> None:
+    """Close one process's collaborators, in the order the lifespan does."""
+    await close_live_streams()
+    await runtime.assembler.settle()
+    await runtime.events.close()
+    await runtime.clients.aclose()
+    await runtime.db.close()
+    await client.aclose()
+
+
+async def test_a_resume_that_cannot_start_is_reported_not_hidden(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The route's last branch: the answer landed, nothing in this process was parked on
+    it, and the resume declined. Forced with the standalone-slice pattern (``Runtime`` is
+    frozen, so an assembler that *refuses* has to be injected) over the state a crash
+    leaves behind — an ``awaiting_input`` run with a pending wait and no task.
+
+    A response that claimed ``resumed`` here would be a lie about a task nobody started,
+    and one that stayed silent would leave the dialog guessing why nothing moved."""
+    _app, runtime = booted
+    uid = await principal_of(runtime, user)
+    thread_id = await _new_thread(user)
+    # The crashed-wait state, written directly: a run row parked on a question, with no
+    # task in this process. A submitted run cannot be used — its terminal state is
+    # absorbing, so ``awaiting_input`` cannot be re-entered after it completes.
+    from app.db.runs import RunRepo
+    from app.hitl.prompts import permission_prompt as _pp
+    from app.tools.dispatcher import PermissionAsk
+
+    run = await RunRepo(runtime.db).create(
+        uid, thread_id, model=DEFAULT_MODEL, max_turns=5, config_version=1
+    )
+    run_id = run.id
+    await RunRepo(runtime.db).set_status(uid, run_id, "awaiting_input")
+    created = await runtime.interrupts.create(
+        uid,
+        run_id,
+        type="permission",
+        prompt=_pp(
+            PermissionAsk(
+                tool="bash",
+                kind="exec",
+                target="git status",
+                mode="default",
+                reason="a rule requires approval",
+                grant_pattern="bash(git *)",
+                suggested_grant="session",
+            )
+        ).model_dump(),
+        timeout_s=600.0,
+    )
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.api.interrupts import build_router as build_interrupts_router
+    from app.auth.deps import require_principal
+    from app.core.errors import install_error_handlers
+
+    class Refusing:
+        async def resume(self, principal: Principal, rid: str) -> Any:
+            from app.agent.assembly import ResumedRun
+
+            return ResumedRun(rid, thread_id, started=False, reason="model_changed")
+
+    slice_app = FastAPI()
+    install_error_handlers(slice_app)
+    slice_app.include_router(
+        build_interrupts_router(runtime.approvals, Refusing()),  # type: ignore[arg-type]
+        prefix=API,
+    )
+    slice_app.dependency_overrides[require_principal] = lambda: uid
+
+    async with AsyncClient(
+        transport=ASGITransport(app=slice_app), base_url="http://testserver"
+    ) as http:
+        response = await http.post(
+            f"{API}/interrupts/{created.id}/resolve",
+            json={"response": {"decision": "allow"}},
+        )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["delivered"] == "recorded" and body["resume_reason"] == "model_changed"
+    assert body["resumed_calls"] == 0, body
+    # The answer is real regardless of the failed continuation: the row settled.
+    page = await user.get("/interrupts", status="resolved")
+    assert [i["id"] for i in page.json()["interrupts"]] == [created.id]
+
+
+async def test_a_durable_cancel_bit_ends_a_resumed_run_without_replaying(
+    env: Any, provider: Scripts
+) -> None:
+    """The bypass path's interaction with the resume, pinned rather than argued.
+
+    A cancel written **without** the manager (an ops script flipping
+    ``run.cancel_requested``, which is a legal write) cannot interrupt a parked future —
+    that gap is T8.1's, recorded in plan §9. What matters for T8.2 is what happens when the
+    answer then arrives and the resume starts the run again: the loop's first boundary
+    check sees the durable bit and ends the run ``cancelled`` **before** dispatching the
+    approved call, so a cancelled user is never executed for.
+
+    The ``tool_call`` row stays ``pending``, and that is the honest record of a call that
+    was registered, asked about, answered, and never run — closing it is the durable-bit
+    hook's job (T13.5), not this one's, and inventing a terminal status here would be the
+    lie "the tool decided this".
+    """
+    app_a, runtime_a = await boot(env, provider)
+    client = open_client(app_a)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        parked = await park(app_a, user, provider)
+        uid = await principal_of(runtime_a, user)
+        from app.db.runs import RunRepo
+
+        await RunRepo(runtime_a.db).request_cancel(uid, parked.run_id)
+    finally:
+        await _shutdown(runtime_a, client)
+
+    app_b, runtime_b = await boot(env, provider)
+    client_b = open_client(app_b)
+    try:
+        user_b = await _login(client_b, "ada@example.test")
+        provider.client.queue(ScriptedTurn.text("must not be asked"))
+        answer = await resolve(user_b, parked.interrupt_id, scope="once")
+        assert answer["delivered"] == "resumed", answer
+        await wait_status(user_b, parked.run_id, "cancelled")
+        (row,) = await rows_of(runtime_b, user_b, parked.run_id)
+        assert row.status == "pending" and row.started_at is None, (
+            "the approved call was never replayed for a cancelled run"
+        )
+    finally:
+        await _shutdown(runtime_b, client_b)
+
+
+__all__ = []

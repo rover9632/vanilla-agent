@@ -94,6 +94,10 @@ def test_permission_result_shape_and_freeze() -> None:
         "reason",
         "suggested_grant",
         "grant_pattern",
+        # T8.2: the principal the decision was computed from, carried so the approval
+        # card never re-derives it (§4's sketch does not name it — the deviation is
+        # recorded in this module's docstring).
+        "target",
     }
     assert res.decision is PermissionEffect.ASK
     with pytest.raises(AttributeError):  # frozen dataclass: FrozenInstanceError

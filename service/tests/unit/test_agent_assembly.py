@@ -38,12 +38,21 @@ import pytest
 from app.agent import assembly as assembly_mod
 from app.agent.assembly import (
     DUPLICATE_CLIENT_MSG,
+    NOT_RESUMABLE,
     ClientLease,
     ProviderClients,
     RunAssembler,
     SubmittedRun,
+    ToolRegistries,
+    _resumable_calls,
 )
-from app.agent.model import ScriptedModelClient, ScriptedTurn, TextDelta
+from app.agent.model import (
+    ModelMessage,
+    ModelToolCall,
+    ScriptedModelClient,
+    ScriptedTurn,
+    TextDelta,
+)
 from app.agent.runner import RunManager, RunSpec
 from app.agent.sse import EventHub
 from app.config.schema import (
@@ -69,6 +78,7 @@ from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
 from app.db.sqlite import SqliteDatabase, SqliteUsageError, open_connection
 from app.db.threads import ThreadRepo
+from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
 
 U1 = Principal("u1")
@@ -1272,3 +1282,332 @@ async def test_cancelled_request_task_does_not_cancel_the_run(
 
     assert submitted.handle.live, "the run outlived the request that started it"
     await h.stop(submitted)
+
+
+# ---------------------------------------------------------------------------
+# resume: the four checks before a parked run is rebuilt (T8.2)
+# ---------------------------------------------------------------------------
+
+
+async def test_resume_refuses_a_run_that_is_not_parked(db: SqliteDatabase) -> None:
+    """A run in any other state has an owner somewhere — a live task, a terminal record,
+    or a ``pending`` row that never asked anything. Resuming it would be a second writer
+    of one conversation (invariant #1), so the answer is a reason, not an exception."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.started
+    await asyncio.sleep(0.02)  # the task reaches _announce_running: ``pending`` is not
+    #                                    the state under test here.
+    # Still ``running`` (the script is parked mid-stream), never ``awaiting_input``.
+    result = await h.assembler.resume(U1, submitted.run_id)
+    assert not result.started and result.reason == "running", result
+    report = await h.stop(submitted)
+    assert report.status is not None
+    again = await h.assembler.resume(U1, submitted.run_id)
+    assert not again.started and again.reason == report.status.value, again
+
+
+async def test_resume_refuses_a_run_supervised_here(db: SqliteDatabase) -> None:
+    """The restart case is defined by the *absence* of a task. When one exists, the wake-up
+    already happened through the future, and a second spec for the same row is exactly the
+    collision :meth:`RunManager.start` refuses — reported as ``live`` rather than as a 409
+    on a request whose answer definitely landed."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit()
+    assert submitted.handle is not None
+    await asyncio.sleep(0.02)
+    await h.runs.set_status(U1, submitted.run_id, "awaiting_input")
+    result = await h.assembler.resume(U1, submitted.run_id)
+    assert not result.started and result.reason == "live", result
+    await h.stop(submitted)
+
+
+async def test_resume_refuses_an_archived_thread(db: SqliteDatabase) -> None:
+    """A closed conversation is not continued by an approval that arrived late; the answer
+    is still recorded (that write happened before this call), only the run is not."""
+    h = Harness(db, scripts=stuck_script())
+    run_id = await parked_run(h, archived=True)
+    result = await h.assembler.resume(U1, run_id)
+    assert not result.started and result.reason == "thread_archived", result
+
+
+async def test_resume_reports_unwired_tools_instead_of_starting_a_hollow_run(
+    db: SqliteDatabase,
+) -> None:
+    """This harness assembles without the tool wiring (the way ``main`` does when a
+    deployment omits it). A resumed run whose parked call cannot be dispatched would be
+    re-asking a question its dispatcher cannot park — so the answer is ``tools_unwired``,
+    not a turn that fails with ``not_wired``."""
+    h = Harness(db, scripts=stuck_script())
+    run_id = await parked_run(h)
+    result = await h.assembler.resume(U1, run_id)
+    assert not result.started and result.reason == "tools_unwired", result
+
+
+async def test_resume_refuses_a_run_whose_model_no_longer_exists(
+    db: SqliteDatabase,
+) -> None:
+    """The fourth check, and the only one that writes: a row naming a model the current
+    generation does not resolve is retired to ``not_resumable`` rather than driven under
+    capabilities its own transcript contradicts (``_require_consistent``'s model half,
+    which no restart excuses)."""
+    h = Harness(db, scripts=stuck_script())
+    run_id = await parked_run(h)
+    await h.db.write(
+        lambda conn: conn.execute(
+            "UPDATE run SET model = 'a-model-that-gone' WHERE id = ?", (run_id,)
+        )
+    )
+    result = await h.assembler.resume(U1, run_id)
+    assert not result.started and result.reason == "model_changed", result
+    row = await h.run_row(run_id)
+    assert row.status == "failed" and row.error_code == NOT_RESUMABLE, row
+    # And the events say so: a client watching the stream learns the run ended, instead of
+    # staring at an ``awaiting_input`` row that will never move.
+    stored = await h.stored()
+    failed = [e for e in stored if e.event_type == "run.failed"]
+    assert failed and failed[-1].payload["error_code"] == NOT_RESUMABLE, stored[-3:]
+
+
+async def parked_run(h: Harness, *, archived: bool = False) -> str:
+    """A thread with an ``awaiting_input`` run and **no task here** — the state a restart
+    leaves behind, built without submitting (a submitted run is live, and ``live`` is a
+    different check)."""
+    thread = await h.make_thread()
+    run = await h.runs.create(
+        U1,
+        thread,
+        model=h.snap.settings.provider.model_name,
+        max_turns=5,
+        config_version=h.snap.version,
+    )
+    await h.runs.set_status(U1, run.id, "awaiting_input")
+    if archived:
+        # After the row exists: creating a run on a closed thread is refused (T5.2b), and
+        # "the thread was closed while the question was open" is the state under test.
+        await h.threads.archive(U1, thread)
+    return run.id
+
+
+def test_resumable_calls_take_their_arguments_from_the_history() -> None:
+    """The pure half of the resume: pending rows select the calls, the assistant part
+    supplies their arguments.
+
+    Verbatim matters — the user approved the string the model wrote, and re-serializing a
+    stored dict could present (and then run) a slightly different call than the one that
+    was answered. A pending row whose call is not in the conversation is *counted*, not
+    dispatched: a stray tool message makes every later request for the thread invalid.
+    """
+    parked = ModelToolCall(id="p1", name="bash", arguments='{"command":"git status"}')
+    history = [
+        ModelMessage.user("go"),
+        ModelMessage.assistant("checking", [parked]),
+    ]
+    calls, row_ids, unattributed = _resumable_calls(
+        history,
+        [
+            _row(1, "p1", "pending"),
+            _row(2, "p2", "completed"),
+            _row(3, "gone", "pending"),
+        ],
+    )
+    assert calls == (parked,) and row_ids == {"p1": 1} and unattributed == 1
+    # Nothing pending: a run whose calls all reached a terminal state resumes as a plain
+    # continuation, with the repair pass filling whatever hole is left.
+    assert _resumable_calls(history, [_row(2, "p1", "denied")]) == ((), {}, 0)
+
+
+def _row(row_id: int, call_id: str, status: str) -> Any:
+    from app.db.tool_calls import ToolCallRecord
+
+    return ToolCallRecord(
+        id=row_id,
+        run_id="r1",
+        call_id=call_id,
+        tool_name="bash",
+        namespace="builtin",
+        kind="exec",
+        args={},
+        status=status,
+        started_at=None,
+        finished_at=None,
+        duration_ms=None,
+        exit_code=None,
+        artifact_id=None,
+        permission_effect=None,
+        rule_source=None,
+        grant_scope=None,
+        error_message=None,
+    )
+
+
+async def test_resume_of_a_run_that_does_not_exist_is_not_found(
+    db: SqliteDatabase,
+) -> None:
+    """§8.2 on the continuation path: a run this caller cannot name is absent, not
+    refused-with-a-reason — the difference matters because a reason would confirm that
+    someone else's run id exists."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    with pytest.raises(NotFoundError):
+        await h.assembler.resume(U1, "11111111-1111-7111-8111-111111111111")
+
+
+async def test_resume_of_a_run_whose_thread_vanished_is_not_found(
+    db: SqliteDatabase,
+) -> None:
+    """The same answer for the row underneath it: with the thread gone there is no
+    conversation to continue, and no partial write happens on the way to that conclusion."""
+    h = Harness(db, scripts=stuck_script())
+    run_id = await parked_run(h)
+    await h.db.write(
+        lambda conn: conn.execute(
+            "DELETE FROM thread WHERE id = (SELECT thread_id FROM run WHERE id = ?)",
+            (run_id,),
+        )
+    )
+    with pytest.raises(NotFoundError):
+        await h.assembler.resume(U1, run_id)
+
+
+async def test_resume_reports_a_refusal_from_the_supervisor(db: SqliteDatabase) -> None:
+    """The last failure shape: the rows are right, the manager will not take the run. The
+    row is retired to a recorded failure (a ``awaiting_input`` row nobody supervises is the
+    false live state invariant #4 forbids) and the caller is told, not raised at."""
+    h = Harness(db, scripts=stuck_script())
+    h.assembler = _wired_assembler(h, RefusingRunner(h.runs, events=h.hub))
+    run_id = await parked_run(h)
+    result = await h.assembler.resume(U1, run_id)
+    assert not result.started and result.reason == "start_refused", result
+    row = await h.run_row(run_id)
+    assert row.status == "failed" and row.error_code == "internal_error", row
+
+
+class RefusingRunner(RunManager):
+    """A supervisor that declines to schedule, so the refusal path is the only path."""
+
+    async def start(self, spec: RunSpec) -> Any:  # type: ignore[override]
+        raise ConflictError("simulated: the manager refused this run")
+
+
+def _wired_assembler(h: Harness, runner: RunManager) -> RunAssembler:
+    """The same assembly with the tool wiring a resume needs (registries, call rows, a
+    data directory) and a substituted supervisor — the state a deployment actually has."""
+    return RunAssembler(
+        h.store,
+        threads=h.threads,
+        runs=h.runs,
+        messages=h.messages,
+        usage=h.usage,
+        hub=h.hub,
+        runner=runner,
+        clients=h.clients,
+        clock=h.clock,
+        registries=ToolRegistries(),
+        tool_calls=ToolCallRepo(h.db),
+        data_dir=h.db.path.parent,
+    )
+
+
+async def test_resume_with_tools_wired_continues_the_run(db: SqliteDatabase) -> None:
+    """The happy path at this layer: with the tool wiring present the checks pass, the run
+    is supervised again, and its row moves out of ``awaiting_input`` on its own."""
+    h = Harness(db, scripts=["resumed"])
+    h.assembler = _wired_assembler(h, h.runner)
+    run_id = await parked_run(h)
+    result = await h.assembler.resume(U1, run_id)
+    assert result.started and result.handle is not None, result
+    assert result.resumed_calls == 0, "no parked calls were recorded for this run"
+    report = await result.handle.wait(timeout=5)
+    assert report.status is not None and report.status.value == "completed", report
+    await h.settle()
+
+
+async def test_a_resume_that_breaks_mid_flight_records_the_row(
+    db: SqliteDatabase,
+) -> None:
+    """The outer handler: a resume whose reads fail after the row was checked (here, the
+    history read exploding) must not leave an ``awaiting_input`` row nobody supervises. The
+    exception travels — it is the evidence — and the row is retired on the way out."""
+    h = Harness(db, scripts=stuck_script())
+    exploding_runner = h.runner
+
+    class BrokenMessages(MessageRepo):
+        """Everything real except the history read, which explodes."""
+
+        def __init__(self, inner: MessageRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def list(self, *args: Any, **kwargs: Any) -> list[Message]:  # type: ignore[override]
+            raise RuntimeError("the read pool died")
+
+    h.assembler = RunAssembler(
+        h.store,
+        threads=h.threads,
+        runs=h.runs,
+        messages=BrokenMessages(h.messages),
+        usage=h.usage,
+        hub=h.hub,
+        runner=exploding_runner,
+        clients=h.clients,
+        clock=h.clock,
+        registries=ToolRegistries(),
+        tool_calls=ToolCallRepo(h.db),
+        data_dir=h.db.path.parent,
+    )
+    run_id = await parked_run(h)
+    with pytest.raises(RuntimeError, match="read pool"):
+        await h.assembler.resume(U1, run_id)
+    row = await h.run_row(run_id)
+    assert row.status == "failed" and row.error_code == "internal_error", row
+
+
+async def test_resume_says_absent_when_a_row_gone_under_it(db: SqliteDatabase) -> None:
+    """The two race-only guards, forced with reading doubles rather than by deleting rows
+    out from under a live foreign key (which cascades and answers a different question): a
+    run or thread that stops being readable between the checks is *not found*, and nothing
+    is written on the way out — a resume that cannot see the conversation must not touch
+    its rows."""
+
+    class VanishingRun(RunRepo):
+        def __init__(self, inner: RunRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def get(self, principal: Principal, run_id: Any) -> Any:  # type: ignore[override]
+            return None
+
+    class VanishingThread(ThreadRepo):
+        def __init__(self, inner: ThreadRepo) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def get(self, principal: Principal, thread_id: Any) -> Any:  # type: ignore[override]
+            return None
+
+    h = Harness(db, scripts=stuck_script())
+    run_id = await parked_run(h)
+
+    h.assembler = _wired_assembler(h, h.runner)
+    h.assembler._runs = VanishingRun(h.runs)  # type: ignore[assignment]
+    with pytest.raises(NotFoundError):
+        await h.assembler.resume(U1, run_id)
+
+    h.assembler = _wired_assembler(h, h.runner)
+    h.assembler._threads = VanishingThread(h.threads)  # type: ignore[assignment]
+    with pytest.raises(NotFoundError):
+        await h.assembler.resume(U1, run_id)
+
+    # Untouched: the run is still parked, because a resume that cannot read the thread
+    # has no business deciding what happens to it.
+    row = await h.run_row(run_id)
+    assert row is not None and row.status == "awaiting_input"

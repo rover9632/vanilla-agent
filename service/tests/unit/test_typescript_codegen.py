@@ -40,14 +40,14 @@ from http_app import API, PW, Session, envelope, new_thread, parse_frames, wait_
 from pydantic import BaseModel
 
 from app.agent.events import EventType
-from app.api import auth, capabilities, messages, runs, threads
+from app.api import auth, capabilities, interrupts, messages, runs, threads
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "scripts" / "gen_typescript.py"
 GENERATED = REPO_ROOT / "web" / "src" / "types" / "generated" / "api.ts"
 
 #: The modules whose public ``BaseModel`` subclasses are wire contract.
-API_MODULES = (auth, capabilities, messages, runs, threads)
+API_MODULES = (auth, capabilities, interrupts, messages, runs, threads)
 
 
 @pytest.fixture(scope="module")

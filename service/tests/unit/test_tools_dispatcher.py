@@ -41,7 +41,9 @@ from app.tools.base import (
 )
 from app.tools.dispatcher import (
     ERROR_MESSAGE_MAX_CHARS,
+    Approval,
     GateDecision,
+    PermissionAsk,
     ToolDispatcher,
     truncate_text,
 )
@@ -90,10 +92,17 @@ class Harness:
         gate: Any = None,
         artifacts: Any = ...,
         tool_calls: Any = ...,
+        approvals: Any = None,
+        resumed_calls: dict[str, int] | None = None,
         sandbox: object | None = None,
     ) -> ToolDispatcher:
         """``artifacts``/``tool_calls`` accept test doubles (the seam types are
-        protocols); the sentinel default means "the real ones"."""
+        protocols); the sentinel default means "the real ones".
+
+        ``approvals`` is T8.2's channel seam and ``resumed_calls`` the resume map — both
+        default to nothing, which is the production posture of a build with no HITL
+        wiring (an ``ask`` then keeps its terminal refusal).
+        """
         return ToolDispatcher(
             principal=U1,
             thread_id=THREAD_ID,
@@ -105,6 +114,8 @@ class Harness:
             snapshot=self.snapshot,
             sandbox=sandbox,
             gate=gate,
+            approvals=approvals,
+            resumed_calls=resumed_calls,
             clock=self.clock,
         )
 
@@ -114,6 +125,11 @@ class Harness:
 
 def call(call_id: str, name: str, arguments: str = "{}") -> ModelToolCall:
     return ModelToolCall(id=call_id, name=name, arguments=arguments)
+
+
+async def _never(_ctx: ToolContext, _args: Any) -> ToolResult:
+    """A handler that must not run — every case that asserts a refusal."""
+    raise AssertionError("the handler must not have been reached")
 
 
 def handler(
@@ -537,8 +553,14 @@ def test_truncate_text_boundary_rules() -> None:
 
 async def test_row_records_the_full_lifecycle(h: Harness) -> None:
     """pending -> running -> completed, with the facts each column exists for:
-    namespace/kind (audit + M7 pattern matching), args_json ('{}' — the model's
-    verbatim text lives in the assistant part), timing, and the tool's own name."""
+    namespace/kind (audit + M7 pattern matching), args_json, timing, and the tool's own
+    name.
+
+    ``args_json`` is the **validated dict** since T8.2 (it was ``'{}'`` through M7, when
+    nothing read it): the approval card and the trace must be able to show what a call
+    was given, and the model's verbatim JSON text stays where it always was — the
+    assistant part (T4.4). Defaults the model never sent appear here, because this is the
+    audit of what the *handler* received."""
 
     async def ok(_ctx: ToolContext, _args: Any) -> ToolResult:
         return ToolResult.text("fine")
@@ -548,8 +570,22 @@ async def test_row_records_the_full_lifecycle(h: Harness) -> None:
     (row,) = await h.rows()
     assert (row.status, row.namespace, row.kind) == ("completed", "builtin", "read")
     assert row.started_at and row.finished_at and row.duration_ms is not None
-    assert row.args == {}
+    assert row.args["path"] == "a"
     assert row.permission_effect is None  # no gate wired, see group E
+
+
+async def test_refused_args_store_nothing(h: Harness) -> None:
+    """The other half of the column's meaning: a dict the validator refused is not what
+    the handler was given, so ``args_json`` stays at its ``'{}'`` default rather than
+    recording an invention."""
+
+    async def ok(_ctx: ToolContext, _args: Any) -> ToolResult:
+        return ToolResult.text("fine")
+
+    dispatcher = h.dispatcher(handler(ok))
+    await dispatcher.run_calls([call("c1", "read_file", '{"nope":1}')])
+    (row,) = await h.rows()
+    assert row.status == "failed" and row.args == {}
 
 
 async def test_duration_comes_from_the_injected_clock(h: Harness) -> None:
@@ -755,13 +791,34 @@ async def test_gate_deny_never_marks_running(h: Harness) -> None:
     assert row.started_at is None and row.rule_source == "config/permissions.yaml:12"
 
 
-async def test_gate_ask_is_terminally_refused_as_evidence(h: Harness) -> None:
-    """T7.3 interim semantics (T8.2 replaces the refusal, not the columns): an
-    ``ask`` decision has no channel to wait on yet, so the call ends
-    ``denied`` — but the audit records what actually happened,
-    ``permission_effect='ask'``, so 'refused for approval' and 'refused by
-    rule' stay two answerable questions. Handler never runs; no started_at;
-    the model-facing text names approval, never a sandbox or a bug.
+def ask_decision(**fields: Any) -> GateDecision:
+    """An ``ask`` decision with its question attached, as T8.2 requires.
+
+    One helper because :class:`app.tools.dispatcher.GateDecision` now refuses the
+    pairing "asked, nothing to show" — the empty approval card is a dialog that approves
+    nothing-in-particular, so every scripted ask gate in this file says what it asked.
+    """
+    ask_fields: dict[str, Any] = {
+        "tool": "bash",
+        "kind": "exec",
+        "target": "git status",
+        "mode": "default",
+        "reason": "bash (kind exec) requires approval in default mode",
+        "grant_pattern": "bash(git *)",
+        "suggested_grant": "session",
+    }
+    ask_fields.update(fields.pop("ask", {}))
+    fields.setdefault("reason", ask_fields["reason"])
+    return GateDecision(effect="ask", ask=PermissionAsk(**ask_fields), **fields)
+
+
+async def test_gate_ask_without_a_channel_is_terminally_refused(h: Harness) -> None:
+    """M7's interim semantics, kept for the build that has no HITL wiring: an
+    ``ask`` with nobody to ask ends ``denied`` — fail closed, with the row
+    recording what actually happened (``permission_effect='ask'``), so 'refused
+    for approval' and 'refused by rule' stay two answerable questions. Handler
+    never runs; no started_at; the model-facing text names approval, never a
+    sandbox or a bug.
     """
     invoked = False
 
@@ -769,11 +826,7 @@ async def test_gate_ask_is_terminally_refused_as_evidence(h: Harness) -> None:
         async def decide(
             self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
         ) -> GateDecision:
-            return GateDecision(
-                effect="ask",
-                reason="bash (kind exec) requires approval in default mode",
-                rule_source="config/permissions.yaml:19",
-            )
+            return ask_decision(rule_source="config/permissions.yaml:19")
 
     async def fn(_ctx: ToolContext, _args: Any) -> ToolResult:
         nonlocal invoked
@@ -789,12 +842,196 @@ async def test_gate_ask_is_terminally_refused_as_evidence(h: Harness) -> None:
     assert outcome.status == "denied" and outcome.code == "denied"
     assert "needs user approval" in outcome.content
     assert "requires approval in default mode" in outcome.content  # reason rides in
-    assert "not wired yet" in outcome.content  # M8's absence named, not hidden
+    assert "not wired" in outcome.content  # the gap named, not hidden
+    assert outcome.waited_ms == 0  # nothing was ever waited on
     (row,) = await h.rows()
     assert row.status == "denied" and row.permission_effect == "ask"
     assert row.started_at is None
     assert row.rule_source == "config/permissions.yaml:19"
     assert "approval" in (row.error_message or "").lower()
+
+
+async def test_gate_ask_parks_on_the_channel_and_runs_when_approved(
+    h: Harness,
+) -> None:
+    """T8.2's replacement: with a channel wired, an ``ask`` waits instead of ending, the
+    row goes terminal only after the handler ran, ``grant_scope`` records what the answer
+    was worth, and the wait is billed back to the caller as ``waited_ms`` (never to
+    ``duration_ms``, which measures execution).
+
+    The approval's *meaning* is the channel's business and is tested in
+    ``test_hitl_permission.py``; what this case owns is the dispatcher's half — that the
+    row, the evidence columns and the outcome agree with a wait that happened.
+    """
+    seen: list[int | None] = []
+
+    class Approved:
+        def __init__(self, waited_ms: int) -> None:
+            self._waited_ms = waited_ms
+
+        async def await_approval(self, **kwargs: Any) -> Approval:
+            # The row id is the key an answer is adopted by after a restart, so the
+            # dispatcher must actually pass it rather than leave it to be guessed.
+            seen.append(kwargs["tool_call_id"])
+            return Approval(approved=True, scope="session", waited_ms=self._waited_ms)
+
+    async def fn(_ctx: ToolContext, _args: Any) -> ToolResult:
+        return ToolResult.text("ran")
+
+    class Ask:
+        async def decide(
+            self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
+        ) -> GateDecision:
+            return ask_decision(rule_source="config/permissions.yaml:19")
+
+    dispatcher = h.dispatcher(
+        handler(fn, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        gate=Ask(),
+        approvals=Approved(waited_ms=4_200),
+    )
+    (outcome,) = await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    assert outcome.ok and outcome.content == "ran"
+    assert outcome.waited_ms == 4_200
+    assert seen == [1], seen
+    (row,) = await h.rows()
+    assert row.status == "completed"
+    # Two columns, two facts: the rule asked, and a session answer let it through.
+    assert row.permission_effect == "ask" and row.grant_scope == "session"
+    assert row.rule_source == "config/permissions.yaml:19"
+    assert row.started_at is not None
+
+
+async def test_channel_refusal_closes_the_row_as_denied(h: Harness) -> None:
+    """A ``no`` from the channel is the refusal branch, not a failure: the call ends
+    ``denied`` with the answer's own sentence for the model, no handler ran, and the
+    wait's duration is still reported (the run's clock owes it back either way)."""
+    invoked = False
+
+    class Declined:
+        async def await_approval(self, **_kwargs: Any) -> Approval:
+            return Approval(
+                approved=False,
+                reason="the user declined to approve this call — pattern 'bash(git *)'",
+                waited_ms=900,
+            )
+
+    async def fn(_ctx: ToolContext, _args: Any) -> ToolResult:
+        nonlocal invoked
+        invoked = True
+        return ToolResult.text("nope")
+
+    class Ask:
+        async def decide(
+            self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
+        ) -> GateDecision:
+            return ask_decision()
+
+    dispatcher = h.dispatcher(
+        handler(fn, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        gate=Ask(),
+        approvals=Declined(),
+    )
+    (outcome,) = await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    assert not invoked and not outcome.ok
+    assert outcome.status == "denied" and outcome.code == "denied"
+    assert outcome.waited_ms == 900
+    assert "declined" in outcome.content
+    (row,) = await h.rows()
+    assert row.status == "denied" and row.permission_effect == "ask"
+    assert row.grant_scope is None and row.started_at is None
+
+
+async def test_channel_cancellation_closes_the_row_and_propagates(
+    h: Harness,
+) -> None:
+    """Invariant #3 at the new seam: a cancel that lands while the question is open must
+    not be converted into a tool result, and the call's row has to stop claiming it is
+    waiting for an answer that was cancelled with the run."""
+
+    class Cancelled:
+        async def await_approval(self, **_kwargs: Any) -> Approval:
+            raise asyncio.CancelledError
+
+    class Ask:
+        async def decide(
+            self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
+        ) -> GateDecision:
+            return ask_decision()
+
+    dispatcher = h.dispatcher(
+        handler(_never, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        gate=Ask(),
+        approvals=Cancelled(),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    (row,) = await h.rows()
+    assert row.status == "cancelled" and row.permission_effect == "ask"
+
+
+async def test_channel_failure_fails_closed(h: Harness) -> None:
+    """A broken channel is the same posture as a broken gate: the row says ``failed``
+    with a code that names plumbing, and the call does not run."""
+
+    class Broken:
+        async def await_approval(self, **_kwargs: Any) -> Approval:
+            raise RuntimeError("no bus")
+
+    class Ask:
+        async def decide(
+            self, _ctx: ToolContext, _spec: ToolSpec, _args: Any
+        ) -> GateDecision:
+            return ask_decision()
+
+    dispatcher = h.dispatcher(
+        handler(_never, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        gate=Ask(),
+        approvals=Broken(),
+    )
+    (outcome,) = await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    assert not outcome.ok
+    assert outcome.status == "failed" and outcome.code == "gate_error"
+    (row,) = await h.rows()
+    assert row.status == "failed" and row.permission_effect == "ask"
+    assert "approval wait failed" in (row.error_message or "")
+
+
+async def test_resumed_call_reuses_its_pending_row(h: Harness) -> None:
+    """T8.2's restart path at this layer: a call whose row a previous process already
+    registered is dispatched without a second insert (``UNIQUE(run_id, call_id)`` would
+    refuse one), and the row is the one that closes."""
+    await h.tool_calls.start(
+        U1, RUN_ID, call_id="c1", tool_name="bash", namespace="builtin", kind="exec"
+    )
+
+    async def fn(_ctx: ToolContext, _args: Any) -> ToolResult:
+        return ToolResult.text("ran after restart")
+
+    rows = await h.rows()
+    dispatcher = h.dispatcher(
+        handler(fn, name="bash", kind=ToolKind.EXEC, concurrency_safe=False),
+        resumed_calls={"c1": rows[0].id},
+    )
+    (outcome,) = await dispatcher.run_calls([call("c1", "bash", '{"path":"a"}')])
+    assert outcome.ok and outcome.content == "ran after restart"
+    (row,) = await h.rows()
+    assert row.id == rows[0].id and row.status == "completed"
+
+
+async def test_replayed_call_id_is_still_refused(h: Harness) -> None:
+    """The resumed map must not become a blanket exemption: an id that is *not* listed
+    and already has a row is still the double-dispatch T6.2 refuses."""
+    await h.tool_calls.start(
+        U1,
+        RUN_ID,
+        call_id="c1",
+        tool_name="read_file",
+        namespace="builtin",
+        kind="read",
+    )
+    dispatcher = h.dispatcher(handler(_never, name="read_file"))
+    (outcome,) = await dispatcher.run_calls([call("c1", "read_file", '{"path":"a"}')])
+    assert not outcome.ok and outcome.code == "replayed_call"
 
 
 async def test_gate_sees_validated_args_and_the_call_context(h: Harness) -> None:
@@ -1254,3 +1491,35 @@ async def test_an_empty_call_id_is_refused_by_the_repo(h: Harness) -> None:
         await h.tool_calls.start(
             U1, RUN_ID, call_id="", tool_name="read_file", namespace="builtin"
         )
+
+
+async def test_resumed_call_whose_tool_vanished_closes_its_row(
+    h: Harness,
+) -> None:
+    """A ``pending`` row from before the restart, whose tool is no longer in the catalog
+    (a config change while the process was down): the refusal still has to close the row,
+    because a resumed call that returns a refusal *and* leaves a ``pending`` row behind is
+    the dangling state T4.5's sweep exists to clean up."""
+    await h.tool_calls.start(
+        U1, RUN_ID, call_id="c1", tool_name="gone", namespace="builtin", kind="exec"
+    )
+    (row,) = await h.rows()
+    dispatcher = h.dispatcher(resumed_calls={"c1": row.id})
+    (outcome,) = await dispatcher.run_calls([call("c1", "gone", "{}")])
+    assert not outcome.ok and outcome.code in {
+        "unknown_tool",
+        "tool_disabled",
+        "not_wired",
+    }
+    (closed,) = await h.rows()
+    assert closed.id == row.id and closed.status == "failed"
+
+
+def test_args_failure_code_falls_back_when_the_registry_was_optimistic() -> None:
+    """``_args_failure_code`` has a default branch for a code the lookup path never
+    produces; reaching it must still name a failure, because a row with ``code=NULL`` and
+    ``status=failed`` is the card that cannot render why."""
+    from app.tools.dispatcher import _args_failure_code
+
+    assert _args_failure_code("ok") == "args_invalid"
+    assert _args_failure_code("args_not_json") == "args_not_json"

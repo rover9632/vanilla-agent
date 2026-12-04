@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**50 / 82 TODO 完成**（r3.59）。**M0-M7 收官**（T0.1–T7.6，T7.5 ➖ 取消见 §13-D6）。**M8 进行中**：T8.1 ✅（`interrupt` 机制层落地：`InterruptRepo` CAS + `InterruptService` raise/resolve/expire + 开机回收收窄——**有 pending interrupt 的 `awaiting_input` 行保留**，且 boot 先把超时已过的 pending 落 expired）。**下一项：T8.2**（gate 的 ask → `type=permission` interrupt 驻留；`/interrupts/{iid}/resolve` 端点；跨重启续跑）。**接线后果（未变）**：default 模式下 `bash`/`http_fetch` 每次命中 ask→拒绝（write 工具本就 `enabled:false`），`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；T7.4 已把 session grant 接进 gate（命中即 ask→allow、`grant_scope` 落库），但**没有任何写入口**——唯一的写入者是 T8.2 的 `/interrupts/{iid}/resolve`。**受众边界（§13-D6，T7.6 已落）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；`reason` 只说机制 + `note` + pattern，配置文件名与行号只住 `tool_call.rule_source` 列。
+> 当前进度：**51 / 82 TODO 完成**（r3.60）。**M0-M7 收官**（T0.1–T7.6，T7.5 ➖ 取消见 §13-D6）。**M8 进行中**：T8.1 ✅（`interrupt` 机制层落地：`InterruptRepo` CAS + `InterruptService` raise/resolve/expire + 开机回收收窄——**有 pending interrupt 的 `awaiting_input` 行保留**，且 boot 先把超时已过的 pending 落 expired）。**T8.2 ✅**（dispatcher 的 ask 分支改为 interrupt 驻留；`GET /interrupts` + `POST /interrupts/{iid}/resolve` 落地，resolve 自此是 `SessionGrantStore` 的唯一写入口；跨重启续跑：resolve 后 rebuild task 并**真重放已批准的那次调用**）。**下一项：T8.3**（`builtin/ask.py` 的 `ask_user` + `type=question` 的 prompt/response 子 schema）。**接线后果（已变）**：default 模式下 `bash`/`http_fetch` 命中 ask 不再终局拒绝，而是**停在该调用上等人答案**（`tool_call` 行留 `pending`、run 行 `awaiting_input`、审批窗默认 1800s）；`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；session 授权现在可被记住，但只记引擎为该 interrupt 写过的那条 `grant_pattern`。**受众边界（§13-D6，T7.6 已落）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；`reason` 只说机制 + `note` + pattern，配置文件名与行号只住 `tool_call.rule_source` 列。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -548,6 +548,35 @@ class InterruptService:     # 取代草图的模块级函数：waiter registry �
 # 事件的 expired/cancelled 结局借 interrupt.resolved 载荷的 status 字段表达（词表冻结）。
 # InterruptRepo（app/db/interrupts.py）：settle 全 CAS、输家采纳行；expire_overdue 为 boot
 # 的 no-principal sweep，与 reclaim_active 同受"不可从 app/api 到达"守卫。
+# T8.2 增（机制层不动语义，只补两个读/等入口）：
+#   has_waiter(iid) —— 行 pending 只说明没人答，不说明本进程有没有人在等；resolve 侧据此
+#     区分「唤醒在世 waiter」与「需要 rebuild task」。
+#   await_open(principal, iid, run_id, thread_id) —— 重启后对**已存在**的 pending 行重新
+#     挂等待：不再建行、不再发 interrupt.raised（公告是"何时问的"的事实，重连客户端从
+#     event_log/GET /interrupts 读），倒计时取行上的 timeout_at（重启不许延长等待）。
+#   InterruptRepo.latest_for_tool_call —— 已答记录按调用行读回（续跑交付答案的键）。
+
+# app/hitl/prompts.py —— T8.2 落地：interrupt.prompt_json / response_json 的线词表
+class PermissionPrompt(BaseModel):   # 冻结、extra=forbid：行会活得比代码久
+    tool: str; kind: str; target: str | None; mode: str; reason: str
+    grant_pattern: str | None; scopes: list[Literal["once","session"]]
+    # §13-D6：字段集里**没有**能装配置身份的位置（rule_source/文件名/行号/YAML）；
+    # reason 带机制名 + 规则 note + pattern，target 超 PROMPT_TARGET_MAX_CHARS 时带
+    # 显式截断标记（整条调用在 tool_call.args_json 里，卡片只摘要）。
+class PermissionAnswer(BaseModel):
+    decision: Literal["allow","deny"]; scope: Literal["once","session"] | None
+    # 无 pattern 字段（客户端自带 pattern = 一次点确认扩权）；无自由文本 reason
+    # （浏览器能填的文本会进模型上下文 = 带按钮的注入通道）。
+
+# app/hitl/permission.py —— T8.2 落地：permission 这一类的两侧策略（不是机制）
+class PermissionApprovals:
+    async def await_approval(*, ctx, spec, decision, tool_call_id) -> Approval   # run 侧
+    # 三分支由 tool_call 行上已有的 interrupt 决定：无→建行等待；已终态→直接采纳（重启
+    # 常态）；仍 pending→await_open 重新挂上（一批两问、只答其一时不许二行）。
+    async def answer(principal, iid, *, response, scope, ip) -> Resolution        # 答案侧
+    # 先 CAS 落行，再 mint grant，再写 audit（approve/deny + session_grant）；replay 不再
+    # mint/不再补审计；grant 的 pattern 只读行、generation 在世取 run.config_version、
+    # 续跑取当前代（§13-D4）；needs_resume 只报告不擅自重建。
 
 # app/permissions/grants.py —— 取代原 DB 规则表（T7.4 落地）
 class SessionGrant:           # frozen: user_id + thread_id + pattern + generation
@@ -616,8 +645,8 @@ config/                              # 随项目提交，服务只读
 | `message_part` | id, message_id, type(text/tool_call/tool_result/thinking/image/file), body_json, artifact_id | part 化便于回放渲染 |
 | `run` | id, thread_id, user_id, parent_run_id, agent_name, status, model, turn_count, max_turns, started_at, finished_at, error_code, in_tok, out_tok, cache_read_tok, cost_usd, cancel_requested, **config_version**, params_json | `config_version` 让"这轮用的哪套能力"可复现 |
 | `event_log` | id INTEGER PK AUTOINCREMENT(cursor), run_id, thread_id, seq, ts, type, payload_json, source_run_id, visibility(ui/internal) | 真相流；retention 可裁剪 |
-| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**三列都在 DB、无任何端点或事件读**：其中 `rule_source` 是**配置身份**，不进用户可见面（§13-D6）；`permission_effect`/`grant_scope` 若要在 T8.5 的 trace 视图展示，先定 visibility。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
-| `interrupt` | id, run_id, tool_call_id, type, prompt_json, status, response_json, created_at, timeout_at, resolved_at, resolver_user_id | 所有 HITL（含权限）统一；**效果不落库**（session grant 在内存）。T8.1 首写者：终态一律 CAS（`response`/`resolver_user_id` 恰属于 `resolved`）；开机回收的 keep 判定读它的 `pending`；status/type 值集由迁移守卫钉成相等 |
+| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**三列都在 DB、无任何端点或事件读**：其中 `rule_source` 是**配置身份**，不进用户可见面（§13-D6）；`permission_effect`/`grant_scope` 若要在 T8.5 的 trace 视图展示，先定 visibility。T8.2 的两处变化：`args_json` 自此写**校验后的 dict**（审批卡摘要之外还要能取到整条调用；模型原文仍在 assistant part）；`grant_scope` 有了生产者（once/session 由审批答案决定），而被批准的调用 `permission_effect` 仍记 `ask`——「谁问的」与「答案值多少」是两个事实、两列。`status` 语义不变：驻留期间就是 `pending`（`started_at` 仍 NULL）。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
+| `interrupt` | id, run_id, tool_call_id, type, prompt_json, status, response_json, created_at, timeout_at, resolved_at, resolver_user_id | 所有 HITL（含权限）统一；**效果不落库**（session grant 在内存）。T8.1 首写者：终态一律 CAS（`response`/`resolver_user_id` 恰属于 `resolved`）；开机回收的 keep 判定读它的 `pending`；status/type 值集由迁移守卫钉成相等。T8.2 起 `tool_call_id` 有生产者（ask 驻留时写入）也是**续跑的读键**：`latest_for_tool_call` 读回已答记录，把「答案在进程死时到达」这件事从内存事实变成行事实 |
 | `artifact` | id, sha256 UQ, kind(tool_output/file/compact_summary), media_type, size, storage(path/blob), path, created_by_run_id | 大输出落盘 + 去重 |
 | `usage` | id, user_id, run_id, thread_id, model, in_tok, out_tok, cache_read_tok, cache_write_tok, cost_usd, tool_calls, created_at | 配额与看板 |
 | `compaction` | id, thread_id, run_id, from_seq, to_seq, summary_artifact_id, tokens_before, tokens_after | 上下文压缩记录 |
@@ -646,8 +675,8 @@ config/                              # 随项目提交，服务只读
 | POST | `/runs/{id}/cancel` | 置 `cancel_requested`；幂等（重复调用一律 200）。响应把行的事实（`status`/`cancel_requested`/`already_terminal`）与本次调用做了什么（`requested`/`interrupted`）分开给：终态行写在 task 结束之前，两者可以不一致 |
 | POST | `/threads/{id}/steer` | 运行中追加引导，下一个 turn 边界注入 |
 | POST | `/threads/{id}/compact` | 强制压缩上下文 |
-| GET | `/interrupts?status=pending` | 待办审批（前端角标） |
-| POST | `/interrupts/{iid}/resolve` | `{response, scope?: once\|session}` |
+| GET | `/interrupts?status=pending` | 待办审批（前端角标）。T8.2 落地：`{interrupts:[Interrupt], truncated:bool}`，按 `created_at` 倒序、`limit≤200`；`truncated` 是「可能还有」而不是计数——队列会在读的过程中被答掉，给精确总数是假话。**无 `GET /interrupts/{iid}`**（§7 只列这一对；单行读是 SSE 帧之外的第二条得知路径） |
+| POST | `/interrupts/{iid}/resolve` | `{response, scope?: once\|session}` —— T8.2 落地：`response` 按 kind 校验（`permission` ⇒ `PermissionAnswer`，其余 kind 明确 400 指名 T8.3/T8.4/T11.x）；`scope` 与 `response.scope` 都接受但不许互相矛盾，deny 带 scope 是 400；**请求里没有 pattern 字段**（扩权面）。响应 `{interrupt, delivered: waiter\|resumed\|recorded, resume_reason?, resumed_calls}` —— 三者是不同事实，端点报告发生了哪个而不是把它们糊成一个成功 |
 | GET | `/capabilities` | **只读、用户视角**：可调用的 tools/skills/agents（名称+描述+是否需审批）；**不含**配置来源 hash、MCP command/args/env 名、hook matcher、plugin 路径 |
 | GET | `/mcp/status` | **只读、已脱敏**：server 名称、连接状态、工具数、last_error（命令行与环境变量名不外泄） |
 | GET | `/usage/summary` | 当前用户用量与预算余量（**无 `?user_id=` 变体**，因为没有能看别人数据的角色） |
@@ -790,7 +819,7 @@ SSE 细节：
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧。**落地**（§4 草图更新）：表首写者 `InterruptRepo`（settle 全 CAS、输家采纳行、`expire_overdue` 为第二处 no-principal 写）+ `InterruptService`（状态位由 service 写、等待方自恢复；raise 两缝 rollback；cancel→shielded `cancelled`）；回收收窄做在 `reclaim_active` 的 SQL 里并返回 `(reclaimed, kept)`，`reclaim_dangling` 先 expire 后 sweep；事件载荷类型化进 gen-ts（expired/cancelled 借 resolved 事件的 `status`） | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ✅ |
-| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 已收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续） | ⬜ |
+| T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 已收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续）。**落地**：ask 驻留做在 dispatcher（新增 `ApprovalChannel` 协议 + `Approval`；行的 `pending`→`mark_running` 之前 await，三出口 deny/expired/cancel 各自先行落终态行）；问题文本由引擎拥有（`GateDecision.ask: PermissionAsk`，`ask` 与 `effect=="ask"` 由 `__post_init__` 钉成互为充要）；`app/hitl/prompts.py` 定义 `type=permission` 的 prompt/answer 线形状并进 gen-ts，`app/hitl/permission.py` 是 grant 的唯一写入口（pattern 只读行、generation 在世取 `run.config_version`／续跑取当前代）；人等待时间经 `ToolOutcome.waited_ms` 从 run 墙钟里退还；跨重启：`latest_for_tool_call` 读回已答记录 + `RunAssembler.resume` 重建同一 run 行并真重放该调用 | 见 [progress.md](progress.md) §2 T8.2 | ✅ |
 | T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
 | T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + 规则 `note` + **once / session 两档**（附“本会话将记住 `bash(git *)`”一行，即 `grant_pattern`）+ 取消按钮）、待办角标、重连后恢复 pending。**卡片不含配置身份**：无 `rule_source`、无文件名、无 YAML、无“去改配置”提示，也不提供复制按钮（§13-D6：用户侧只有这三档结局，没有永久档，也没有指向运维面的替代方案） | 手动验证 + vitest（store 状态迁移） | ⬜ |
@@ -915,7 +944,7 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
 | 事件溯源数据膨胀 | DB 变大、重放变慢 | `visibility=internal` 分离、delta 批量落库（T2.3）、retention 裁剪（T13.5） |
 | in-process run 监督与多 worker 冲突 | run 丢失/重复 | v1 强制单进程（启动时检测 `--workers>1` 即拒绝），ADR-014 |
 | SSE 断线重放语义错乱 | UI 丢字/重复字 | cursor 全局单调 + 前端按 `(run_id,seq)` 去重 + `Last-Event-ID` 严格重放测试**（T5.1 已落：帧只来自 `event_log`，断线→重连对比全量行、两路 fold 一致均有用例）** |
-| 权限"自批"漏洞 | 提权 | 无 `always` 档、run 内不写规则文件、resolve 必须带用户身份、session grant 只在内存 + `audit_log`（T7.4/T8.2） |
+| 权限"自批"漏洞 | 提权 | 无 `always` 档、run 内不写规则文件、resolve 必须带用户身份、session grant 只在内存 + `audit_log`；**pattern 不可由请求提供**（`PermissionAnswer` 无该字段 + `extra="forbid"`，写入口只有 `POST /interrupts/{iid}/resolve`，且有守卫用例扫 `app/api/**` 与 `app/**` 的 `.grant(` 调用点）（T7.4/T8.2） |
 | MCP/插件引入任意代码执行 | 服务权限泄漏 | trust 来自 `plugins.yaml`（需评审）+ command hook 无 shell + 脚本可写性校验 + 资源标签审计（T12.4/T12.5） |
 | **mcp SDK 的依赖与导入面较大**（本仓库 37→61 包；client 入口会连带载入整个 `mcp.server` 代码树） | 传递依赖（含 `cryptography`，带原生绑定、历史 CVE 需跟踪）纳入长期审计；进程里存在我们不执行的 server 代码，误用面变大 | 影响可接受，**不设 import 级守卫**（该约束不可执行，见 ADR-007）。口径改为：不实现自己的 MCP server；`cryptography` 不作直接依赖；升级 mcp 前先看 `uv pip tree` 的增量与 `pyjwt[crypto]` 是否仍被 client 拉入 |
 | prompt injection 通过抓取内容操纵工具 | 外泄/破坏 | §8.5 包裹标记 + 敏感工具默认 ask + SSRF 过滤 + 输出 redact |

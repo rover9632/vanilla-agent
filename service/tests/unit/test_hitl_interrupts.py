@@ -693,3 +693,123 @@ async def test_interrupt_model_is_the_rows_read_shape(db: SqliteDatabase) -> Non
     assert model.status == "pending" and model.response is None
     with pytest.raises(ValidationError):
         Interrupt.model_validate({**model.model_dump(), "surprise": 1})
+
+
+# ---------------------------------------------------------------------------
+# await_open (T8.2): re-arming a wait whose announcer died with a process
+# ---------------------------------------------------------------------------
+
+
+async def test_await_open_parks_on_the_existing_row_without_announcing(
+    db: SqliteDatabase,
+) -> None:
+    """A wait that already exists gets a waiter attached, not a second row and not a
+    second ``interrupt.raised`` — the announcement is a fact about *when the question was
+    asked*, and a reconnecting client reads it from the log or from ``GET /interrupts``.
+
+    The whole thing runs under one fake clock: ``await_open`` reads the row's
+    ``timeout_at`` to size its countdown, so a deadline computed against a frozen clock and
+    measured against a live one is already expired before it is parked — the bug this test
+    would otherwise hide behind.
+    """
+    interrupts = InterruptRepo(db)
+    runs = RunRepo(db)
+    bus = Bus()
+    service = InterruptService(interrupts, runs, events=bus)
+    clock = FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))
+    with use_clock(clock):
+        created = await interrupts.create(
+            U1, "r1", type="permission", prompt={"tool": "bash"}, timeout_s=60
+        )
+        task = asyncio.create_task(
+            service.await_open(U1, created.id, run_id="r1", thread_id="t1")
+        )
+        # Polled, not yielded once: re-arming does a row read *then* a status write, and
+        # both cross the writer thread, so a single ``sleep(0)`` arrives at the assertion
+        # before the commit does.
+        for _ in range(200):
+            await asyncio.sleep(0)
+            if await run_status(runs) == "awaiting_input":
+                break
+        assert await run_status(runs) == "awaiting_input", (
+            "the re-armed wait parks the run"
+        )
+        assert len(await interrupts.list(U1)) == 1, "one question, one row"
+        assert bus.types() == [], "a re-armed wait announces nothing new"
+
+        answered = await service.resolve(
+            U1, created.id, response={"decision": "allow", "scope": "once"}
+        )
+        assert answered.status == "resolved"
+        woke = await asyncio.wait_for(task, timeout=5)
+    assert woke.status == "resolved" and woke.response == answered.response
+    assert await run_status(runs) == "running", "the waiter restores its own status"
+
+
+async def test_await_open_expires_a_deadline_that_passed_unwatched(
+    db: SqliteDatabase,
+) -> None:
+    """The re-arm path settles an overdue row instead of parking on it: a resumed run is
+    not a row the boot sweep owns, so the deadline has to be honoured by whoever waits
+    next."""
+    interrupts = InterruptRepo(db)
+    runs = RunRepo(db)
+    bus = Bus()
+    service = InterruptService(interrupts, runs, events=bus)
+    with use_clock(FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))):
+        created = await interrupts.create(
+            U1, "r1", type="permission", prompt={}, timeout_s=1
+        )
+    with use_clock(FakeClock(start=datetime(2026, 1, 1, 0, 10, tzinfo=UTC))):
+        result = await asyncio.wait_for(
+            service.await_open(U1, created.id, run_id="r1", thread_id="t1"), timeout=5
+        )
+    assert result.status == "expired", result
+    assert bus.payloads(EventType.INTERRUPT_RESOLVED)[-1]["status"] == "expired"
+    assert await run_status(runs) == "running", (
+        "nothing was parked, so nothing to restore"
+    )
+
+
+async def test_await_open_returns_a_row_that_is_already_answered(
+    db: SqliteDatabase,
+) -> None:
+    """The adoption read: an answer that landed while no process held the question comes
+    back as-is, publishes nothing, and leaves the run row alone (nobody parked it)."""
+    interrupts = InterruptRepo(db)
+    runs = RunRepo(db)
+    bus = Bus()
+    service = InterruptService(interrupts, runs, events=bus)
+    with use_clock(FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))):
+        created = await interrupts.create(
+            U1, "r1", type="permission", prompt={}, timeout_s=60
+        )
+        await interrupts.settle(
+            U1, created.id, status="resolved", response={"decision": "allow"}
+        )
+        again = await service.await_open(U1, created.id, run_id="r1", thread_id="t1")
+    assert again.status == "resolved" and again.response == {"decision": "allow"}
+    assert bus.types() == [], "an adopted answer publishes nothing new"
+    assert await run_status(runs) == "running"
+
+
+async def test_await_open_refuses_a_row_it_cannot_name(db: SqliteDatabase) -> None:
+    """Ownership on the re-arm path too: a foreign wait is absent, so this raises rather
+    than attaching a waiter to someone else's approval."""
+    interrupts = InterruptRepo(db)
+    service = InterruptService(interrupts, RunRepo(db))
+    with pytest.raises(NotFoundError):
+        await service.await_open(U2, "does-not-exist", run_id="r1", thread_id="t1")
+    created = await interrupts.create(
+        U1, "r1", type="permission", prompt={}, timeout_s=60
+    )
+    with pytest.raises(NotFoundError):
+        await service.await_open(U2, created.id, run_id="r1", thread_id="t1")
+
+
+def test_an_unparseable_deadline_reads_as_overdue() -> None:
+    """A row this module cannot read must not become a wait that never ends: the countdown
+    is negative, so the caller settles it instead of parking on it."""
+    from app.hitl.interrupts import _seconds_until
+
+    assert _seconds_until("not-a-timestamp") <= 0

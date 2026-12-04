@@ -235,6 +235,13 @@ class PermissionResult:
     reason: str
     suggested_grant: Literal["once", "session"] | None = None
     grant_pattern: str | None = None
+    #: (T8.2) The permission principal the decision was computed *from* — the command
+    #: text, the path, ``None`` when the tool declares none. Carried rather than
+    #: re-derived because the approval card must show the exact string the rule matched
+    #: (``spec.target_for(args)`` may parse a command chain, and a second call is a
+    #: second answer); one decision, two readers. §4's field list does not name it, and
+    #: the deviation is recorded here for the same reason ``grant_pattern``'s is.
+    target: str | None = None
 
     def __post_init__(self) -> None:
         """The grant fields must describe one coherent story (T7.4).
