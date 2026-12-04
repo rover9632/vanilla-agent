@@ -31,10 +31,14 @@ named failure:
 4. **boot reconciliation** (:meth:`RunManager.reclaim_dangling`) — a SIGKILLed
    process leaves rows ``running`` that will never move again, and every later
    reader (``GET /runs/{id}``, the frontend, T13.4's concurrency gate) would trust
-   them. At startup, before serving, every active row becomes a recorded failure
-   with :data:`PROCESS_RESTARTED`. **All three active states**, ``awaiting_input``
-   included: nothing in M4 can tell a resumable wait from an abandoned one, and
-   the narrowing is written up as T8's handoff rather than left implicit.
+   them. At startup, before serving, every reclaimable active row becomes a
+   recorded failure with :data:`PROCESS_RESTARTED`. T4.5 stamped **all three
+   active states** (M4 could not tell a resumable wait from an abandoned one);
+   with M8's ``interrupt`` table wired here the rule is narrowed as that
+   milestone planned: overdue pending interrupts are expired first, then an
+   ``awaiting_input`` row **with a pending interrupt is kept** (invariant #4's
+   promised state — durable row, durable ask, resolvable after restart) and
+   everything else is stamped as before.
 
 Two rules decide shapes wherever they apply:
 
@@ -63,7 +67,10 @@ What is deliberately **not** here
   a supervisor that cancelled on a timer would record a timeout as ``cancelled``,
   which is the user's verb for something they did not do. A stream that trickles
   forever is the known gap and belongs to T13.5's stability pass.
-* **No interrupt resumption.** ``awaiting_input`` → resolve → continue is M8.
+* **No interrupt resumption.** The wait mechanism is :mod:`app.hitl.interrupts`
+  (T8.1); driving a kept ``awaiting_input`` row *onward* after a restart —
+  rebuild the run task, deliver the recorded answer — is T8.2's. This layer
+  only decides which rows survive the boot sweep to get that chance.
 * **No SSE fan-out** (:mod:`app.agent.sse`'s ``EventHub`` publishes what this
   layer stamps) **and no HTTP assembly** (T5.2). The per-run
   :class:`RunSpec` — the realization of the ``RunContext`` the config layer
@@ -104,6 +111,7 @@ from app.agent.model import ModelMessage
 from app.core.errors import ConflictError, NotFoundError
 from app.core.logging import get_logger
 from app.core.principal import Principal
+from app.db.interrupts import InterruptRepo
 from app.db.runs import RUN_ACTIVE, RUN_TERMINAL, Run, RunRepo
 
 _logger = get_logger("vanilla.agent.runner")
@@ -263,7 +271,14 @@ class CancelOutcome:
 
 @dataclass(frozen=True)
 class ReclaimedRun:
-    """One dangling row the boot sweep turned into a recorded failure."""
+    """One row the boot sweep found active — and then either stamped or kept.
+
+    The record of the *finding*; which list it appears in says what happened.
+    In :attr:`ReclaimReport.runs` it became a recorded failure, in
+    :attr:`ReclaimReport.kept` it survived as invariant #4's resumable wait
+    (T8.1's narrowing), and ``found_status`` distinguishes the two readings of
+    an ``awaiting_input`` row no older surface could tell apart.
+    """
 
     run_id: str
     thread_id: str
@@ -284,12 +299,24 @@ class ReclaimReport:
     #: then; a missing event is a reporting gap an operator should see, not a
     #: reason to abort startup.
     event_failures: int = 0
+    #: ``awaiting_input`` rows kept for their pending interrupts (T8.1's
+    #: narrowing of T4.5's blanket sweep). These are *live waits* to the next
+    #: resolve, not dangling facts — a log line naming each is what keeps the
+    #: keep from reading as a missed reclaim.
+    kept: tuple[ReclaimedRun, ...] = ()
+    #: Interrupt ids this boot expired (pending rows past their deadline).
+    #: Expired before the sweep, so their runs fell back into the ordinary
+    #: dangling-``awaiting_input`` case in the same breath.
+    expired_interrupts: tuple[str, ...] = ()
 
     def __len__(self) -> int:
         return len(self.runs)
 
     @property
     def empty(self) -> bool:
+        """Nothing was reclaimed — the sweep's own answer, unchanged by the
+        narrowing: kept rows and expired waits are reported alongside, not
+        counted as work this boot had to undo."""
         return not self.runs
 
 
@@ -503,13 +530,23 @@ class RunManager:
         runs: RunRepo,
         *,
         events: RunEventBus | None = None,
+        interrupts: InterruptRepo | None = None,
     ) -> None:
         """``events`` defaults to *no* terminal-event publishing — the row is the
         record, and a harness that only asserts rows should not need a bus.
         Production passes :class:`app.agent.sse.EventHub`, which is also the
-        fan-out: the same call reaches a client watching the thread."""
+        fan-out: the same call reaches a client watching the thread.
+
+        ``interrupts`` is the T8.1 half of boot reconciliation: with it,
+        :meth:`reclaim_dangling` expires overdue waits before sweeping, and the
+        ``awaiting_input`` rows that still own a pending interrupt are kept.
+        Without it, the sweep still keeps what the *repository* can see (the
+        narrowing lives in the reclaim SQL, not here) — the parameter is only
+        the sweeper it does not run, for harnesses that assert rows alone.
+        """
         self._runs = runs
         self._events = events
+        self._interrupts = interrupts
         self._live: dict[str, RunHandle] = {}
         #: Fire-and-forget diagnostics (orphan sweeps). Tracked so :meth:`drain`
         #: awaits them rather than letting the process exit mid-terminal-write.
@@ -738,28 +775,63 @@ class RunManager:
         Call it **before serving** (the lifespan does), and before any
         :meth:`start`: runs supervised *here* are excluded by id, because a live
         task owns its row (invariant #1) and a sweep must not stamp a run while it
-        is working. Calling it twice is safe and the second call returns empty.
+        is working. Calling it twice is safe: the second call reclaims nothing
+        (it will re-report kept rows — keeping is a state, not a transition).
 
-        Why `awaiting_input` is not spared. §3 invariant #4
-        promises an interrupted run survives a restart — but that promise is about
-        the ``interrupt`` row plus the event log, not about the run's *status*
-        being ``awaiting_input``. Nothing in M4 can distinguish a resumable wait
-        from a row abandoned mid-wait, and a permanently ``awaiting_input`` run is
-        the worse failure: it reads as live to every consumer and occupies the
-        thread's quota arithmetic forever. The narrowing — keep any
-        ``awaiting_input`` row that has a pending ``interrupt``, fail the rest —
-        needs a table this milestone does not have, so it is T8.1/T8.2's to land.
+        Why an `awaiting_input` row may now be spared (T8.1's narrowing of
+        T4.5's blanket rule). §3 invariant #4 promises an interrupted run
+        survives a restart — and since M8 the promise has a *witness*: a
+        pending ``interrupt`` row is the durable half of the wait, so
+        ``awaiting_input`` + pending ask is precisely the resumable state, and
+        stamping it ``failed`` would be the service destroying its own
+        invariant. What stays unspared is everything the witness cannot
+        vouch for: the other two active states, and an ``awaiting_input``
+        whose asks are answered, expired, or never existed. The bound on the
+        kept side is ``expire_overdue``, run **first**: a wait whose deadline
+        passed while the process was dead expires now, and its run falls back
+        into the ordinary dangling case in this same sweep — a kept row is a
+        live question, never an expired one held open forever (the
+        permanently-awaiting failure M4 named as worse than ``failed``).
 
-        Per-run events are appended with that run's **own** user id as the
-        principal, because the event repository checks the ownership of the run it
-        writes for and at boot the only witness to a foreign run's death is its
-        row. That is process-level reporting, not a user-reachable read: the 防呆
-        lives in the routers, and no router reaches this method (guarded by a
-        test in :mod:`tests.unit.test_agent_runner`).
+        Expired-at-boot interrupts are **logged, not evented**: their runs'
+        terminal events (if they become terminal here) carry the story, a
+        process that just restarted has no live subscribers, and reconnecting
+        clients re-read ``GET /interrupts`` anyway (T8.5's badge is a fetch,
+        not a memory). Per-run events for reclaimed rows are appended with
+        that run's **own** user id as the principal, because the event
+        repository checks the ownership of the run it writes for and at boot
+        the only witness to a foreign run's death is its row. That is
+        process-level reporting, not a user-reachable read: the 防呆 lives in
+        the routers, and no router reaches this method or the sweeper (guarded
+        by a test in :mod:`tests.unit.test_agent_runner`).
         """
-        rows = await self._runs.reclaim_active(
+        expired: tuple[str, ...] = ()
+        if self._interrupts is not None:
+            overdue = await self._interrupts.expire_overdue()
+            expired = tuple(row.id for row in overdue)
+            if overdue:
+                _logger.warning(
+                    "expired %d overdue interrupt(s) at boot",
+                    len(overdue),
+                    extra={
+                        "interrupt_ids": list(expired),
+                        "error_code": error_code,
+                    },
+                )
+        rows, kept_rows = await self._runs.reclaim_active(
             error_code=error_code, exclude=tuple(self._live)
         )
+
+        def noted(run: Run) -> ReclaimedRun:
+            return ReclaimedRun(
+                run_id=run.id,
+                thread_id=run.thread_id,
+                user_id=run.user_id,
+                found_status=run.status,
+                turn_count=run.turn_count,
+                config_version=run.config_version,
+            )
+
         reclaimed: list[ReclaimedRun] = []
         failures = 0
         for run in rows:
@@ -767,16 +839,7 @@ class RunManager:
             identity = RunTarget(
                 principal=owner, thread_id=run.thread_id, run_id=run.id
             )
-            reclaimed.append(
-                ReclaimedRun(
-                    run_id=run.id,
-                    thread_id=run.thread_id,
-                    user_id=run.user_id,
-                    found_status=run.status,
-                    turn_count=run.turn_count,
-                    config_version=run.config_version,
-                )
-            )
+            reclaimed.append(noted(run))
             published = await self._publish_terminal(
                 identity=identity,
                 status=RunOutcome.FAILED,
@@ -786,14 +849,31 @@ class RunManager:
             )
             if not published:
                 failures += 1
+        kept = tuple(noted(run) for run in kept_rows)
         if reclaimed:
             _logger.warning(
                 "reclaimed %d dangling run(s) at boot",
                 len(reclaimed),
                 extra={"error_code": error_code, "run_count": len(reclaimed)},
             )
+        if kept:
+            # The keep must be as greppable as the stamp: an operator staring
+            # at one surviving `awaiting_input` row needs the boot log to have
+            # already said it is a wait, not a missed reclaim.
+            _logger.warning(
+                "kept %d awaiting_input run(s) at boot for pending interrupts",
+                len(kept),
+                extra={
+                    "run_ids": [row.run_id for row in kept],
+                    "expired_interrupts": list(expired),
+                },
+            )
         return ReclaimReport(
-            runs=tuple(reclaimed), error_code=error_code, event_failures=failures
+            runs=tuple(reclaimed),
+            error_code=error_code,
+            event_failures=failures,
+            kept=kept,
+            expired_interrupts=expired,
         )
 
     # —— supervision ——

@@ -20,8 +20,13 @@ from pathlib import Path
 import pytest
 
 from app.core.clock import DEFAULT_FAKE_START, FakeClock
+from app.db import interrupts, tool_calls
 from app.db import runs as run
-from app.db import tool_calls
+from app.db.interrupts import (
+    INTERRUPT_PENDING,
+    INTERRUPT_STATUSES,
+    INTERRUPT_TERMINAL,
+)
 from app.db.migrate import (
     MigrationError,
     current_version,
@@ -737,3 +742,43 @@ def test_tool_call_repo_sets_partition_the_status_set() -> None:
         == tool_calls.TOOL_CALL_STATUSES
     )
     assert "cancelled" in tool_calls.TOOL_CALL_TERMINAL
+
+
+# --- interrupt status/type CHECK vs the repo's authority (T8.1 lifecycle) ---------
+
+
+_I_STATUS_CHECK_RE = re.compile(r"CHECK \(status IN \(([^)]*)\)\)", re.DOTALL)
+_I_TYPE_CHECK_RE = re.compile(r"CHECK \(type IN \(([^)]*)\)\)", re.DOTALL)
+
+
+def test_interrupt_check_equals_the_repo_sets(conn1: sqlite3.Connection) -> None:
+    """The row vocabulary T8.1 starts writing is the one 0001 froze: one open
+    status and three absorbing ones, four HITL kinds. The reclaim narrowing
+    reads ``status='pending'`` as an SQL literal, so a DDL-only or code-only
+    value here would silently change *which rows a boot sweep keeps* — a
+    guarantee that has to be structural, not reviewed by eye each time."""
+    ddl = conn1.execute(
+        "SELECT sql FROM sqlite_master WHERE name='interrupt'"
+    ).fetchone()[0]
+    smatch = _I_STATUS_CHECK_RE.search(ddl)
+    assert smatch, "the interrupt.status CHECK is not parseable — schema drift by hand"
+    declared = set(re.findall(r"'([a-z_]+)'", smatch.group(1)))
+    assert declared == interrupts.INTERRUPT_STATUSES, (
+        f"DDL allows {sorted(declared)} but the repo allows"
+        f" {sorted(interrupts.INTERRUPT_STATUSES)}"
+    )
+    tmatch = _I_TYPE_CHECK_RE.search(ddl)
+    assert tmatch, "the interrupt.type CHECK is not parseable — schema drift by hand"
+    types = set(re.findall(r"'([a-z_]+)'", tmatch.group(1)))
+    assert types == interrupts.INTERRUPT_TYPES, (
+        f"DDL allows {sorted(types)} but the repo allows"
+        f" {sorted(interrupts.INTERRUPT_TYPES)}"
+    )
+
+
+def test_interrupt_repo_sets_partition_the_status_set() -> None:
+    """Code side: exactly one non-terminal status (the whole CAS protocol is
+    built on ``status='pending'`` being the *only* claimable state), and the
+    partition holds."""
+    assert INTERRUPT_PENDING not in INTERRUPT_TERMINAL
+    assert {INTERRUPT_PENDING} | INTERRUPT_TERMINAL == INTERRUPT_STATUSES

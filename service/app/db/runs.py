@@ -381,8 +381,9 @@ class RunRepo:
 
     async def reclaim_active(
         self, *, error_code: str, exclude: Sequence[str] = ()
-    ) -> list[Run]:
-        """Stamp **every** active run of **every** user ``failed``, atomically.
+    ) -> tuple[list[Run], list[Run]]:
+        """Stamp every reclaimable active run ``failed``, report the kept
+        waits — returns ``(reclaimed, kept)``.
 
         Process-level maintenance, not an HTTP surface (the precedent is
         :meth:`app.db.audit.AuditRepo.record`'s ``principal=None``): the boot
@@ -395,6 +396,21 @@ class RunRepo:
         reader (``GET /runs``, the frontend, T13.4's concurrency gate) would
         otherwise trust forever.
 
+        **The T8.1 narrowing.** M4 stamped all three active states because it
+        had no way to tell a resumable wait from an abandoned one; with the
+        ``interrupt`` table landed, it can. An ``awaiting_input`` row with at
+        least one ``pending`` interrupt is now *kept* — that pair is exactly
+        what invariant #4 promises survives a restart (durable row + durable
+        ask, resolvable) — and everything else is stamped as before, including
+        an ``awaiting_input`` row whose asks all expired or were answered. The
+        predicate reads the ``interrupt`` table via EXISTS inside the same
+        writer transaction, so a settle racing the sweep cannot be torn
+        between the SELECT and the UPDATE: whichever way the statuses moved,
+        the compare-and-set UPDATE re-checks and each row lands in exactly one
+        result list. Callers pair this with
+        :meth:`app.db.interrupts.InterruptRepo.expire_overdue` — expire first,
+        then sweep — or overdue waits would masquerade as kept forever.
+
         One writer transaction, and the ``UPDATE`` carries the same
         ``status IN RUN_ACTIVE`` predicate as the ``SELECT``: the sweep is
         compare-and-set, so a row that reached a terminal state concurrently is
@@ -405,13 +421,23 @@ class RunRepo:
         is ungreppable); it names the *cause of death*, since nothing here can
         tell whether the process was killed, crashed or is still coming back.
         *exclude* names runs this process is supervising — a live task owns its
-        row (invariant #1) and is not a dangling fact.
+        row (invariant #1) and is not a dangling fact. It spares both lists: a
+        run being asked live right now is neither a false state nor a lost
+        wait.
         """
         if not error_code.strip():
             raise ValueError("reclaim_active requires a non-empty error_code")
         excluded = tuple(dict.fromkeys(as_entity_id(rid) for rid in exclude))
         active = sorted(RUN_ACTIVE)
         placeholders = ", ".join("?" for _ in active)
+        # The kept-vs-reclaimable split is one boolean the SELECT computes and
+        # the loop routes on; the reclaimable half's UPDATE re-checks the active
+        # set, so a row that went terminal between SELECT and UPDATE lands in
+        # neither list (the CAS matches nothing).
+        pending_exists = (
+            "EXISTS (SELECT 1 FROM interrupt i"
+            " WHERE i.run_id = run.id AND i.status = 'pending')"
+        )
         where = f"status IN ({placeholders})"
         params: list[Any] = [*active]
         if excluded:
@@ -419,13 +445,23 @@ class RunRepo:
             params.extend(excluded)
         ts = now_iso()
 
-        def op(conn) -> list[Run]:
+        def op(conn) -> tuple[list[Run], list[Run]]:
             rows = conn.execute(
-                f"SELECT {_RUN_COLUMNS} FROM run WHERE {where} ORDER BY started_at, id",
+                f"SELECT {_RUN_COLUMNS},"
+                f" CASE WHEN {pending_exists} THEN 1 ELSE 0 END AS has_pending"
+                f" FROM run WHERE {where} ORDER BY started_at, id",
                 params,
             ).fetchall()
             reclaimed: list[Run] = []
+            kept: list[Run] = []
             for row in rows:
+                if row["has_pending"]:
+                    # Invariant #4's promised state: write nothing. The row
+                    # keeps ``awaiting_input`` and its pending ask stays
+                    # answerable — the caller reports the keep so the boot log
+                    # answers "why is this one still active".
+                    kept.append(_run(row))
+                    continue
                 stamped = conn.execute(
                     "UPDATE run SET status = ?, error_code = ?, finished_at = ?"
                     " WHERE id = ? AND status IN ("
@@ -435,7 +471,7 @@ class RunRepo:
                 )
                 if stamped.rowcount == 1:
                     reclaimed.append(_run(row))
-            return reclaimed
+            return reclaimed, kept
 
         return await self._db.write(op)
 

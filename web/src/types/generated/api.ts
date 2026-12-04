@@ -143,6 +143,22 @@ export type EventType =
   | "error"
   | "heartbeat";
 
+export interface InterruptRaisedPayload {
+  interrupt_id: string;
+  type: "permission" | "question" | "plan_approval" | "elicitation";
+  prompt: {
+    [k: string]: unknown;
+  };
+}
+
+export interface InterruptResolvedPayload {
+  interrupt_id: string;
+  status: "resolved" | "expired" | "cancelled";
+  response: {
+    [k: string]: unknown;
+  } | null;
+}
+
 export interface LoginBody {
   email: string;
   password: string;

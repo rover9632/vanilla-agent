@@ -31,7 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -81,16 +81,18 @@ from app.config.schema import (
     ToolConfig,
 )
 from app.config.snapshot import ConfigSnapshot
-from app.core.clock import FakeClock
+from app.core.clock import FakeClock, use_clock
 from app.core.errors import ConflictError, NotFoundError
 from app.core.principal import Principal
 from app.db.event_log import EventLogRepo
+from app.db.interrupts import InterruptRepo
 from app.db.messages import MessageRepo, PartInput
 from app.db.migrate import migrate_database
 from app.db.runs import RUN_ACTIVE, RUN_TERMINAL, RunRepo
 from app.db.sqlite import SqliteDatabase, SqliteUsageError, open_connection
 from app.db.threads import ThreadRepo
 from app.db.usage import UsageRepo
+from app.hitl.interrupts import InterruptService
 
 U1 = Principal("u1")
 U2 = Principal("u2")
@@ -1319,6 +1321,119 @@ async def test_reclaim_requires_a_reason(db: SqliteDatabase) -> None:
         await RunRepo(db).reclaim_active(error_code="   ")
 
 
+# --- T8.1 narrowing: kept waits, expired sweeps, restart rehearsal -----------
+
+
+async def test_reclaim_keeps_awaiting_input_with_a_pending_interrupt(
+    db: SqliteDatabase,
+) -> None:
+    """The restart rehearsal of invariant #4's promised state: the previous
+    process died mid-wait, the row is ``awaiting_input``, the ask is still
+    pending — so this boot keeps it, resolves it with no waiter in the process
+    (the future registry died with the old one), and only *then* — once the
+    wait is no longer pending — does the same row become an ordinary dangling
+    case for the next sweep. Keeping is a state, not a transition: the second
+    call re-reports the same kept row and reclaims nothing new."""
+    h = Harness(db)
+    plain_pending = await h.make_run(principal=U1, status="pending")
+    plain_wait = await h.make_run(principal=U1, status="awaiting_input")
+    kept = await h.make_run(principal=U2, status="awaiting_input")
+    interrupts = InterruptRepo(db)
+    rec = await interrupts.create(
+        U2, kept, type="permission", prompt={"pattern": "bash(git *)"}, timeout_s=3600
+    )
+
+    fresh = RunManager(RunRepo(db), events=h.bus, interrupts=interrupts)
+    report = await fresh.reclaim_dangling()
+
+    assert {r.run_id for r in report.runs} == {plain_pending, plain_wait}
+    assert [r.run_id for r in report.kept] == [kept]
+    assert report.kept[0].found_status == "awaiting_input"
+    assert report.expired_interrupts == ()
+    assert not report.empty and len(report) == 2
+
+    # The kept row is untouched — not stamped, not "helpfully" re-sequenced.
+    row = await require_row(RunRepo(db), U2, kept)
+    assert (row.status, row.error_code, row.finished_at) == (
+        "awaiting_input",
+        None,
+        None,
+    )
+    # Terminal events went only for reclaimed runs; a kept wait has no death
+    # to announce.
+    assert h.bus.types().count(EventType.RUN_FAILED) == 2
+
+    # 重启后可 resolve: the answer lands against the row alone.
+    service = InterruptService(interrupts, RunRepo(db), events=h.bus)
+    final = await service.resolve(U2, rec.id, response={"approved": True})
+    assert final.status == "resolved" and final.response == {"approved": True}
+
+    again = await fresh.reclaim_dangling()
+    assert [r.run_id for r in again.runs] == [kept]
+    assert again.kept == ()
+    stamped = await require_row(RunRepo(db), U2, kept)
+    assert (stamped.status, stamped.error_code) == ("failed", PROCESS_RESTARTED)
+
+
+async def test_reclaim_expires_overdue_interrupts_before_sweeping(
+    db: SqliteDatabase,
+) -> None:
+    """The bound on the kept side: a wait whose deadline passed while the
+    process was dead is expired first, and its run — now an
+    ``awaiting_input`` without a pending ask — falls into the ordinary
+    reclaim in the same breath. The expired interrupt itself gets no event:
+    a process that just restarted has no live audience, and the run's
+    ``run.failed`` already tells the story (reconnecting clients re-read
+    ``GET /interrupts``)."""
+    h = Harness(db)
+    run_id = await h.make_run(principal=U1, status="awaiting_input")
+    interrupts = InterruptRepo(db)
+    with use_clock(FakeClock(start=datetime(2020, 1, 1, tzinfo=UTC))):
+        rec = await interrupts.create(
+            U1, run_id, type="question", prompt={}, timeout_s=60
+        )
+
+    fresh = RunManager(RunRepo(db), events=h.bus, interrupts=interrupts)
+    report = await fresh.reclaim_dangling()
+
+    assert report.expired_interrupts == (rec.id,)
+    assert [r.run_id for r in report.runs] == [run_id]
+    assert report.kept == ()
+    row = await interrupts.get(U1, rec.id)
+    assert row is not None and row.status == "expired" and row.response is None
+    assert h.bus.types() == [EventType.RUN_FAILED, EventType.ERROR]
+
+
+async def test_reclaim_without_the_sweeper_still_keeps_by_sql(
+    db: SqliteDatabase,
+) -> None:
+    """The narrowing lives in the reclaim SQL, the sweeper in the optional
+    repo: a manager built without one keeps a ``awaiting_input`` row that owns
+    a pending interrupt — even an overdue one, since nothing expired it. That
+    is why production wires the repo into the manager (the boot seam is pinned
+    in :mod:`tests.unit.test_main_app`): a harness omission here would strand
+    a dead wait as kept forever, exactly the M4 failure the narrowing revived."""
+    h = Harness(db)
+    run_id = await h.make_run(principal=U1, status="awaiting_input")
+    interrupts = InterruptRepo(db)
+    with use_clock(FakeClock(start=datetime(2020, 1, 1, tzinfo=UTC))):
+        await interrupts.create(U1, run_id, type="question", prompt={}, timeout_s=60)
+
+    fresh = RunManager(RunRepo(db), events=h.bus)
+    report = await fresh.reclaim_dangling()
+    assert report.empty
+    assert [r.run_id for r in report.kept] == [run_id]
+    assert report.expired_interrupts == ()
+    row = await interrupts.get(U1, await _only_pending_id(interrupts, run_id))
+    assert row is not None and row.status == "pending"  # sweeper-less: nothing aged
+
+
+async def _only_pending_id(interrupts: InterruptRepo, run_id: str) -> str:
+    rows = await interrupts.list(U1, status="pending")
+    assert [r.run_id for r in rows] == [run_id]
+    return rows[0].id
+
+
 async def test_reclaim_active_is_a_compared_and_set_sweep(db: SqliteDatabase) -> None:
     """The repository half: the UPDATE re-checks the active set, so a row that
     reached a terminal state concurrently is neither rewritten nor returned."""
@@ -1328,7 +1443,8 @@ async def test_reclaim_active_is_a_compared_and_set_sweep(db: SqliteDatabase) ->
 
     runs = RunRepo(db)
     await runs.set_status(U1, live, "cancelled")
-    reclaimed = await runs.reclaim_active(error_code=PROCESS_RESTARTED)
+    reclaimed, kept = await runs.reclaim_active(error_code=PROCESS_RESTARTED)
+    assert kept == []
     assert [row.id for row in reclaimed] == [stale]
 
     kept = await require_row(runs, U1, live)
@@ -1459,18 +1575,35 @@ def test_readout_outside_the_terminal_vocabulary_is_not_a_crash() -> None:
 
 
 def test_reclaim_is_unreachable_from_the_http_surface() -> None:
-    """§8.2's 防呆 is about reachability, so it is checked as such: the one repo
-    write with no principal predicate may be called by the supervisor and by boot,
-    and by nothing a session can reach. A router that grew a "reclaim" endpoint
-    would make every user's runs somebody else's to stamp."""
+    """§8.2's 防呆 is about reachability, so it is checked as such: the repo
+    writes with no principal predicate — the run sweep and T8.1's interrupt
+    sweeper — may be called by the supervisor and by boot, and by nothing a
+    session can reach. A router that grew a "reclaim" endpoint would make
+    every user's runs somebody else's to stamp, and one that grew an
+    "expire-overdue" endpoint would let any account pre-answer waits it does
+    not own (a timeout is a status, and status is authority).
+
+    The skipped paths are the definers/callers of the sweeps themselves — and
+    the skip is path-precise on purpose: a future ``app/api/interrupts.py``
+    shares its *name* with the repo and the hitl module, and a filename-based
+    exemption would hide exactly the router this guard fears. The scan is
+    deliberately textual, not an import graph — the failure it defends against
+    (a new route file that *happens* to name a sweep method) is a source-level
+    act.
+    """
     root = Path(__file__).resolve().parents[2]
+    skipped = {"db/runs.py", "db/interrupts.py", "agent/runner.py"}
     offenders: list[str] = []
     for path in sorted((root / "app").rglob("*.py")):
-        if "__pycache__" in path.parts or path.name in {"runs.py", "runner.py"}:
+        if "__pycache__" in path.parts:
+            continue
+        if str(path.relative_to(root / "app")).replace("\\", "/") in skipped:
             continue
         text = path.read_text(encoding="utf-8")
         if "reclaim_active" in text:
             offenders.append(f"{path.relative_to(root)}: reclaim_active")
+        if "expire_overdue" in text:
+            offenders.append(f"{path.relative_to(root)}: expire_overdue")
         if path.parent.name == "api" and "reclaim_dangling" in text:
             offenders.append(f"{path.relative_to(root)}: reclaim_dangling")
     assert offenders == []

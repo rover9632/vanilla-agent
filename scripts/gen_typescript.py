@@ -82,6 +82,8 @@ _ops.bootstrap()
 
 from app.agent.events import (
     Event,
+    InterruptRaisedPayload,
+    InterruptResolvedPayload,
     ToolArgsDeltaPayload,
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
@@ -137,10 +139,17 @@ WIRE: tuple[Wire, ...] = (
     # these three give the client is the *shape* the loop actually emits, so the
     # reducer narrows against a generated type instead of inventing keys: the
     # producer and the client type are now one definition. Later payloads join here as
-    # their producers get typed (M8's permission/interrupt pair).
+    # their producers get typed (T8.2 may add the permission pair beside the
+    # interrupt pair, which landed with T8.1 below).
     Wire(ToolCallStartedPayload, "response"),
     Wire(ToolArgsDeltaPayload, "response"),
     Wire(ToolCallOutcomePayload, "response"),
+    # Interrupt payloads (T8.1). The pair the approval dialog keys on: raised
+    # carries the render-ready prompt, resolved one ``status`` for all three
+    # endings (the frozen vocabulary has no expired/cancelled event). The
+    # resolve *endpoint's* request/response types arrive with T8.2's router.
+    Wire(InterruptRaisedPayload, "response"),
+    Wire(InterruptResolvedPayload, "response"),
     # Threads.
     Wire(threads.ThreadView, "response"),
     Wire(threads.ActiveRunView, "response"),

@@ -30,6 +30,7 @@ from app.agent.runner import PROCESS_RESTARTED
 from app.core.env import REPO_ROOT, EnvSettings
 from app.core.principal import Principal
 from app.db.event_log import EventLogRepo
+from app.db.interrupts import InterruptRepo
 from app.db.runs import RunRepo
 from app.db.threads import ThreadRepo
 from app.db.users import UserRepo
@@ -226,6 +227,67 @@ async def test_boot_reclaims_runs_a_previous_process_left_active(
     assert [event.event_type for event in events] == ["run.failed", "error"]
     assert events[0].payload["error_code"] == PROCESS_RESTARTED
     assert events[0].payload["details"]["found_status"] == "running"
+    assert runtime.db.closed is True
+
+
+async def test_boot_expires_overdue_waits_via_the_wired_sweeper(
+    env: EnvSettings,
+) -> None:
+    """T8.1's boot seam at its real call site: the lifespan constructs the
+    manager *with* the interrupt repo, so an overdue wait from a dead process
+    does not keep its run alive forever — the sweeper expires it and the same
+    sweep stamps the run. Planting the interrupt **overdue** (timeout moved
+    into the past, not merely pending) is the discriminating choice: the SQL
+    narrowing alone would keep this row even with an unwired manager; only
+    the wired sweeper ages it. ``Runtime.hitl`` is asserted present at the
+    same opportunity — one process, one waiter registry, fixed at boot."""
+    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    runtime = app.state.runtime
+    assert runtime.hitl is not None and runtime.interrupts is not None
+    user = await UserRepo(runtime.db).create(
+        email="waiter@example.test",
+        pw_hash="00" * 16 + "$" + "11" * 32,
+        pw_alg="scrypt$N=1024,r=16,p=1,dklen=32",
+        max_concurrent_runs=1,
+        daily_token_budget=1000,
+    )
+    principal = Principal(user.id)
+    thread = await ThreadRepo(runtime.db).create(
+        principal, model="m", permission_mode="default"
+    )
+    run = await RunRepo(runtime.db).create(
+        principal,
+        thread.id,
+        model="m",
+        max_turns=5,
+        config_version=1,
+        status="awaiting_input",
+    )
+    interrupts = InterruptRepo(runtime.db)
+    rec = await interrupts.create(
+        principal, run.id, type="permission", prompt={}, timeout_s=60
+    )
+    await runtime.db.write(
+        lambda conn: conn.execute(
+            "UPDATE interrupt SET timeout_at = '2020-01-01T00:00:00+00:00'"
+            " WHERE id = ?",
+            (rec.id,),
+        )
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as c,
+    ):
+        assert (await c.get("/healthz")).status_code == 200
+        row = await RunRepo(runtime.db).get(principal, run.id)
+        assert row is not None
+        assert (row.status, row.error_code) == ("failed", PROCESS_RESTARTED)
+        aged = await interrupts.get(principal, rec.id)
+        assert aged is not None and aged.status == "expired"
+
     assert runtime.db.closed is True
 
 

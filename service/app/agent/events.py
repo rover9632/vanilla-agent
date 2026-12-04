@@ -217,3 +217,60 @@ class ToolCallOutcomePayload(BaseModel):
     #: trace has a second file to fetch. Not a URL: §7's redaction and §8.2's
     #: ownership both resolve an id against the caller's principal.
     artifact_id: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Interrupt payloads (T8.1)
+# ---------------------------------------------------------------------------
+
+
+class InterruptRaisedPayload(BaseModel):
+    """A wait that just opened: here is what is being asked.
+
+    ``prompt`` is the render-ready body the approval dialog needs *from the
+    stream* — a client that only watched the SSE feed must be able to show the
+    question without a follow-up ``GET /interrupts``. The producer (T8.2's
+    permission gate, T8.3's `ask_user`, T8.4's plan approval) owns its shape
+    per ``type``; the envelope keeps it an open dict because one pair of event
+    types serves four kinds, and a four-way discriminated union is a change
+    the frontend can absorb later, not a wire break.
+
+    What may **not** be in here is configuration identity (§13-D6): no
+    ``rule_source``, no file name, no YAML. ``prompt`` rides to the user *and*
+    is replayable from ``event_log`` forever, so the gate's T7.6 sentence
+    discipline is what this payload inherits — the field that carries the
+    explanation channel (`note`, `grant_pattern`) is this one.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    interrupt_id: str
+    #: The §4 vocabulary, restated here (this module may not import
+    #: ``app.db``); a guard case pins it equal to
+    #: :data:`app.db.interrupts.INTERRUPT_TYPES`.
+    type: Literal["permission", "question", "plan_approval", "elicitation"]
+    prompt: dict[str, Any] = Field(default_factory=dict)
+
+
+class InterruptResolvedPayload(BaseModel):
+    """A wait that closed, whichever way it closed.
+
+    **One event for all three endings, by ``status``.** The vocabulary has no
+    ``interrupt.expired`` / ``interrupt.cancelled`` and values are frozen
+    (§4's contract rule: a published value outlives every rationale for
+    adding one), so expiry and cancellation travel on ``interrupt.resolved``
+    as what they are — the wait being resolved *not by an answer*. A reducer
+    that treated ``status != "resolved"`` as a dialog answer would be reading
+    a lie out of a truthful row, which is why ``status`` is required here
+    rather than inferable from ``response is None``.
+
+    ``response`` mirrors the row: present exactly when a human answered
+    (``"resolved"``). It is the *recorded* answer, so a replay of this event
+    and a ``GET /interrupts`` read cannot disagree.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    interrupt_id: str
+    status: Literal["resolved", "expired", "cancelled"]
+    response: dict[str, Any] | None = None

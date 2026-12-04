@@ -83,6 +83,7 @@ from app.core.ratelimit import RateLimiter
 from app.db.artifacts import ArtifactStore
 from app.db.audit import AuditAction, AuditRepo
 from app.db.event_log import EventLogRepo
+from app.db.interrupts import InterruptRepo
 from app.db.messages import MessageRepo
 from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
@@ -90,6 +91,7 @@ from app.db.sqlite import SqliteDatabase
 from app.db.threads import ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.hitl.interrupts import InterruptService
 from app.permissions.grants import SessionGrantStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
@@ -153,6 +155,18 @@ class Runtime:
     #: handle on it, so no endpoint can be added by accident, and a restart clears it
     #: without a sweeper (§13-D4).
     grants: SessionGrantStore
+    #: The durable half of a HITL wait (T8.1). On ``Runtime`` because its two
+    #: consumers are one-per-process by construction: the boot sweep inside
+    #: ``runner`` expires overdue waits, and T8.2's resolve endpoint answers
+    #: them — two handles on the same rows would be two CAS histories.
+    interrupts: InterruptRepo
+    #: The interrupt mechanism itself: raise/resolve/expire plus the in-process
+    #: waiter registry (T8.1). Built at boot, unused until T8.2 wires the
+    #: gate's ``ask`` onto it and the resolve route reaches it — same
+    #: field-before-its-writer posture as ``grants``, and for the same reason:
+    #: the waiter futures are process memory, so a second instance would park
+    #: waits that the first one cannot wake (ADR-014's one memory, one node).
+    hitl: InterruptService
     #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
     #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
     #: the assembler because T12.x's hooks and T13.x's export paths need the same one
@@ -267,7 +281,16 @@ async def build_runtime(
     runs = RunRepo(db)
     messages = MessageRepo(db)
     events = EventHub(event_repo, runs=runs)
-    runner = RunManager(runs, events=events)
+    # Interrupts (T8.1): the repo feeds the boot sweep (expire overdue waits,
+    # then keep what they protect), and the service is *the* waiter registry —
+    # one process, one memory (ADR-014). The service has no production caller
+    # until T8.2's gate and resolve endpoint, and it is built here anyway for
+    # the ``grants`` reason: a second instance would be a split registry whose
+    # waits nobody can wake, so the singleton is fixed at boot, not at the
+    # first use site.
+    interrupts = InterruptRepo(db)
+    hitl = InterruptService(interrupts, runs, events=events)
+    runner = RunManager(runs, events=events, interrupts=interrupts)
     clients = (
         ProviderClients()
         if client_factory is None
@@ -325,6 +348,8 @@ async def build_runtime(
         clients=clients,
         assembler=assembler,
         grants=grants,
+        interrupts=interrupts,
+        hitl=hitl,
         artifacts=artifacts,
         sandbox=sandbox,
         sandbox_probe=sandbox_probe,
