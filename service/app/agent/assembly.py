@@ -165,6 +165,7 @@ from app.permissions.engine import PermissionEngine
 from app.permissions.grants import SessionGrantStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
+from app.tools.builtin.ask import QuestionChannel
 from app.tools.dispatcher import (
     ApprovalChannel,
     ArtifactWriter,
@@ -545,8 +546,35 @@ class ResumedRun:
         return self.started
 
 
+def _parked_wait(row: ToolCallRecord, registry: ToolRegistry | None) -> bool:
+    """Whether a ``running`` row is a call parked on a human rather than one mid-execution.
+
+    T8.3's resume case. :func:`_resumable_calls` admits ``pending`` rows because a call
+    stopped for an approval never began executing — re-dispatching it is safe for every
+    tool. A call whose wait *is* its work (``ask_user`` parking on a question) has already
+    consumed that ``pending`` step, so its row reads ``running`` while the process that set
+    it is gone, and a filter that stops at ``pending`` would drop the answer the human just
+    gave: the loop would repair the history with ``CALL_UNANSWERED_MESSAGE`` and the model
+    would be told nobody replied to a reply that is sitting in the database.
+
+    The discriminator is the **tool's own declaration** (:attr:`app.tools.base.ToolSpec
+    .self_bounded`), not the attached interrupt: a resolved permission interrupt rides on a
+    ``bash`` row that died mid-command, and re-dispatching *that* would run the command
+    twice. A self-bounded spec is the one case where "we were running" means "we were
+    waiting", and the registry consulted here is the generation the resumed run is about to
+    use — a tool that lost the flag between generations loses its parked wait, which is the
+    same fail-closed reading as a tool that vanished from the catalog entirely.
+    """
+    if row.status != "running" or registry is None:
+        return False
+    found = registry.lookup(row.tool_name)
+    return found.binding is not None and found.binding.spec.self_bounded
+
+
 def _resumable_calls(
-    history: Sequence[ModelMessage], rows: Sequence[ToolCallRecord]
+    history: Sequence[ModelMessage],
+    rows: Sequence[ToolCallRecord],
+    registry: ToolRegistry | None = None,
 ) -> tuple[tuple[ModelToolCall, ...], dict[str, int], int]:
     """The parked calls of a resumed run: ``(calls, call_id -> row id, unattributed)``.
 
@@ -557,10 +585,13 @@ def _resumable_calls(
     different from the one they answered. The row's ``args_json`` (persisted since this
     milestone) stays the audit of what the handler was given — a record, not an input.
 
-    Only ``pending`` rows qualify. A row that reached a terminal state belongs to a turn
-    whose tool message is already in the history, and re-dispatching it would run a handler
-    twice for one audit row — the case :meth:`ToolDispatcher._invoke`'s ``mark_running`` CAS
-    exists to refuse; this function is where that refusal stops being needed.
+    Only ``pending`` rows qualify, plus the one T8.3 exception: a ``running`` row whose tool
+    declares :attr:`~app.tools.base.ToolSpec.self_bounded` (:func:`_parked_wait`) was waiting
+    for a person when the process died, so re-dispatching it adopts that answer instead of
+    repeating an effect. A row that reached a terminal state belongs to a turn whose tool
+    message is already in the history, and re-dispatching it would run a handler twice for
+    one audit row — the case :meth:`ToolDispatcher._invoke`'s ``mark_running`` CAS exists to
+    refuse; this function is where that refusal stops being needed.
     """
     open_calls: dict[str, ModelToolCall] = {}
     for message in history:
@@ -570,7 +601,7 @@ def _resumable_calls(
     row_ids: dict[str, int] = {}
     unattributed = 0
     for row in rows:
-        if row.status != "pending":
+        if row.status != "pending" and not _parked_wait(row, registry):
             continue
         call = open_calls.get(row.call_id)
         if call is None:
@@ -733,6 +764,13 @@ class RunAssembler:
         #: no channel an ask keeps M7's terminal refusal, because the alternative
         #: (parking a call nobody can answer) is the dangling state invariant #4 forbids.
         approvals: ApprovalChannel | None = None,
+        #: T8.3 seam: the HITL wait an *interactive tool* parks on
+        #: (:class:`app.tools.builtin.ask.QuestionChannel`, implemented by
+        #: :class:`app.hitl.questions.QuestionAsks`). Same process-lifetime argument as
+        #: ``approvals``, different consequence: with no channel ``ask_user`` answers
+        #: ``hitl_unavailable`` to the model, because a tool that invents an answer is worse
+        #: than a tool that cannot run.
+        questions: QuestionChannel | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -763,6 +801,7 @@ class RunAssembler:
         self._gate_factory = gate_factory
         self._grants = grants if grants is not None else SessionGrantStore()
         self._approvals = approvals
+        self._questions = questions
         if not self._tools_ready:
             # One INFO line, at boot, naming what is missing. The alternative — a
             # silent tool-less run — is how T6.6's hand-off note predicted this would
@@ -1164,6 +1203,7 @@ class RunAssembler:
                 calls, row_ids, orphaned = _resumable_calls(
                     history.messages,
                     await self._tool_calls.list_by_run(principal, run_id),
+                    registry,
                 )
                 tools = await self._runner_tools(
                     principal,
@@ -1297,6 +1337,7 @@ class RunAssembler:
             clock=self._clock,
             gate=gate,
             approvals=self._approvals,
+            questions=self._questions,
             resumed_calls=resumed_calls,
         )
 

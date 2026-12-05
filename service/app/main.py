@@ -92,8 +92,10 @@ from app.db.sqlite import SqliteDatabase
 from app.db.threads import ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.hitl.answers import InterruptAnswers
 from app.hitl.interrupts import InterruptService
 from app.hitl.permission import PermissionApprovals
+from app.hitl.questions import QuestionAsks
 from app.permissions.grants import SessionGrantStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
@@ -175,6 +177,16 @@ class Runtime:
     #: the pattern the card quotes is the pattern the resolve handler mints, and a
     #: second object would be a second answer to "what did the user approve".
     approvals: PermissionApprovals
+    #: What a ``question`` interrupt means on both sides of the wait (T8.3): the channel
+    #: ``ask_user`` parks on, and the handler that validates an answer against the question
+    #: the row recorded. Same one-instance rule as ``approvals`` — they share
+    #: :attr:`hitl`'s waiter registry, and two objects would be two memories of who is
+    #: parked (ADR-014).
+    questions: QuestionAsks
+    #: The §7 endpoint's kind switch: which handler answers which interrupt type
+    #: (T8.3). Held by the route, not by each kind, so ``/resolve`` stays one door for the
+    #: four kinds ADR-012 unified.
+    answers: InterruptAnswers
     #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
     #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
     #: the assembler because T12.x's hooks and T13.x's export paths need the same one
@@ -334,6 +346,18 @@ async def build_runtime(
         audits=audit,
         current_version=lambda: store.current.version,
     )
+    # Question HITL (T8.3): the channel `ask_user` parks on, built here for the same reason
+    # as `approvals` — it shares `hitl`'s one waiter registry, and a second instance would
+    # park waits this process cannot wake. It carries no grant store and writes no audit
+    # rows: an answer changes what the model knows, not what a later call may do (see
+    # `app/hitl/questions.py`'s module docstring for both decisions).
+    questions = QuestionAsks(hitl=hitl, interrupts=interrupts, runs=runs)
+    # One door for four kinds (§7): the route holds no switch, so the row's type is what
+    # decides which handler answers — and a kind nobody owns is refused by name rather
+    # than guessed at from the payload.
+    answers = InterruptAnswers(
+        interrupts=interrupts, permission=approvals, questions=questions
+    )
     registries = ToolRegistries()
     sandbox, sandbox_probe = await _build_sandbox(env, store)
 
@@ -359,6 +383,7 @@ async def build_runtime(
         data_dir=env.data_dir,
         grants=grants,
         approvals=approvals,
+        questions=questions,
     )
     return Runtime(
         env=env,
@@ -376,6 +401,8 @@ async def build_runtime(
         interrupts=interrupts,
         hitl=hitl,
         approvals=approvals,
+        questions=questions,
+        answers=answers,
         artifacts=artifacts,
         sandbox=sandbox,
         sandbox_probe=sandbox_probe,
@@ -556,10 +583,12 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
         build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)
     )
     api.include_router(build_stream_router(threads, runs, runtime.events))
-    # T8.2's HITL pair. The route module holds no policy of its own: the answer's shape,
-    # the grant it may mint, and the resume it triggers all live in
-    # :mod:`app.hitl.permission` and :meth:`RunAssembler.resume`.
-    api.include_router(build_interrupts_router(runtime.approvals, runtime.assembler))
+    # T8.2's HITL pair, widened by T8.3's question kind. The route module holds no policy of
+    # its own: which handler answers, what shape the answer must have, what grant (none, for
+    # a question) it may mint, and the resume it triggers all live in :mod:`app.hitl.answers`
+    # over :mod:`app.hitl.permission` / :mod:`app.hitl.questions`, plus
+    # :meth:`RunAssembler.resume`.
+    api.include_router(build_interrupts_router(runtime.answers, runtime.assembler))
     app.include_router(api, prefix="/api/v1")
 
     app.add_middleware(CsrfMiddleware, api_prefix="/api/v1")

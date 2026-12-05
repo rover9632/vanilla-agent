@@ -54,7 +54,7 @@ from test_api_tools_e2e import Scripts, call_turn, payloads
 from app.agent.model import ScriptedTurn
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
-from app.hitl.prompts import PermissionPrompt
+from app.hitl.prompts import PermissionPrompt, QuestionPrompt
 
 pytestmark = pytest.mark.anyio
 
@@ -411,27 +411,33 @@ async def test_anonymous_resolve_is_refused_by_the_gate(
     assert response.status_code == 401, response.text
 
 
-async def test_a_question_interrupt_is_not_resolvable_here_yet(
+async def test_an_unrouted_kind_is_refused_with_its_milestone(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
     """One endpoint, four kinds, and a kind with no answer schema is *refused* rather than
-    accepted-and-ignored (T8.3 owns ``question``). The row this test writes by hand is the
-    only way to get one before that milestone exists."""
+    accepted-and-ignored. The row is written by hand because no tool can raise one yet —
+    ``plan_approval`` is T8.4's, and the 400 has to say so, because "not yet" and "not ever"
+    are different instructions for the button a frontend puts on the card.
+
+    (``question`` left this list in T8.3: it is answered for real over in
+    :func:`test_an_ask_user_call_parks_the_run_and_the_answer_reaches_the_model`.)
+    """
     app, runtime = booted
     parked = await park(app, user, provider)
     iid = await runtime.interrupts.create(
         await principal_of(runtime, user),
         parked.run_id,
-        type="question",
-        prompt={"question": "which one?"},
+        type="plan_approval",
+        prompt={"plan": "rewrite the parser"},
         timeout_s=60.0,
     )
     response = await user.post(
-        f"/interrupts/{iid.id}/resolve", json={"response": {"answer": "first"}}
+        f"/interrupts/{iid.id}/resolve", json={"response": {"approved": True}}
     )
     assert response.status_code == 400, response.text
     details = response.json()["error"]["details"]
-    assert details["lands_with"] == "T8.3", details
+    assert details["lands_with"] == "T8.4", details
+    assert details["interrupt_type"] == "plan_approval", details
     await resolve(user, parked.interrupt_id)
     await wait_status(user, parked.run_id, "completed")
 
@@ -742,6 +748,300 @@ async def test_a_durable_cancel_bit_ends_a_resumed_run_without_replaying(
         )
     finally:
         await _shutdown(runtime_b, client_b)
+
+
+# ---------------------------------------------------------------------------
+# the question kind (T8.3): a tool whose execution is a human answer
+# ---------------------------------------------------------------------------
+
+#: ``ask_user``'s arguments as the model would send them: one single-select and one
+#: multi-select question, so the answer the model reads back distinguishes the two.
+ASK_ARGS = json.dumps(
+    {
+        "questions": [
+            {
+                "question": "Which date library should the fix use?",
+                "header": "Choice",
+                "options": [
+                    {"label": "date-fns", "description": "tree-shakable"},
+                    {"label": "dayjs"},
+                ],
+            },
+            {
+                "question": "Which surfaces need the fix?",
+                "options": [
+                    {"label": "api"},
+                    {"label": "cli"},
+                    {"label": "docs"},
+                ],
+                "multi_select": True,
+            },
+        ]
+    }
+)
+
+#: The human's answer, in §7's ``response`` shape for this kind.
+ASK_ANSWER = {
+    "answers": [
+        {"index": 0, "selected": ["date-fns"]},
+        {"index": 1, "selected": ["api", "docs"]},
+    ]
+}
+
+
+@dataclass(frozen=True)
+class Asked:
+    """One run parked on a question, plus the call it is parked on."""
+
+    thread_id: str
+    run_id: str
+    interrupt_id: str
+    tool_call_id: int | None
+    prompt: QuestionPrompt
+
+
+async def ask_parked(
+    app: FastAPI,
+    user: Session,
+    provider: Scripts,
+    *,
+    follow_up: Any = _FOLLOW_UP,
+) -> Asked:
+    """Send one ``ask_user`` call and wait until it is parked on the question.
+
+    The shipped config is what makes this an e2e case rather than a unit one: ``ask_user``
+    is enabled by ``tools.yaml`` (T8.3's flip), the permission engine allows it because it is
+    ``read_only`` (**no approval on top of a question** — the assertion that the two HITL
+    kinds do not stack), and the answer travels the real resolve route.
+    """
+    thread_id = await _new_thread(user)
+    turns: list[Any] = [call_turn("ask_user", ASK_ARGS, call_id="q0")]
+    if follow_up is not None:
+        turns.append(follow_up)
+    provider.queue(*turns)
+    posted = await user.post(
+        f"/threads/{thread_id}/messages", json={"content": "ask me"}
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+
+    interrupts = await _pending(user)
+    deadline = 200
+    while not interrupts and deadline:
+        await _yield()
+        interrupts = await _pending(user)
+        deadline -= 1
+    assert interrupts, f"nothing was asked for run {run_id}"
+    row = next(i for i in interrupts if i["run_id"] == run_id)
+    assert row["type"] == "question", row
+    return Asked(
+        thread_id=thread_id,
+        run_id=run_id,
+        interrupt_id=row["id"],
+        tool_call_id=row["tool_call_id"],
+        prompt=QuestionPrompt.model_validate(row["prompt"]),
+    )
+
+
+def answered_text(provider: Scripts) -> str:
+    """Everything the provider was sent on its most recent request.
+
+    Reading the outgoing request rather than the tool result row is the point: the claim
+    under test is that **the model was told what the human said**, which is a fact about the
+    next prompt's bytes and about nothing else. ``requests`` is
+    :class:`app.agent.model.ScriptedModelClient`'s own assertion surface — no fixture
+    double, so what is inspected is what the loop really built.
+    """
+    request = provider.client.requests[-1]
+    return "\n".join(message.content for message in request.messages)
+
+
+async def ask_resolve(
+    user: Session, interrupt_id: str, *, answer: dict[str, Any] = ASK_ANSWER
+) -> dict[str, Any]:
+    """``POST /interrupts/{iid}/resolve`` with a question's answer."""
+    response = await user.post(
+        f"/interrupts/{interrupt_id}/resolve", json={"response": answer}
+    )
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+async def test_an_ask_user_call_parks_the_run_and_the_answer_reaches_the_model(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """T8.3's headline path, end to end: the call runs *while* it waits, the question is
+    announced, the answer wakes the waiter in this process, and the human's words are in the
+    next request the provider is sent.
+
+    The assertions that make this more than a happy-path smoke:
+
+    * the call's row is ``running`` while parked — the documented difference from an approval
+      wait, which sits in ``pending`` because nothing has begun (§9 T8.3: asking *is* this
+      tool's execution);
+    * ``permission_effect='allow'`` with ``grant_scope`` NULL — one dialog per decision, and
+      nothing remembered, because an answer is information rather than a permission;
+    * the relay names the kind of each answer (``chose``) instead of leaving the model to
+      guess whether a label was offered or invented.
+    """
+    app, runtime = booted
+    asked = await ask_parked(app, user, provider, follow_up=None)
+    assert asked.prompt.questions[0].question.startswith("Which date library")
+    assert asked.prompt.questions[1].multi_select is True
+    assert all(q.allow_other for q in asked.prompt.questions)
+    assert asked.tool_call_id is not None
+
+    (row,) = await rows_of(runtime, user, asked.run_id)
+    # The call's own row is the T8.3 difference from an approval wait: ``running``, not
+    # ``pending``, because asking *is* this tool's execution — and ``permission_effect`` is
+    # still NULL for the same reason it is on every in-flight row: the evidence is written
+    # with the terminal state, not before it (§6).
+    assert row.status == "running" and row.started_at is not None
+    assert (row.permission_effect, row.grant_scope) == (None, None)
+    assert (await user.get(f"/runs/{asked.run_id}")).json()["status"] == (
+        "awaiting_input"
+    )
+
+    provider.queue(ScriptedTurn.text("thanks, proceeding with date-fns"))
+    answer = await ask_resolve(user, asked.interrupt_id)
+    assert answer["delivered"] == "waiter", answer
+    await wait_status(user, asked.run_id, "completed")
+
+    text = answered_text(provider)
+    assert "chose: date-fns" in text and "chose: api; docs" in text
+    assert "Which surfaces need the fix?" in text, (
+        "the question keeps its answer's referent"
+    )
+    (row,) = await rows_of(runtime, user, asked.run_id)
+    assert row.status == "completed" and row.permission_effect == "allow"
+    assert not await _pending(user)
+
+
+async def test_a_question_answer_is_checked_against_the_row_not_the_request(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The answer's labels must be ones the stored question offered (§8's discipline applied
+    to a preference), and a refusal leaves the wait open — a 400 that also destroyed the
+    question would turn a typo into a lost approval window."""
+    app, _runtime = booted
+    asked = await ask_parked(app, user, provider)
+    bad = {"answers": [{"index": 0, "selected": ["moment"]}, {"index": 1}]}
+    response = await user.post(
+        f"/interrupts/{asked.interrupt_id}/resolve", json={"response": bad}
+    )
+    assert response.status_code == 400, response.text
+    assert "was not one of question 0's options" in response.text
+    assert [r["id"] for r in await _pending(user)] == [asked.interrupt_id]
+
+    scoped = await user.post(
+        f"/interrupts/{asked.interrupt_id}/resolve",
+        json={"response": ASK_ANSWER, "scope": "session"},
+    )
+    assert scoped.status_code == 400, scoped.text
+    assert scoped.json()["error"]["details"]["field"] == "scope"
+
+    await ask_resolve(user, asked.interrupt_id)
+    await wait_status(user, asked.run_id, "completed")
+
+
+async def test_a_question_parked_run_survives_a_restart_and_still_answers_the_model(
+    env: Any, provider: Scripts
+) -> None:
+    """The case :func:`app.agent.assembly._resumable_calls` used to drop.
+
+    A call parked on a question has already left ``pending`` — the process died with the row
+    ``running`` and the answer arriving afterwards, which is exactly the shape T8.2's
+    pending-only resume filter was written to refuse (re-running a half-finished ``bash`` is
+    a second side effect). The tool's own ``self_bounded`` declaration is what tells the two
+    apart, so this test is the assertion that the widening works *and* that the answer is not
+    lost: without it the resume would complete the run with a history saying "nobody
+    answered" beside an answer sitting in the database.
+    """
+    app_a, runtime_a = await boot(env, provider)
+    client = open_client(app_a)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        asked = await ask_parked(app_a, user, provider, follow_up=None)
+    finally:
+        await _shutdown(runtime_a, client)
+
+    app_b, runtime_b = await boot(env, provider)
+    client_b = open_client(app_b)
+    try:
+        user_b = await _login(client_b, "ada@example.test")
+        rows = await _pending(user_b)
+        assert [r["id"] for r in rows] == [asked.interrupt_id], rows
+        assert (await user_b.get(f"/runs/{asked.run_id}")).json()["status"] == (
+            "awaiting_input"
+        )
+
+        provider.client.queue(ScriptedTurn.text("answered after the restart"))
+        answer = await ask_resolve(user_b, asked.interrupt_id)
+        # No future in B was parked on this row, so the run had to be rebuilt — and rebuilt
+        # *with* the parked call, which is what ``resumed_calls`` reports.
+        assert answer["delivered"] == "resumed", answer
+        assert answer["resumed_calls"] == 1, answer
+        await wait_status(user_b, asked.run_id, "completed")
+
+        text = answered_text(provider)
+        assert "chose: date-fns" in text, (
+            "the answer must reach the model, not just the row"
+        )
+        assert not await _pending(user_b)
+    finally:
+        await _shutdown(runtime_b, client_b)
+
+
+async def test_cancelling_a_run_parked_on_a_question_settles_both_rows(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """Invariant #3 on the interactive path: the question is withdrawn with its run (no
+    zombie badge over a dead conversation), the call's row says ``cancelled`` rather than
+    staying ``running`` forever, and an answer that arrives afterwards is a conflict — the
+    run already stopped caring."""
+    app, runtime = booted
+    asked = await ask_parked(app, user, provider, follow_up=None)
+    cancelled = await user.post(f"/runs/{asked.run_id}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    await wait_status(user, asked.run_id, "cancelled")
+
+    (row,) = await rows_of(runtime, user, asked.run_id)
+    assert row.status == "cancelled", row
+    stored = await runtime.interrupts.get(
+        await principal_of(runtime, user), asked.interrupt_id
+    )
+    assert stored is not None and stored.status == "cancelled"
+    assert stored.response is None and stored.resolver_user_id is None
+    response = await user.post(
+        f"/interrupts/{asked.interrupt_id}/resolve", json={"response": ASK_ANSWER}
+    )
+    assert response.status_code == 409, response.text
+    assert not await _pending(user)
+
+
+async def test_ask_user_is_offered_by_the_shipped_config_and_needs_no_approval(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The two config halves T8.3 had to move together: the tool is implemented **and**
+    enabled, so ``GET /capabilities`` may name it — and the permission engine's ``read_only``
+    answer is what keeps a question from becoming an approval about a question."""
+    app, _runtime = booted
+    capabilities = await user.get("/capabilities")
+    assert capabilities.status_code == 200, capabilities.text
+    tools = capabilities.json()["tools"]
+    row = next((t for t in tools if t["name"] == "ask_user"), None)
+    assert row is not None, [t["name"] for t in tools]
+    assert row["requires_approval"] is False, row
+
+    asked = await ask_parked(app, user, provider, follow_up=None)
+    # One wait, not two: no permission row appeared beside the question, and the badge page
+    # carries the question's prompt for the dialog to render (T8.5's read).
+    (pending,) = await _pending(user)
+    assert pending["type"] == "question" and pending["id"] == asked.interrupt_id
+    assert pending["prompt"]["questions"][0]["options"][0]["label"] == "date-fns"
+    provider.queue(ScriptedTurn.text("thanks"))
+    await ask_resolve(user, asked.interrupt_id)
+    await wait_status(user, asked.run_id, "completed")
 
 
 __all__ = []

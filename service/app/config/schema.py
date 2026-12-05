@@ -458,7 +458,7 @@ class HttpFetchToolEntry(ToolEntry):
 def _unimplemented_entry() -> ToolEntry:
     """The default for a catalog name this build has no handler for (T6.8).
 
-    A function rather than six inline ``ToolEntry(enabled=False)`` literals because the
+    A function rather than five inline ``ToolEntry(enabled=False)`` literals because the
     reason needs stating once, and because a guard test in ``test_config_schema.py`` pins
     that every default-disabled name is *also* absent from
     ``app.tools.builtin.BUILTIN_TOOL_SPECS`` — the two lists may only diverge in the
@@ -490,15 +490,17 @@ class ToolCatalog(BaseModel):
     bash: BashToolEntry = Field(default_factory=BashToolEntry)
     http_fetch: HttpFetchToolEntry = Field(default_factory=HttpFetchToolEntry)
     # —— declared, not yet built (T6.8) ——
-    # These six default to **disabled**, unlike every name above, and the asymmetry is
+    # These five default to **disabled**, unlike every name above, and the asymmetry is
     # the point: `ToolEntry.enabled`'s permissive default exists so a tree that says
     # nothing about a tool gets the tool, which is meaningless for a name no build
     # implements — it would report as enabled in `config-check` and `GET /capabilities`
     # while the model could never call it. The implementation milestone (M8 for
-    # `ask_user`/`todo_write`/the plan-mode pair, T9.2 for `skill_load`, M10 for `task`)
-    # flips the default in the same change that adds the handler, so a capability cannot
-    # switch itself on before the code for it exists.
-    ask_user: ToolEntry = Field(default_factory=_unimplemented_entry)
+    # `todo_write`/the plan-mode pair, T9.2 for `skill_load`, M10 for `task`) flips the
+    # default in the same change that adds the handler, so a capability cannot switch
+    # itself on before the code for it exists. `ask_user` left this list in T8.3, which
+    # is that same-change flip — and `test_config_schema.py` is what proves it was not
+    # done ahead of the handler.
+    ask_user: ToolEntry = Field(default_factory=ToolEntry)
     skill_load: ToolEntry = Field(default_factory=_unimplemented_entry)
     task: ToolEntry = Field(default_factory=_unimplemented_entry)
     todo_write: ToolEntry = Field(default_factory=_unimplemented_entry)

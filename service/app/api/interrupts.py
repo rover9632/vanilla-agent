@@ -26,10 +26,11 @@ Three positions worth reading before using them:
   pretending.
 
 The body shape is §7's: ``{response, scope?}``. ``response`` stays an open dict because
-one endpoint will serve four interrupt kinds (T8.3's question, T8.4's plan approval, MCP
-elicitation), and the *kind's* handler validates it — here that is
-:class:`app.hitl.prompts.PermissionAnswer`, and a non-permission row is refused with the
-milestone that gives it a shape rather than accepted and ignored.
+one endpoint serves four interrupt kinds (T8.2's permission, T8.3's question, T8.4's plan
+approval, MCP elicitation), and the *kind's* handler validates it — so the route holds no
+switch at all: :class:`app.hitl.answers.InterruptAnswers` reads the row's ``type`` and
+routes the answer, refusing an unimplemented kind with the milestone that gives it a shape
+rather than accepting and ignoring it.
 
 ``GET /interrupts/{iid}`` deliberately does **not** exist: §7 lists the pair above, and a
 single-row read would be a second way for the frontend to learn about a wait an SSE
@@ -51,8 +52,8 @@ from app.api.auth import (
     #              must agree with that answer, not invent a second one)
 )
 from app.auth.deps import AuthedPrincipal
-from app.hitl.interrupts import Interrupt
-from app.hitl.permission import PermissionApprovals, Resolution
+from app.hitl.answers import InterruptAnswers
+from app.hitl.interrupts import Interrupt, Resolution
 from app.hitl.prompts import PermissionScope
 
 DEFAULT_PAGE = 50
@@ -67,11 +68,12 @@ Delivered = Literal["waiter", "resumed", "recorded"]
 class ResolveBody(BaseModel):
     """§7's shape: the answer, and how long it should hold.
 
-    ``response`` is the kind's own payload (validated by
-    :meth:`app.hitl.permission.PermissionApprovals.answer`, not here); ``scope`` is the
-    §7 field kept separate because it describes the *durability of an approval*, a
-    question every HITL kind will answer differently — a ``question`` interrupt's answer
-    has no scope at all.
+    ``response`` is the kind's own payload (validated by the kind's handler —
+    :meth:`app.hitl.permission.PermissionApprovals.answer` or
+    :meth:`app.hitl.questions.QuestionAsks.answer` — not here); ``scope`` is the §7 field
+    kept separate because it describes the *durability of an approval*, which every kind
+    answers differently: a ``question`` interrupt's answer remembers nothing, so bringing
+    the field for one is a 400 naming the field rather than a silently dropped key.
     """
 
     response: dict[str, Any] = Field(default_factory=dict)
@@ -101,7 +103,7 @@ def _page(rows: list[Interrupt], limit: int) -> InterruptPage:
     return InterruptPage(interrupts=rows, truncated=len(rows) == limit)
 
 
-def build_router(approvals: PermissionApprovals, assembler: RunAssembler) -> APIRouter:
+def build_router(answers: InterruptAnswers, assembler: RunAssembler) -> APIRouter:
     """The two routes, mounted under ``/api/v1`` by :func:`app.main._build_asgi`.
 
     Both start from the caller's principal and never from an id in the query string
@@ -120,7 +122,7 @@ def build_router(approvals: PermissionApprovals, assembler: RunAssembler) -> API
         limit: int = Query(default=DEFAULT_PAGE, ge=1, le=MAX_PAGE),
     ) -> InterruptPage:
         """The caller's waits, newest first; ``?status=pending`` is the badge filter."""
-        rows = await approvals.list(principal, status=status, limit=limit)
+        rows = await answers.list(principal, status=status, limit=limit)
         return _page(rows, limit)
 
     @router.post("/interrupts/{interrupt_id}/resolve", response_model=ResolveResponse)
@@ -141,7 +143,7 @@ def build_router(approvals: PermissionApprovals, assembler: RunAssembler) -> API
         approval whose only effect was to start a task would be lost when the task could
         not start. ``RunAssembler.resume`` owns that decision and its four checks.
         """
-        result: Resolution = await approvals.answer(
+        result: Resolution = await answers.answer(
             principal,
             interrupt_id,
             response=body.response,

@@ -206,15 +206,47 @@ def test_model_fields_all_reach_the_schema(gen: Any, inputs: dict[str, Any]) -> 
         )
 
 
+#: What a surviving JSDoc block may say: the constraint tags
+#: ``json-schema-to-typescript`` renders from ``minItems``/``maxItems``/``minLength``/
+#: ``maxLength``/``minimum``/``maximum``. Nothing else, because the generator drops
+#: ``description`` before handing a schema to the driver (``gen_typescript._DROP_KEYS``).
+_JSDOC_CONSTRAINT_TAGS = frozenset(
+    {
+        "@minItems",
+        "@maxItems",
+        "@minLength",
+        "@maxLength",
+        "@minimum",
+        "@maximum",
+    }
+)
+
+
 def test_no_docstrings_leak_into_the_client(generated_ts: str) -> None:
     """Note 3 of the generator: ``description`` stays in Python.
 
-    ``/**`` is the only way ``json-schema-to-typescript`` renders a schema description,
-    and ``§`` appears in the models' docstrings but nowhere in a legitimate shape —
-    together they say "internal narrative reached a client-facing file".
+    ``§`` appears in the models' docstrings but nowhere in a legitimate shape, so that
+    assertion is the one about narrative. ``/**`` is subtler than the original blanket
+    "none of these" — ``json-schema-to-typescript`` renders a *description* that way, but so
+    does a bare constraint: T8.3's question models are the first wire shapes to carry
+    ``minItems``/``maxItems``, and what they produce is the tuple union plus a tag saying so
+    ("a card renders one to four questions"), which is exactly what a client should know.
+    So the check is now the one the guard always meant: a JSDoc block may carry constraint
+    tags and nothing else. Prose — ours or anyone's — still fails here.
     """
-    assert "/**" not in generated_ts
     assert "§" not in generated_ts
+    for block in re.findall(r"/\*\*(.*?)\*/", generated_ts, flags=re.DOTALL):
+        for line in block.splitlines():
+            stripped = line.strip().removeprefix("*").strip()
+            if not stripped:
+                continue
+            tag, _, value = stripped.partition(" ")
+            assert tag in _JSDOC_CONSTRAINT_TAGS, (
+                f"prose reached the client's types: {stripped!r}"
+            )
+            assert value.strip().replace(".", "", 1).isdigit(), (
+                f"a constraint tag with no number reached the client: {stripped!r}"
+            )
 
 
 # --- are the normalization claims true? ------------------------------------------

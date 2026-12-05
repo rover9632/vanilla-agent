@@ -44,8 +44,8 @@ from app.db.migrate import migrate_database
 from app.db.runs import RunRepo
 from app.db.sqlite import SqliteDatabase, open_connection
 from app.db.tool_calls import ToolCallRepo
-from app.hitl.interrupts import InterruptService
-from app.hitl.permission import PermissionApprovals, Resolution, _waited_ms
+from app.hitl.interrupts import InterruptService, Resolution, waited_ms_of
+from app.hitl.permission import PermissionApprovals
 from app.hitl.prompts import (
     PROMPT_TARGET_MAX_CHARS,
     PermissionAnswer,
@@ -231,7 +231,7 @@ async def test_an_ask_raises_a_permission_wait_and_returns_the_answer(
     # The wait's duration is the row's own span (created_at → resolved_at), which is what
     # makes T8.2's wall-clock credit survive a restart: a task-local timer would report 0
     # for exactly the case that spent the most time.
-    assert approval.waited_ms == _waited_ms(resolved.created_at, resolved.resolved_at)
+    assert approval.waited_ms == waited_ms_of(resolved.created_at, resolved.resolved_at)
     assert approval.waited_ms >= 0
     assert await _run_status(h) == "running"
 
@@ -245,9 +245,9 @@ async def test_the_wait_span_comes_from_the_row(h: Harness) -> None:
     """
     created = h.clock.now()
     settled = created + timedelta(seconds=42)
-    assert _waited_ms(created, settled) == 42_000
-    assert _waited_ms(created, None) == 0
-    assert _waited_ms(settled, created) == 0, (
+    assert waited_ms_of(created, settled) == 42_000
+    assert waited_ms_of(created, None) == 0
+    assert waited_ms_of(settled, created) == 0, (
         "a clock that moved back never adds budget"
     )
 
@@ -499,14 +499,33 @@ async def test_a_malformed_response_is_an_invalid_request_not_a_500(h: Harness) 
 
 
 async def test_a_question_interrupt_is_not_resolved_here(h: Harness) -> None:
-    """One endpoint, four kinds, and a kind with no answer schema is refused with the
-    milestone that gives it one (T8.3) rather than accepted and ignored."""
+    """The guard T8.3 had to keep rather than delete.
+
+    One endpoint now serves two kinds, so :class:`app.hitl.answers.InterruptAnswers` is
+    what routes an answer — and this direct call deliberately bypasses it. The refusal is
+    still load-bearing: minting a session grant from a row that names no ``grant_pattern``
+    is §8's self-approval hole, so the permission handler checks its own type instead of
+    trusting its caller. Since T8.3 the sentence points at the module that *does* answer a
+    question, not at a milestone that will.
+    """
     created = await h.interrupts.create(
         U1, RUN_ID, type="question", prompt={"q": "?"}, timeout_s=60.0
     )
     with pytest.raises(InvalidRequestError) as excinfo:
         await h.approvals.answer(U1, created.id, response={"answer": "a"})
-    assert excinfo.value.details["lands_with"] == "T8.3"
+    assert excinfo.value.details["lands_with"].endswith("QuestionAsks")  # type: ignore[attr-defined]
+    assert excinfo.value.details["interrupt_type"] == "question"  # type: ignore[attr-defined]
+
+
+async def test_an_unimplemented_kind_still_names_its_milestone(h: Harness) -> None:
+    """The other half of the same table: a kind no module owns yet is refused with *when*
+    it lands, because "not yet" and "not ever" are different instructions to a caller."""
+    created = await h.interrupts.create(
+        U1, RUN_ID, type="plan_approval", prompt={"plan": "…"}, timeout_s=60.0
+    )
+    with pytest.raises(InvalidRequestError) as excinfo:
+        await h.approvals.answer(U1, created.id, response={"decision": "allow"})
+    assert excinfo.value.details["lands_with"] == "T8.4"  # type: ignore[attr-defined]
 
 
 async def test_a_foreign_or_answered_wait_answers_as_absent_or_conflict(

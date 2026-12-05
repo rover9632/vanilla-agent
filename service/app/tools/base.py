@@ -258,6 +258,8 @@ ToolFailure = Literal[
     # —— 权限阶段（gate；M7 之前 ``denied`` 只能由测试 gate 产生）——
     "denied",
     "gate_error",
+    # —— 接缝缺失（handler 需要的运行期协作者没接上；T8.3 的 ask_user）——
+    "hitl_unavailable",
     # —— 执行阶段（dispatcher 自己的账）——
     "timeout",
     "handler_error",
@@ -415,6 +417,21 @@ class ToolContext:
     treat it as a ``Sandbox``; ``fs`` tools never touch it, reaching files
     through ``workspace`` host-side per ADR-006. Which object arrives is
     assembly's problem (T6.8).
+
+    ``questions`` follows that precedent exactly (T8.3): it is the HITL
+    channel an *interactive* tool parks on, and the tools layer may not name
+    :mod:`app.hitl`, so the field is ``object`` and the consumer declares its
+    own protocol and shape-checks it (:func:`app.tools.builtin.ask.questions_of`).
+    The alternative — closing over the channel when the spec tuple is built —
+    does not exist: :data:`app.tools.builtin.BUILTIN_TOOL_SPECS` is a module
+    constant shared by every run and generation.
+
+    ``tool_call_id`` is the audit row the dispatcher registered for this call
+    (``None`` when the registration itself was refused, which means the handler
+    never runs). It is here rather than derived so an interactive tool can hang
+    its interrupt off the row that owns the call — the link a resumed run reads
+    back when it adopts an answer that arrived after a restart
+    (:meth:`app.db.interrupts.InterruptRepo.latest_for_tool_call`).
     """
 
     principal: Principal
@@ -426,6 +443,12 @@ class ToolContext:
     snapshot: ConfigSnapshot
     clock: Clock
     sandbox: object | None = None
+    #: The interrupt-backed HITL channel, for tools whose execution *is* a wait
+    #: (``ask_user`` T8.3). ``None`` = this build did not wire one; such a tool
+    #: answers with ``hitl_unavailable`` rather than pretending it asked.
+    questions: object | None = None
+    #: ``tool_call.id`` of this call's row, or ``None`` before/outside registration.
+    tool_call_id: int | None = None
 
     def __post_init__(self) -> None:
         for name in ("thread_id", "run_id", "call_id"):
@@ -434,6 +457,11 @@ class ToolContext:
                 raise ToolSpecError(f"ToolContext.{name} must be a non-empty string")
         if not isinstance(self.limits, ToolLimits):
             raise ToolSpecError("ToolContext.limits must be a ToolLimits")
+        if self.tool_call_id is not None and not isinstance(self.tool_call_id, int):
+            raise ToolSpecError(
+                "ToolContext.tool_call_id must be an int row id or None "
+                f"(got {self.tool_call_id!r})"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +656,30 @@ class ToolSpec:
     build. That is a real state during M6, and the registry excludes such tools
     from the catalog with a warning rather than advertising a call nobody can
     serve.
+
+    ``self_bounded`` says the handler carries its own durable deadline, so
+    :meth:`app.tools.dispatcher.ToolDispatcher._invoke` must not wrap it in
+    :func:`asyncio.timeout`. It exists for the HITL tools (T8.3's ``ask_user``,
+    T8.4's plan pair) whose execution *is* waiting for a person, and the two
+    clocks cannot both be right:
+
+    * a human answer takes minutes, and :data:`app.config.schema.TOOL_TIMEOUT_S_HARD_MAX`
+      (3600) over ``tools.yaml``'s 60s default would have to be raised per tool
+      just to keep the call alive at all;
+    * two bounds racing is worse than one loose bound — when the *outer* one wins,
+      the cancellation lands inside :meth:`app.hitl.interrupts.InterruptService._wait`
+      as a ``CancelledError``, whose branch settles the interrupt row and re-raises
+      *without* restoring the run's status (that branch is written for a run that is
+      already heading to a terminal state). The tool row would then read ``failed``
+      while the run row stays ``awaiting_input`` until the next boot sweep.
+
+    With the flag set, the interrupt row's own ``timeout_at`` is the only deadline,
+    expiry arrives through the wait's clean ``TimeoutError`` path, and the sole
+    ``CancelledError`` left is a real cancel (invariant #3). The cost is stated
+    rather than hidden: a self-bounded handler that wedges *outside* its wait is
+    bounded only by the run's cancel and the shutdown drain. That is why the flag is
+    a code-review decision (a spec literal, never a config knob) and why
+    ``tests/unit/test_tools_ask_user.py`` pins which names may carry it.
     """
 
     name: str
@@ -639,6 +691,9 @@ class ToolSpec:
     read_only: bool = False
     destructive: bool = False
     concurrency_safe: bool = False
+    #: See the class docstring: "the handler owns its deadline; no dispatcher
+    #: timeout is applied". Default False = the ordinary, execution-budgeted tool.
+    self_bounded: bool = False
     timeout_s: float | None = None
     max_result_bytes: int | None = None
     permission_target: PermissionTarget | None = None
@@ -662,6 +717,10 @@ class ToolSpec:
             raise ToolSpecError(
                 f"tool {self.name!r} cannot be both read_only and destructive"
             )
+        # No runtime isinstance gate on ``self_bounded`` (unlike ToolResult.ok): the
+        # flag is only ever a literal in a spec declaration, so the check that keeps it
+        # honest is ``test_tools_ask_user.py``'s roster assertion naming which tools may
+        # carry it — a type-level promise, not a value a caller can smuggle in.
         for knob in ("timeout_s", "max_result_bytes"):
             value = getattr(self, knob)
             if value is not None and value <= 0:
@@ -740,6 +799,7 @@ class ToolSpec:
         read_only: bool = False,
         destructive: bool = False,
         concurrency_safe: bool = False,
+        self_bounded: bool = False,
         timeout_s: float | None = None,
         max_result_bytes: int | None = None,
         permission_target: PermissionTarget | None = None,
@@ -755,6 +815,7 @@ class ToolSpec:
             read_only=read_only,
             destructive=destructive,
             concurrency_safe=concurrency_safe,
+            self_bounded=self_bounded,
             timeout_s=timeout_s,
             max_result_bytes=max_result_bytes,
             permission_target=permission_target,
@@ -773,6 +834,7 @@ class ToolSpec:
         read_only: bool = False,
         destructive: bool = False,
         concurrency_safe: bool = False,
+        self_bounded: bool = False,
         timeout_s: float | None = None,
         max_result_bytes: int | None = None,
         permission_target: PermissionTarget | None = None,
@@ -792,6 +854,7 @@ class ToolSpec:
             read_only=read_only,
             destructive=destructive,
             concurrency_safe=concurrency_safe,
+            self_bounded=self_bounded,
             timeout_s=timeout_s,
             max_result_bytes=max_result_bytes,
             permission_target=permission_target,

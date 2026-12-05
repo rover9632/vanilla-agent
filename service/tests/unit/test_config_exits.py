@@ -220,14 +220,13 @@ def test_capability_tools_are_a_subset_of_the_catalog_names() -> None:
 
     assert set(implemented_tools()) <= BUILTIN_TOOL_NAMES
     # And the reverse coverage, for the names that exist only as intent so far: the
-    # six unimplemented ones are deliberately absent (module docstring), not hidden
+    # five unimplemented ones are deliberately absent (module docstring), not hidden
     # behind a flag.
     assert BUILTIN_TOOL_NAMES - set(implemented_tools()) == _NOT_YET_IMPLEMENTED
 
 
 _NOT_YET_IMPLEMENTED = frozenset(
     {
-        "ask_user",  # M8's approval path
         "skill_load",  # T9.2's SkillIndex
         "task",  # M10's subagents
         "todo_write",

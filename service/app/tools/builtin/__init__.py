@@ -24,12 +24,14 @@ from __future__ import annotations
 from typing import Final
 
 from app.tools.base import ToolSpec
+from app.tools.builtin.ask import ASK_TOOL_SPECS
 from app.tools.builtin.fs import FS_TOOL_SPECS
 from app.tools.builtin.net import NET_TOOL_SPECS
 from app.tools.builtin.search import SEARCH_TOOL_SPECS
 from app.tools.builtin.shell import SHELL_TOOL_SPECS
 
 __all__ = [
+    "ASK_TOOL_SPECS",
     "BUILTIN_TOOL_SPECS",
     "FS_TOOL_SPECS",
     "NET_TOOL_SPECS",
@@ -42,14 +44,17 @@ __all__ = [
 #: enabled-but-unimplemented warning by the registry — deliberately not an error, so
 #: a deployment can carry configuration for tools a later build adds.
 #:
-#: The three halves differ in where they act: ``fs`` touches the workspace on the
-#: host (ADR-006) and needs nothing but a directory, ``search``/``shell`` run
-#: inside the container and answer with a refusal when no sandbox was wired, and
-#: ``net`` reaches out of the machine from the service process under its own
-#: allowlist/SSRF rules (docs/sandbox.md §7).
+#: The halves differ in where they act: ``fs`` touches the workspace on the host
+#: (ADR-006) and needs nothing but a directory, ``search``/``shell`` run inside the
+#: container and answer with a refusal when no sandbox was wired, ``net`` reaches out of
+#: the machine from the service process under its own allowlist/SSRF rules
+#: (docs/sandbox.md §7), and ``ask`` reaches neither the workspace nor the network — it
+#: reaches a person, through the HITL channel on ``ctx.questions`` and on the human's
+#: clock rather than the run's (T8.3).
 BUILTIN_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     *FS_TOOL_SPECS,
     *SEARCH_TOOL_SPECS,
     *SHELL_TOOL_SPECS,
     *NET_TOOL_SPECS,
+    *ASK_TOOL_SPECS,
 )

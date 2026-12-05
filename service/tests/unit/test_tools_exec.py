@@ -430,6 +430,7 @@ def test_fold_handles_a_chained_traceblock_end_to_end() -> None:
 def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
     from app.config.schema import BUILTIN_TOOL_NAMES
     from app.tools.builtin import (
+        ASK_TOOL_SPECS,
         BUILTIN_TOOL_SPECS,
         FS_TOOL_SPECS,
         NET_TOOL_SPECS,
@@ -438,22 +439,45 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
     )
 
     names = [spec.name for spec in BUILTIN_TOOL_SPECS]
-    assert len(names) == len(set(names)) == 10
+    assert len(names) == len(set(names)) == 11
     assert set(names) <= BUILTIN_TOOL_NAMES
     assert BUILTIN_TOOL_SPECS == (
         *FS_TOOL_SPECS,
         *SEARCH_TOOL_SPECS,
         *SHELL_TOOL_SPECS,
         *NET_TOOL_SPECS,
+        *ASK_TOOL_SPECS,
     )
+
+
+def test_only_the_hitl_tools_declare_themselves_self_bounded() -> None:
+    """``self_bounded`` removes the dispatcher's execution timeout from a call (T8.3), so
+    the set of tools carrying it is a security-relevant list, not a tuning knob: each one
+    must have a durable deadline of its own (an interrupt row's ``timeout_at``) or the run
+    has an unbounded handler.
+
+    Pinned by name rather than by inference because the honest question is *"who else
+    decided this"* — a future tool that grows the flag to dodge a slow-call budget would
+    otherwise arrive quietly, as a spec field nobody reviewed.
+    """
+    from app.tools.builtin import BUILTIN_TOOL_SPECS
+
+    bounded = {spec.name for spec in BUILTIN_TOOL_SPECS if spec.self_bounded}
+    assert bounded == {"ask_user"}, bounded
+    # And each one is a tool whose wait a person answers, so it must never be
+    # concurrency-safe: two live questions for one run would be one badge for two dialogs.
+    for spec in BUILTIN_TOOL_SPECS:
+        if spec.self_bounded:
+            assert not spec.concurrency_safe, spec.name
+            assert not spec.destructive, spec.name
 
 
 def test_capabilities_lists_exactly_the_implemented_builtins() -> None:
     """T6.8 deleted ``/capabilities``' tool table, so the row set is now derived from
     the specs: every builtin with a handler appears, and a name declared in
-    ``tools.yaml`` but not implemented anywhere (``ask_user`` until M8, ``skill_load``
-    until T9.2, ``task`` until M10) does not. The old table showed all sixteen and
-    promised six that could never run."""
+    ``tools.yaml`` but not implemented anywhere (``skill_load`` until T9.2, ``task`` until
+    M10) does not. The old table showed all sixteen and promised six that could never
+    run; ``ask_user`` left that list in T8.3."""
     from app.api.capabilities import implemented_tools
     from app.tools.builtin import BUILTIN_TOOL_SPECS
 
@@ -466,10 +490,11 @@ def test_capabilities_lists_exactly_the_implemented_builtins() -> None:
 async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools() -> (
     None
 ):
-    """All ten M6 tools are implemented now, so what a run may call is decided by
+    """Every implemented tool is in the catalog, so what a run may call is decided by
     ``tools.yaml`` alone: the four write tools stay off (T1.5), everything else is
     on — including ``bash`` and the host-side ``http_fetch``, which is exactly why
-    M7's approval path is load-bearing rather than decorative."""
+    M7's approval path is load-bearing rather than decorative, and T8.3's ``ask_user``,
+    which is on because the HITL channel that answers it is wired by ``app.main``."""
     from app.tools.builtin import BUILTIN_TOOL_SPECS
     from app.tools.registry import ToolRegistry
 
@@ -485,6 +510,7 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
     )
     registry = ToolRegistry.build(snapshot, list(BUILTIN_TOOL_SPECS))
     assert registry.names == (
+        "ask_user",
         "bash",
         "glob",
         "grep",
@@ -493,9 +519,11 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
         "read_file",
     )
     assert registry.unimplemented == ()
-    # Zero findings, because since T6.8 the six not-yet-implemented names default to
+    # Zero findings, because since T6.8 the not-yet-implemented names default to
     # *disabled* in the schema (``app.config.schema._unimplemented_entry``): the shipped
-    # config asks for ten tools, gets ten, and there is nothing to warn about. The
+    # config asks for these tools, gets them, and there is nothing to warn about — including
+    # no ``ask_user`` timeout warning, since nothing sets a ``timeout_s`` the tool would
+    # ignore (``ToolRegistry._limits`` reports that mismatch deliberately). The
     # aggregate "enabled but nobody implements it" finding is still reachable — an
     # operator can switch one on early — and the next case drives it deliberately.
     assert registry.issues == ()
@@ -522,7 +550,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
                             "move_file",
                         )
                     },
-                    "ask_user": {"enabled": True},  # M8 has not landed it
+                    "skill_load": {"enabled": True},  # T9.2 has not landed it
                 }
             }
         )
@@ -534,7 +562,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
     assert len(registry.issues) == 1, registry.issues
     message = registry.issues[0].message
     assert "no implementation registered" in message
-    assert "ask_user" in message
+    assert "skill_load" in message
     for name in (spec.name for spec in BUILTIN_TOOL_SPECS):
         assert name not in message, name
 

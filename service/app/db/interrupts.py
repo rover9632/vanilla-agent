@@ -68,7 +68,10 @@ _INTERRUPT_COLUMNS = (
 class InterruptRecord:
     id: str
     run_id: str
-    #: NULL for interrupts with no owning tool call (`ask_user`, plan approval).
+    #: NULL for an interrupt no call owns. Both kinds wired so far do write it — a
+    #: permission `ask` (T8.2) and `ask_user` (T8.3) each park one tool call, and the id is
+    #: the key a resumed run adopts its answer by (`latest_for_tool_call`). Plan approval
+    #: (T8.4) is the kind that will legitimately have none: it stops a run, not a call.
     tool_call_id: int | None
     type: str
     prompt: dict[str, Any]

@@ -19,6 +19,24 @@ row: park it in ``pending`` before :meth:`ToolCallRepo.mark_running`, restore it
 the human's elapsed attention back to the loop as :attr:`ToolOutcome.waited_ms` so the
 run's wall clock is not billed for somebody else's thinking time.
 
+The interactive wait (T8.3)
+---------------------------
+``ask_user`` is the other kind of pause, and it is *not* handled here: a tool whose
+execution is a question runs inside :meth:`ToolDispatcher._invoke`, so its wait belongs to
+the handler and the channel on ``ctx.questions``. Two concessions follow from that, both of
+them this file's business:
+
+* a ``self_bounded`` spec is invoked **without** ``asyncio.timeout`` — see
+  :attr:`app.tools.base.ToolSpec.self_bounded` for the racing-clocks argument it avoids;
+* the human span a handler reports (``ToolResult.metadata["waited_ms"]``) is subtracted from
+  ``tool_call.duration_ms`` and refunded through :attr:`ToolOutcome.waited_ms`, because a
+  resumed run can adopt an answer that waited half an hour while executing for milliseconds.
+
+The row-lifecycle difference is visible in the trace: an approval parks a row in
+``pending`` (nothing began), a question parks it in ``running`` (waiting *is* the work).
+No fourth status was invented for that, and ``mark_running``'s CAS keeps its meaning via
+the narrower :meth:`app.db.tool_calls.ToolCallRepo.reassert_running`.
+
 What it deliberately does *not* own
 -----------------------------------
 * **Events.** The loop emits every ``tool_call.*`` frame (:mod:`app.agent.loop`
@@ -90,6 +108,7 @@ from app.tools.base import (
     ToolSpec,
     truncate_text,
 )
+from app.tools.builtin.ask import QuestionChannel
 from app.tools.registry import ToolRegistry
 from app.workspace.paths import WorkspacePaths
 
@@ -100,6 +119,7 @@ __all__ = [
     "ArtifactWriter",
     "GateDecision",
     "PermissionAsk",
+    "QuestionChannel",
     "ToolDispatcher",
     "ToolGate",
     "truncate_text",
@@ -316,6 +336,25 @@ def _clamp_text(value: str, limit: int) -> str:
     return value if len(value) <= limit else value[:limit] + "…"
 
 
+def _human_wait_ms(metadata: Mapping[str, Any]) -> int:
+    """The wait a handler reports in ``metadata["waited_ms"]``, or 0.
+
+    The convention (T8.3) is that an interactive tool — whose execution *is* a human wait —
+    reports the interrupt row's own span (``created_at`` to ``resolved_at``), because that
+    number survives a restart and a monotonic clock does not. So it is deliberately **not**
+    bounded by the span this call measured: a resumed run adopting an answer spent
+    milliseconds executing a wait that held the run for half an hour, and clamping to the
+    measurement would be the one case the refund exists for. The trust boundary is the same
+    as T8.2's — :class:`Approval.waited_ms` also arrives from the channel unclamped — and
+    only non-integers and negatives are dropped, so a mis-reporting handler can cost itself a
+    refund but never invent budget the run did not have.
+    """
+    raw = metadata.get("waited_ms")
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 0:
+        return 0
+    return raw
+
+
 def _failure_text(name: str, reason: str) -> str:
     """One model-facing sentence per refused call.
 
@@ -380,6 +419,7 @@ class ToolDispatcher:
         sandbox: object | None = None,
         gate: ToolGate | None = None,
         approvals: ApprovalChannel | None = None,
+        questions: QuestionChannel | None = None,
         resumed_calls: Mapping[str, int] | None = None,
         clock: Clock | None = None,
     ) -> None:
@@ -398,6 +438,13 @@ class ToolDispatcher:
         #: the interrupt wiring must do: fail closed, never silently run an unasked
         #: call and never strand a row in ``pending`` with nobody able to answer it.
         self._approvals = approvals
+        #: The HITL wait an *interactive tool* parks on (T8.3's ``ask_user``), handed to
+        #: the handler through ``ctx`` rather than used here: unlike an approval, the wait
+        #: is the call's own work, so this layer only supplies the object and reads back
+        #: the time it cost. ``None`` means such a tool answers ``hitl_unavailable``
+        #: (``app.tools.builtin.ask.question_channel``), which is the same fail-closed
+        #: reading as ``approvals=None`` one stage earlier.
+        self._questions = questions
         #: ``call_id`` -> the ``tool_call`` row already registered for it, for the
         #: calls a **resumed** run re-dispatches (T8.2's cross-restart path). Their
         #: rows exist and are ``pending``; :meth:`_start_row` therefore adopts them
@@ -589,6 +636,11 @@ class ToolDispatcher:
             snapshot=self._snapshot,
             clock=self._clock,
             sandbox=self._sandbox,
+            # T8.3: the row id is passed to the handler for the same reason T8.2 passes it
+            # to ``await_approval`` — an interrupt must name the call it hangs off, or a
+            # resumed run has nothing to read its answer back from.
+            questions=self._questions,
+            tool_call_id=registered.row_id,
         )
 
         try:
@@ -827,7 +879,20 @@ class ToolDispatcher:
         # cancel path will do exactly this — and running a handler whose call is
         # already recorded as finished would produce an effect nobody can account
         # for. So the row's state, not a flag of ours, decides whether to proceed.
-        if not await self._tool_calls.mark_running(
+        #
+        # One case legitimately loses that CAS (T8.3): a **resumed** call's row is already
+        # ``running``, because the process died inside a self-bounded tool's human wait —
+        # ``pending`` was consumed by the run that parked it. :meth:`reassert_running`
+        # answers the question the CAS was always asking ("is this row still mine?") without
+        # rewriting ``started_at``, so the adopted row keeps the moment the call first began.
+        # A terminal row still loses, and the refusal below is unchanged.
+        claimed = await self._tool_calls.mark_running(
+            self._principal, self._run_id, call.id
+        )
+        # ``and`` short-circuits on purpose: the re-assert is a question about a row this
+        # call did *not* just start, so issuing it unconditionally would ask the database
+        # something the answer already settles (and a collapsed condition reads as a race).
+        if not claimed and not await self._tool_calls.reassert_running(
             self._principal, self._run_id, call.id
         ):
             return ToolOutcome(
@@ -846,14 +911,25 @@ class ToolDispatcher:
 
         started = self._clock.monotonic()
         try:
-            async with asyncio.timeout(ctx.limits.timeout_s):
+            if spec.self_bounded:
+                # No per-call execution timeout: the handler's wait is bounded by the
+                # durable ``interrupt.timeout_at``, and a second clock racing it is the
+                # state that strands a run in ``awaiting_input`` (ToolSpec.self_bounded).
                 result = await spec.handler(ctx, args)
+            else:
+                async with asyncio.timeout(ctx.limits.timeout_s):
+                    result = await spec.handler(ctx, args)
         except TimeoutError:
+            # Two different causes, and quoting the wrong number would be a lie: for a
+            # self-bounded spec this cannot be *our* timeout (nothing wrapped the handler),
+            # so the handler raised it — and ``limits.timeout_s`` was never consulted.
             return await self._fail(
                 call,
                 "timeout",
                 f"timed out after {ctx.limits.timeout_s:g}s "
-                f"(this build's limit for {spec.name})",
+                f"(this build's limit for {spec.name})"
+                if not spec.self_bounded
+                else f"{spec.name} reported that its own deadline elapsed",
                 duration_ms=self._duration(started),
                 waited_ms=waited_ms,
             )
@@ -926,6 +1002,19 @@ class ToolDispatcher:
         outcome returns (a client that reads ``GET /runs/{id}/events`` right after
         the turn must see the call).
         """
+
+        # T8.3: an interactive tool bills its own human wait (``ask_user`` reports the
+        # interrupt row's span), which has to come out of the time this layer measured —
+        # otherwise "the call took 25 minutes" describes somebody's reading speed, and the
+        # run loses that much of its wall-clock budget (ToolOutcome.waited_ms's contract).
+        human_ms = _human_wait_ms(result.metadata)
+        if human_ms:
+            # ``max`` because the two numbers come from different clocks: a resumed run
+            # adopts a half-hour wait it executed in milliseconds, so the wait can exceed
+            # what this call measured. ``tool_call.duration_ms`` is CHECK'd non-negative —
+            # the floor is the honest answer, not a constraint to work around.
+            duration_ms = max(0, duration_ms - human_ms)
+            waited_ms += human_ms
 
         text = result.as_text()
         artifact_id = result.artifact_id

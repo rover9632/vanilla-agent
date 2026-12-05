@@ -136,12 +136,17 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
 - `registration.open: true`：公网监听时 config-check 会报 error（§8.11），
   部署者必须显式处置；
 - 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）关闭；
-- 十个内置工具都已接入 loop（T6.8），模型可见的 catalog 由 `enabled` 位决定；
-  六个尚未实现的元工具（`ask_user`/`skill_load`/`task`/`todo_write`/
-  `enter_plan_mode`/`exit_plan_mode`）在这里写着 `enabled: false`，且
+- 十一个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user`），模型可见的
+  catalog 由 `enabled` 位决定；剩下五个尚未实现的元工具（`skill_load`/`task`/
+  `todo_write`/`enter_plan_mode`/`exit_plan_mode`）在这里写着 `enabled: false`，且
   **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
   带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
-  永远调不到的工具；实现落地的那个里程碑把对应行翻回来；
+  永远调不到的工具；实现落地的那个里程碑把对应行翻回来（T8.3 就是这么做的，
+  `test_config_schema.py` 钉住"默认关闭的名字 == 没有 handler 的名字"两侧一致）；
+- `ask_user` 是 **self-bounded** 工具（`app/tools/base.py` 的
+  `ToolSpec.self_bounded`）：它的执行就是等人回答，截止由 `interrupt.timeout_at`
+  决定，dispatcher 不给它套 `tools.yaml` 的 `timeout_s`。在这里为它写 `timeout_s`
+  不会界住那次等待，registry 会为此报一条 warning——两个钟赛跑的坏处见 plan.md §9 T8.3；
 - **权限引擎已接线（T7.3）且审批通道已开（T8.2）**：每条 run 的 dispatcher 带一个由本
   快照 + 线程模式构造的 `PermissionEngine`，`config/permissions.yaml` 的规则**真的在拦**
   （不再只是 catalog 授权）。被拒调用的 `tool_call.rule_source` 是 loader 打的
@@ -153,6 +158,14 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   **运维后果**：出厂配置下 `bash`/`http_fetch` 的每次调用都会挂起等审批，没有用户在前端
   点确认时该 thread 就停在那里；要让某类命令不烦人，改的是本文件的规则（allow/deny），
   不是运行时——运行时能给的只有 once/session；
+- **`ask_user` 的提问通道已开（T8.3）**：它 `read_only: true`、kind=`interactive`，
+  因此属性表直接 allow（见上面的 mode 表）——**问题之上不会再叠一层审批**，否则一次
+  决策要弹两个卡。它落的是同一条 `interrupt` 通道，只是 `type='question'`、
+  `prompt_json` 是模型自己写的 1-4 问（选项/`multiSelect`），而
+  `tool_call` 行此刻是 `running` 而不是 `pending`（等人与其执行是同一件事）；
+  答案经 `POST /interrupts/{iid}/resolve` 回灌成那次调用的 tool result，
+  **选项 label 由本行 prompt 校验**（客户端不能凭空造一个 label），且答案没有
+  `scope`——问一句不记住任何东西；
 - 沙箱容器不存在时（`SANDBOX_MODE=off`，或 `auto` 下探测失败）只读工具
   `glob`/`grep`（read_only）先过闸（直通）再逐次回答 `sandbox_unavailable`——
   这是 fail-closed 的降级：少的是能力，不是保证（`docs/sandbox.md` 第 5 节）；

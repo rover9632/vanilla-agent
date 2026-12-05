@@ -35,10 +35,14 @@ from app.permissions.types import PermissionRuleRef, RuleEvaluation
 
 MODES_DIR = Path(__file__).resolve().parents[2] / "app/permissions/modes.py"
 
-# The ten real builtin shapes: (name, kind, read_only, destructive, sample target).
-# Values MIRROR app/tools/builtin — test_matrix_against_real_specs below asserts
-# they have not drifted from BUILTIN_TOOL_SPECS, so this stays readable AND honest.
-SHAPES: tuple[tuple[str, str, bool, bool, str], ...] = (
+# The eleven real builtin shapes: (name, kind, read_only, destructive, sample target).
+# Values MIRROR app/tools/builtin — test_matrix_against_real_specs below asserts the two
+# sets agree in BOTH directions, so this stays readable AND honest (a shape list that only
+# checks one way lets a new tool join the code without ever joining the matrix).
+#
+# ``target`` is None for a tool that exposes no permission principal at all: the rules can
+# only name it by tool name, which is exactly the case §13-D6 says cannot be session-scoped.
+SHAPES: tuple[tuple[str, str, bool, bool, str | None], ...] = (
     ("read_file", "read", True, False, "notes/a.py"),
     ("list_dir", "read", True, False, "."),
     ("glob", "read", True, False, "**/*.py"),
@@ -49,6 +53,9 @@ SHAPES: tuple[tuple[str, str, bool, bool, str], ...] = (
     ("move_file", "write", False, True, "a.py -> b.py"),  # destroyer
     ("bash", "exec", False, True, "git status"),
     ("http_fetch", "network", False, False, "docs.example.com"),
+    # T8.3: asking a person moves nothing in the workspace, so it is read_only — which is
+    # also what keeps ``ask_user`` from raising an approval on top of its own question.
+    ("ask_user", "interactive", True, False, None),
 )
 
 ALLOW_POLICY = PermissionsPolicy(disallow_bypass=False)
@@ -58,7 +65,7 @@ NO_ORIGINS: list[Origin] = []
 
 def call(
     mode: PermissionMode,
-    shape: tuple[str, str, bool, bool, str],
+    shape: tuple[str, str, bool, bool, str | None],
     *,
     rules: list[PermissionRule] | None = None,
     origins: list[Origin] | None = None,
@@ -103,6 +110,9 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "move_file": ("ask", "attribute-default"),
         "bash": ("ask", "attribute-default"),
         "http_fetch": ("ask", "attribute-default"),  # network asks even in default
+        # read_only answers first, so the question is never itself gated (§13-D6: the
+        # human is being asked, not the machine being permitted).
+        "ask_user": ("allow", "attribute-default"),
     },
     PermissionMode.PLAN: {
         "read_file": ("allow", "attribute-default"),
@@ -119,6 +129,9 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "move_file": ("deny", "plan-floor"),
         "bash": ("deny", "plan-floor"),
         "http_fetch": ("deny", "plan-floor"),
+        # A plan still asks the person: read_only short-circuits before the floor, and
+        # ``interactive`` is in _PLAN_OK_KINDS anyway — planning out loud is the point.
+        "ask_user": ("allow", "attribute-default"),
     },
     PermissionMode.ACCEPT_EDITS: {
         "read_file": ("allow", "attribute-default"),
@@ -131,6 +144,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "move_file": ("ask", "attribute-default"),  # destroyer still asks
         "bash": ("ask", "attribute-default"),
         "http_fetch": ("ask", "attribute-default"),
+        "ask_user": ("allow", "attribute-default"),
     },
     PermissionMode.BYPASS: {
         "read_file": ("allow", "bypass"),
@@ -143,6 +157,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "move_file": ("allow", "bypass"),
         "bash": ("allow", "bypass"),
         "http_fetch": ("allow", "bypass"),
+        "ask_user": ("allow", "bypass"),
     },
 }
 
@@ -169,6 +184,12 @@ def test_matrix_against_real_specs() -> None:
     }
     for name, kind, read_only, destructive, _target in SHAPES:
         assert real[name] == (kind, read_only, destructive), name
+    # …and the other direction, which is the half that used to be missing: a new builtin
+    # must state its shape here (and its answer in _EXPECTED above), because a tool that
+    # joins the code without joining the matrix is a tool whose gate nobody tested.
+    assert {name for name, *_rest in SHAPES} == set(real), (
+        "SHAPES has drifted from BUILTIN_TOOL_SPECS"
+    )
 
 
 # ---------------------------------------------------------------------------

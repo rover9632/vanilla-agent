@@ -44,14 +44,19 @@ tools:
   edit_file: { enabled: false }
   delete_file: { enabled: false }
   move_file: { enabled: false }
-  # —— 交互 / 元工具：尚未实现，一律关闭（T6.8）——
-  # 这六个名字在 schema 里有 enabled 位、在代码里还没有 handler。T6.8 之前它们
-  # 写着 true，于是 `config-check` 干净、`/capabilities` 列出来、模型却调不到
-  # ——三处各说一套。实现落地（ask_user/todo_write/enter|exit_plan_mode 随 M8，
-  # skill_load 随 T9.2，task 随 M10）时把对应一行改回 true 即可，那时才是"开启
-  # 一个能力"的运维动作；在此之前 true 是一个不成立的承诺，而 registry 会把它
-  # 报成 warning（docs/plan.md §9 T6.1 的预算与实现位）。
-  ask_user: { enabled: false }
+  # —— 交互 / 元工具 ——
+  # 这些名字在 schema 里有 enabled 位。T6.8 之前它们写着 true，于是 `config-check`
+  # 干净、`/capabilities` 列出来、模型却调不到 ——三处各说一套。规则：**handler 落地的
+  # 同一个改动里**才把它们改回 true（ask_user 随 T8.3 已开启；todo_write/enter|exit_plan_mode
+  # 随 M8 其余项，skill_load 随 T9.2，task 随 M10 —— 都还是 false，因为还没有实现），
+  # 那时"开启一个能力"才是一次成立的运维动作（docs/plan.md §9 T6.1 的预算与实现位）。
+  ask_user:
+    enabled: true
+    # 注意本工具的等待**不受** timeout_s 约束：它是 self-bounded（`app/tools/base.py`
+    # 的 ToolSpec.self_bounded）—— 执行本身就是等人回答，截止由 interrupt 行自己的
+    # timeout_at 决定（缺省 1800s，`app/hitl/interrupts.py`）。在这里写 timeout_s 不会
+    # 界住那次等待，registry 会为此报一条 warning。为什么不用外层的执行超时去套人：
+    # 两个钟赛跑时，外层先到期会把 run 行留在 awaiting_input 直到下次开机回收。
   skill_load: { enabled: false }
   task: { enabled: false } # subagent 派生（M10）
   todo_write: { enabled: false }

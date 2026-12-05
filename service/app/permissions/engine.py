@@ -167,6 +167,7 @@ def _reason(
     tool_name: str,
     kind: str,
     mode: PermissionMode,
+    read_only: bool = False,
 ) -> str:
     """One honest sentence per answering layer (module docstring: grammar).
 
@@ -202,7 +203,13 @@ def _reason(
     # tests: read_only answers in EVERY mode first (a plan-mode read is a
     # read, not a "planning-safe kind"), then the two mode-specific passes.
     if outcome.effect is PermissionEffect.ALLOW:
-        if kind == "read":
+        if read_only:
+            # Keyed on the attribute, not on ``kind == "read"``, because that pairing is
+            # not universal: T8.3's ``ask_user`` is ``interactive`` *and* read_only (asking
+            # nobody and nothing may approve), and the sentence below would have called it a
+            # pre-approved file edit. The branch order here must be the same order
+            # ``modes._attribute_default`` tests in, or this text describes a decision the
+            # composition did not make.
             return f"read-only tool is allowed by default in {mode.value} mode"
         if mode is PermissionMode.PLAN:
             return f"{tool_name} (kind {kind}) is planning-safe in plan mode"
@@ -276,6 +283,7 @@ class PermissionEngine:
             tool_name=spec.name,
             kind=spec.kind.value,
             mode=self._mode,
+            read_only=spec.read_only,
         )
         suggested_grant: Literal["once", "session"] | None = None
         grant_pattern: str | None = None

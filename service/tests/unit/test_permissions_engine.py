@@ -163,6 +163,28 @@ async def test_allow_by_attribute_needs_no_rule() -> None:
     assert result.reason == ("read-only tool is allowed by default in default mode")
 
 
+async def test_allow_by_attribute_names_the_attribute_not_the_kind() -> None:
+    """``read_only`` and ``kind='read'`` are not the same fact, and the sentence has to say
+    which one answered (T8.3's ``ask_user`` is the case that separates them).
+
+    The engine's reason text is the only explanation of an allow that anyone will ever see
+    in a trace, so a read-only *interactive* tool must not be described as a pre-approved
+    file edit — which is what this sentence did before ``_reason`` was told about the
+    attribute. The effect was already right; the sentence was a latent lie.
+    """
+    asker = spec(
+        "ask_user", ToolKind.INTERACTIVE, read_only=True, target=lambda _a: None
+    )
+    for mode in (PermissionMode.DEFAULT, PermissionMode.PLAN):
+        result = PermissionEngine(snapshot=snapshot(), mode=mode).evaluate(
+            ctx(), asker, {}
+        )
+        assert result.decision.value == "allow", mode
+        assert result.reason == (
+            f"read-only tool is allowed by default in {mode.value} mode"
+        )
+
+
 async def test_ask_by_attribute_names_tool_kind_and_mode() -> None:
     engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.DEFAULT)
     result = engine.evaluate(ctx(), BASH, {"path": "ls"})

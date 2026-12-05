@@ -460,6 +460,21 @@ class _Builder:
             issues=self.issues,
             source=source,
         )
+        if spec.self_bounded and entry is not None and entry.timeout_s is not None:
+            # T8.3. A self-bounded tool's wait is bounded by its own durable deadline
+            # (the interrupt row's ``timeout_at``), so the dispatcher never consults this
+            # number for it — and an operator who wrote one to cap "how long the agent may
+            # ask" would be config'd into a false sense of it. Reported rather than
+            # silently ignored: every other way this file's value is overridden says so.
+            self.issues.append(
+                ConfigIssue.warning(
+                    source,
+                    timeout_path,
+                    f"{spec.name} bounds its own wait (ToolSpec.self_bounded), so "
+                    f"timeout_s {timeout} does not limit how long it can wait for a "
+                    "person; the HITL interrupt's own timeout is the deadline",
+                )
+            )
         size_v = _clamp(
             label="max_result_bytes",
             name=spec.name,

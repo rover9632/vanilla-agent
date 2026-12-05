@@ -164,6 +164,44 @@ class ToolCallRepo:
 
         return await self._db.write(op)
 
+    async def reassert_running(
+        self, principal: Principal, run_id: EntityId, call_id: str
+    ) -> bool:
+        """True if the call's row is *still* ``running`` — the adopted-call CAS (T8.3).
+
+        :meth:`mark_running` is a ``pending`` -> ``running`` transition, and that is the
+        right gate for a call this process just registered: a cancel that closed the row
+        between ``start`` and execution must stop the handler. A **resumed** call has no
+        ``pending`` phase left — the row was already ``running`` when the previous process
+        died inside a self-bounded tool's wait (docs/plan.md T8.3's ``ask_user``), and the
+        dispatcher's re-entry has to answer the same question without lying about it:
+        is this row still the one I own, or did something else close it?
+
+        The UPDATE rewrites no column — ``status = 'running'`` matches itself and
+        ``started_at`` is deliberately untouched, because that stamp records when the call
+        *first* began, across the crash (T6.2's "duration measures execution", and a resume
+        must not re-date the start). It is a compare-and-set in the only sense that matters:
+        the WHERE clause carries the status, so a row that went terminal (a cancel that raced
+        the resume) returns False and the handler does not run.
+
+        Only called after :meth:`mark_running` returned False, so a ``pending`` row cannot
+        reach it: the caller has already proved the row was not freshly started.
+        """
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> bool:
+            cur = conn.execute(
+                "UPDATE tool_call SET status = 'running'"
+                " WHERE run_id = ? AND call_id = ? AND status = 'running'"
+                "   AND EXISTS (SELECT 1 FROM run r WHERE r.id = tool_call.run_id"
+                "     AND r.user_id = ?)",
+                (rid, call_id, user_id),
+            )
+            return cur.rowcount > 0
+
+        return await self._db.write(op)
+
     async def finish(
         self,
         principal: Principal,

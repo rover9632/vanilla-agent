@@ -712,6 +712,23 @@ def test_context_needs_full_identity() -> None:
         _ctx(limits=None)  # type: ignore[arg-type]
 
 
+def test_context_carries_the_hitl_seam_optionally_and_typed() -> None:
+    """T8.3's two additions, and the reason each is allowed to be absent.
+
+    ``questions`` is a deployment posture (a build with no HITL channel answers
+    ``hitl_unavailable`` rather than pretending it asked), so it defaults to ``None``;
+    ``tool_call_id`` is the ``tool_call`` row id an interactive tool hangs its interrupt on,
+    and a non-int there would silently break the adoption read a resumed run depends on
+    (``latest_for_tool_call`` keys on it) — so it is checked, not trusted.
+    """
+    assert _ctx().questions is None and _ctx().tool_call_id is None
+    marker = object()
+    assert _ctx(questions=marker).questions is marker
+    assert _ctx(tool_call_id=7).tool_call_id == 7
+    with pytest.raises(ToolSpecError, match="tool_call_id"):
+        _ctx(tool_call_id="7")  # type: ignore[arg-type]
+
+
 def test_context_is_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         _ctx().run_id = "other"  # type: ignore[misc]
@@ -905,6 +922,9 @@ CODE_PRODUCERS: dict[str, tuple[str, ...]] = {
     "sandbox_unavailable": ("app.tools.builtin._exec",),
     "sandbox_capacity": ("app.tools.builtin._exec",),
     "sandbox_daemon": ("app.tools.builtin._exec",),
+    # The T8.3 sibling of ``sandbox_unavailable``: a deployment fact the pipeline cannot
+    # see for itself (no HITL channel wired), named by the tool that needed it.
+    "hitl_unavailable": ("app.tools.builtin.ask",),
 }
 
 

@@ -267,6 +267,69 @@ export interface PostMessageBody {
   client_msg_id?: string | null;
 }
 
+export interface QuestionAnswer {
+  /**
+   * @minItems 1
+   * @maxItems 4
+   */
+  answers:
+    | [QuestionAnswerItem]
+    | [QuestionAnswerItem, QuestionAnswerItem]
+    | [QuestionAnswerItem, QuestionAnswerItem, QuestionAnswerItem]
+    | [
+        QuestionAnswerItem,
+        QuestionAnswerItem,
+        QuestionAnswerItem,
+        QuestionAnswerItem,
+      ];
+}
+
+export interface QuestionAnswerItem {
+  index: number;
+  /**
+   * @maxItems 4
+   */
+  selected?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string];
+  other?: string | null;
+}
+
+export interface QuestionItem {
+  question: string;
+  header: string | null;
+  /**
+   * @minItems 2
+   * @maxItems 4
+   */
+  options:
+    | [QuestionOption, QuestionOption]
+    | [QuestionOption, QuestionOption, QuestionOption]
+    | [QuestionOption, QuestionOption, QuestionOption, QuestionOption];
+  multi_select: boolean;
+  allow_other: boolean;
+}
+
+export interface QuestionOption {
+  label: string;
+  description: string | null;
+}
+
+export interface QuestionPrompt {
+  /**
+   * @minItems 1
+   * @maxItems 4
+   */
+  questions:
+    | [QuestionItem]
+    | [QuestionItem, QuestionItem]
+    | [QuestionItem, QuestionItem, QuestionItem]
+    | [QuestionItem, QuestionItem, QuestionItem, QuestionItem];
+}
+
 export interface RegisterBody {
   email: string;
   password: string;
@@ -384,6 +447,7 @@ export interface ToolCallOutcomePayload {
         | "args_invalid"
         | "denied"
         | "gate_error"
+        | "hitl_unavailable"
         | "timeout"
         | "handler_error"
         | "dispatcher_error"

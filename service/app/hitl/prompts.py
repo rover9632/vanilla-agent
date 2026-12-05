@@ -2,11 +2,20 @@
 
 :mod:`app.db.interrupts` keeps two JSON blobs per wait — ``prompt_json`` (what was
 asked) and ``response_json`` (what was answered) — and this module is the vocabulary
-for the one kind M8 wires first: ``type='permission'``. The other three
-(``question`` T8.3, ``plan_approval`` T8.4, ``elicitation`` T11.x) add their own models
+for the two kinds wired so far: ``type='permission'`` (T8.2) and ``type='question'``
+(T8.3). The other two (``plan_approval`` T8.4, ``elicitation`` T11.x) add their models
 here rather than inventing dicts at their call sites, because the row is read by
 *someone else* in every case — the dialog, the trace, a resumed run's adoption path —
 and an undocumented dict is a contract that fails at the first rename.
+
+The two kinds differ in **who authors the question**, and that difference is why their
+models are not one model: a permission prompt is written by the permission engine from
+the run's configuration (so it carries ``mode``/``reason``/``grant_pattern`` and is
+subject to §13-D6's audience rule), while a question prompt is a projection of what the
+**model** asked for in its tool call, which the server bounds and completes
+(:func:`question_prompt` adds the one field the caller never owns,
+:attr:`QuestionItem.allow_other`). Both are frozen and ``extra="forbid"`` for the same
+reason: the row outlives the code that wrote it.
 
 Why typed at all, when :class:`app.agent.events.InterruptRaisedPayload` keeps
 ``prompt: dict``: the event envelope serves four kinds with one model and cannot
@@ -27,11 +36,12 @@ unreachable from these fields, and ``tests/unit/test_hitl_permission.py`` guards
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
+    from app.tools.builtin.ask import AskUserArgs
     from app.tools.dispatcher import PermissionAsk
 
 #: What an approval may be worth, as the wire sees it. ``once`` answers this call and
@@ -153,6 +163,197 @@ class PermissionAnswer(BaseModel):
         return {"decision": "allow", "scope": self.scope or BASE_SCOPE}
 
 
+# ---------------------------------------------------------------------------
+# type='question' — the ask_user tool (docs/plan.md T8.3)
+# ---------------------------------------------------------------------------
+
+#: The bounds live with the tool's argument model (:mod:`app.tools.builtin.ask`), because
+#: those numbers are what the **provider schema** shows the model — and a second copy of a
+#: bound here is one truth waiting to disagree with the other. This import direction is
+#: legal (``app.hitl`` reads ``app.tools``; the reverse is what
+#: ``test_tools_registry.py``'s guard forbids) and is the same asymmetry T8.2 accepted when
+#: :class:`PermissionAnswer` was read by :mod:`app.api.interrupts` instead of mirrored.
+from app.tools.builtin.ask import (
+    ANSWER_OTHER_MAX_CHARS,
+    OPTION_COUNT_MAX,
+    OPTION_COUNT_MIN,
+    OPTION_DESCRIPTION_MAX_CHARS,
+    OPTION_LABEL_MAX_CHARS,
+    QUESTION_COUNT_MAX,
+    QUESTION_COUNT_MIN,
+    QUESTION_HEADER_MAX_CHARS,
+    QUESTION_TEXT_MAX_CHARS,
+)
+
+
+class QuestionOption(BaseModel):
+    """One choice the human may pick (T8.3's "选项").
+
+    ``label`` is both what the answer quotes back and what the card's button says;
+    ``description`` is the model's explanation of the choice. Neither is a stable
+    identifier — a hidden id would be a second vocabulary nobody authored, and the card
+    shows the label regardless.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    label: Annotated[str, Field(min_length=1, max_length=OPTION_LABEL_MAX_CHARS)]
+    description: (
+        Annotated[str, Field(max_length=OPTION_DESCRIPTION_MAX_CHARS)] | None
+    ) = None
+
+
+class QuestionItem(BaseModel):
+    """One question of a :class:`QuestionPrompt`.
+
+    The bounds are re-declared here (from the tool's constants) rather than trusted from
+    the caller because this row is read by a resolver that cannot re-run the tool: an
+    unbounded ``prompt_json`` is an unbounded dialog and an unbounded event payload, and
+    :data:`app.db.interrupts.INTERRUPT_JSON_MAX_CHARS` is the outer wall that **raises**
+    rather than truncating. The sum of the maxima here (4 × ~2 KB) stays far under it.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    question: Annotated[str, Field(min_length=1, max_length=QUESTION_TEXT_MAX_CHARS)]
+    #: A chip-length category label (``"Scope"``), never a second sentence: a model that
+    #: writes a paragraph there produces a card that cannot render it.
+    header: Annotated[str, Field(max_length=QUESTION_HEADER_MAX_CHARS)] | None = None
+    options: Annotated[
+        list[QuestionOption],
+        Field(min_length=OPTION_COUNT_MIN, max_length=OPTION_COUNT_MAX),
+    ]
+    #: More than one answer to this question is meaningful.
+    multi_select: bool = False
+    #: Whether the human may answer in their own words instead of picking.
+    #:
+    #: ``True`` for every question as of T8.3, and a **row field** rather than a rendering
+    #: convention: the answer's validity depends on it (``app.hitl.questions`` refuses
+    #: free text for a prompt that never offered it), so a resolver must be able to read
+    #: the promise instead of assuming it. It is not an argument the model may set
+    #: (:class:`app.tools.builtin.ask.AskQuestion` has no such field) — the escape hatch is
+    #: ours to grant, and the row is where a grant lives.
+    allow_other: bool = True
+
+
+class QuestionPrompt(BaseModel):
+    """What an ``ask_user`` call asked the human.
+
+    One to four questions per call (T8.3's task text), because a dialog that could have
+    been asked once must not be asked four times: each round trip costs the run a parked
+    call and the person a context switch. The prompt is a projection of validated
+    arguments (:func:`question_prompt`), so a row cannot disagree with what the model
+    asked.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    questions: Annotated[
+        list[QuestionItem],
+        Field(min_length=QUESTION_COUNT_MIN, max_length=QUESTION_COUNT_MAX),
+    ]
+
+
+class QuestionAnswerItem(BaseModel):
+    """The human's answer to one question.
+
+    ``index`` addresses :attr:`QuestionPrompt.questions` positionally, and explicitly
+    rather than by list order because the pair must survive a client that reorders or
+    drops entries: ``app.hitl.questions.checked_answer`` requires each index exactly once,
+    and "the answer to question 2" has to mean the same thing on both sides of the wait.
+
+    Both answers may be empty — a person who picks nothing and writes nothing **declined
+    that question**, which the tool renders as ``(no answer)`` rather than letting silence
+    read as agreement (see :func:`app.tools.builtin.ask.render_answers`).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    index: Annotated[int, Field(ge=0, lt=QUESTION_COUNT_MAX)]
+    #: Labels copied from that question's options. Membership is a rule about the *pair*,
+    #: so it is checked against the stored prompt, not declared by the shape.
+    selected: Annotated[
+        list[Annotated[str, Field(max_length=OPTION_LABEL_MAX_CHARS)]],
+        Field(max_length=OPTION_COUNT_MAX),
+    ] = Field(default_factory=list)
+    #: Free text — the "Other" answer.
+    #:
+    #: The deliberate exception to :class:`PermissionAnswer`'s no-free-text rule. That rule
+    #: holds because an approval's model-readable sentence belongs to the engine (T7.6), so
+    #: a text box on a confirm button would be an injection channel with a UI on it. Here
+    #: the free text **is** the payload: the run's own owner answering their own agent,
+    #: which is the same class of input as a chat message, and the tool result is wrapped
+    #: by :func:`app.agent.context.wrap_untrusted` on its way to the model — control tags
+    #: neutralized either way (§8.5). So: bounded, not forbidden.
+    other: Annotated[str, Field(max_length=ANSWER_OTHER_MAX_CHARS)] | None = None
+
+
+class QuestionAnswer(BaseModel):
+    """What a human answered a :class:`QuestionPrompt` with (§7's ``response`` body).
+
+    No ``scope`` field, and a request that brings one for this kind is refused by name
+    (:meth:`app.hitl.questions.QuestionAsks.answer`): a question's answer is worth exactly
+    the call that asked it, there is no pattern to remember, and ADR-012's
+    "事实入库、效果不入库" has no *effect* left to carry.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    answers: Annotated[
+        list[QuestionAnswerItem],
+        Field(min_length=QUESTION_COUNT_MIN, max_length=QUESTION_COUNT_MAX),
+    ]
+
+    def as_response(self) -> dict[str, Any]:
+        """The ``response_json`` form, with nothing-in-particular dropped.
+
+        Mirrors :meth:`PermissionAnswer.as_response`'s discipline: an empty ``selected``
+        and a ``None`` ``other`` are not two facts about a declined question, they are one
+        absence, so the row stores just the index and every later reader (the tool's
+        rendering, the trace, a replay) derives "no answer" the same way.
+        """
+        return {
+            "answers": [
+                {
+                    key: value
+                    for key, value in (
+                        ("index", item.index),
+                        ("selected", list(item.selected)),
+                        ("other", item.other),
+                    )
+                    if value not in (None, [], "")
+                }
+                for item in self.answers
+            ]
+        }
+
+
+def question_prompt(args: AskUserArgs) -> QuestionPrompt:
+    """Validated ``ask_user`` arguments as the question a row records.
+
+    The one args→prompt mapping. It is **total** (every :class:`~app.tools.builtin.ask.
+    AskQuestion` field has a prompt counterpart) and adds exactly one fact the caller
+    cannot supply: :attr:`QuestionItem.allow_other`. Living here rather than in the tool is
+    what the layering guard forces, and the useful version of that discipline: the tool
+    says what the model may ask, this module says what the row records, and a rename on
+    either side breaks an import instead of silently rendering an empty card.
+    """
+    return QuestionPrompt(
+        questions=[
+            QuestionItem(
+                question=q.question,
+                header=q.header,
+                options=[
+                    QuestionOption(label=o.label, description=o.description)
+                    for o in q.options
+                ],
+                multi_select=q.multi_select,
+            )
+            for q in args.questions
+        ]
+    )
+
+
 def display_target(target: str | None) -> str | None:
     """The card's copy of a permission target, bounded by
     :data:`PROMPT_TARGET_MAX_CHARS` with the cut announced.
@@ -203,6 +404,12 @@ __all__ = [
     "PermissionAnswer",
     "PermissionPrompt",
     "PermissionScope",
+    "QuestionAnswer",
+    "QuestionAnswerItem",
+    "QuestionItem",
+    "QuestionOption",
+    "QuestionPrompt",
     "display_target",
     "permission_prompt",
+    "question_prompt",
 ]

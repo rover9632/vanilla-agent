@@ -47,8 +47,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, Final, Literal
 
 from pydantic import ValidationError
@@ -56,9 +54,9 @@ from pydantic import ValidationError
 from app.core.errors import InvalidRequestError, NotFoundError
 from app.core.principal import Principal
 from app.db.audit import AuditAction, AuditRepo
-from app.db.interrupts import INTERRUPT_PENDING, InterruptRecord, InterruptRepo
+from app.db.interrupts import INTERRUPT_PENDING, InterruptRepo
 from app.db.runs import Run, RunRepo
-from app.hitl.interrupts import Interrupt, InterruptService
+from app.hitl.interrupts import Interrupt, InterruptService, Resolution, waited_ms_of
 from app.hitl.prompts import (
     BASE_SCOPE,
     PermissionAnswer,
@@ -80,35 +78,6 @@ PERMISSION_INTERRUPT: Final = "permission"
 #: The one answer shape :meth:`PermissionApprovals.answer` accepts for
 #: ``response['decision']`` — the approval half of §7's ``{response, scope?}`` body.
 Decision = Literal["allow", "deny"]
-
-
-@dataclass(frozen=True)
-class Resolution:
-    """What one resolve request did.
-
-    ``needs_resume`` is the restart case told honestly: the answer is durable and no
-    task in this process is parked on it, so the run only continues if someone rebuilds
-    it (:meth:`app.agent.assembly.RunAssembler.resume`). It is a *report*, not a promise
-    — the caller (T8.2's route) decides whether to ask for that, and a resume that a
-    concurrency guard refuses is reported rather than hidden.
-    """
-
-    interrupt: Interrupt
-    run_id: str
-    #: The run's thread, or ``None`` when the run row could not be read (deleted between
-    #: the ask and the answer). The answer still lands — §6: the row is a record — but
-    #: then there is no thread to scope a grant to, and this is where that shows up.
-    thread_id: str | None
-    #: What the answer was worth: ``once``/``session`` for an approval, ``None`` for a
-    #: refusal. Not the ``tool_call.grant_scope`` vocabulary, which also carries a
-    #: ``none`` value for a call that was never approved at all.
-    scope: PermissionScope | None
-    #: Whether a future in this process was woken — the live path. ``False`` plus a
-    #: durable answer is the restart path (:attr:`needs_resume`).
-    woke_waiter: bool
-    needs_resume: bool
-    #: The pattern a ``session`` answer was remembered under. Never client-supplied.
-    grant_pattern: str | None = None
 
 
 class PermissionApprovals:
@@ -184,7 +153,8 @@ class PermissionApprovals:
         )
         if prior is not None and prior.status != INTERRUPT_PENDING:
             # Adopted: the wait ended while the task that asked it was dead. No time is
-            # re-billed here beyond the row's own span (see :func:`_waited_ms`), which is
+            # re-billed here beyond the row's own span (see
+            # :func:`app.hitl.interrupts.waited_ms_of`), which is
             # the honest number — it is what the run really waited, across the crash.
             return self._approval(Interrupt.from_record(prior))
         if prior is not None:
@@ -218,7 +188,7 @@ class PermissionApprovals:
 
     def _approval(self, row: Interrupt) -> Approval:
         """Translate a settled wait into the dispatcher's answer."""
-        waited = _waited_ms(row.created_at, row.resolved_at)
+        waited = waited_ms_of(row.created_at, row.resolved_at)
         if row.status == "resolved":
             answer = _answer_of(row)
             if not answer.approved:
@@ -289,12 +259,17 @@ class PermissionApprovals:
         if prior is None:
             raise NotFoundError("interrupt not found")
         if prior.type != PERMISSION_INTERRUPT:
+            # Reachable only if a caller skips :class:`app.hitl.answers.InterruptAnswers`'
+            # dispatch (a test harness, a future route): the guard stays because answering a
+            # question through the permission path would mint a grant from a row that names
+            # no pattern. T8.3 gave ``question`` its own handler, so it is no longer a
+            # milestone-less refusal.
             raise InvalidRequestError(
-                f"a {prior.type} interrupt is not resolvable through this endpoint yet",
+                f"a {prior.type} interrupt is not answered by the permission handler",
                 details={
                     "interrupt_type": prior.type,
                     "lands_with": {
-                        "question": "T8.3",
+                        "question": "app.hitl.questions.QuestionAsks",
                         "plan_approval": "T8.4",
                         "elicitation": "T11.x",
                     }.get(prior.type, "a later milestone"),
@@ -467,17 +442,13 @@ class PermissionApprovals:
                 extra={"interrupt_id": interrupt.id, "run_id": run_id},
             )
 
-    # —— reads the router needs ——
-
-    async def list(self, principal: Principal, **fields: Any) -> list[Interrupt]:
-        """The caller's waits, newest first (§7's badge read)."""
-        rows: list[InterruptRecord] = await self._interrupts.list(principal, **fields)
-        return [Interrupt.from_record(row) for row in rows]
-
 
 # ---------------------------------------------------------------------------
 # sentences and row reads
 # ---------------------------------------------------------------------------
+# The §7 badge read (``GET /interrupts``) is deliberately **not** here: the queue counts
+# waits of every kind, so it lives on :class:`app.hitl.answers.InterruptAnswers` (T8.3). A
+# per-kind listing would be two badge implementations that disagree about ordering.
 
 
 def _declined_text(prompt: PermissionPrompt | None) -> str:
@@ -573,18 +544,4 @@ def _answer_of(row: Interrupt) -> PermissionAnswer:
         ) from exc
 
 
-def _waited_ms(created_at: datetime, resolved_at: datetime | None) -> int:
-    """How long a wait actually held a run, from the row's own stamps.
-
-    Read from the record rather than from a monotonic clock because the row is the one
-    thing that survives a restart: a resumed run adopting an answer gets the *whole*
-    human span credited back to its wall-clock budget, including the part that elapsed
-    while no process existed. A negative span (a clock moving backwards) yields ``0`` —
-    time this layer cannot account for must never be *added* to a run's budget.
-    """
-    if resolved_at is None:
-        return 0
-    return max(0, int((resolved_at - created_at).total_seconds() * 1000))
-
-
-__all__ = ["PERMISSION_INTERRUPT", "PermissionApprovals", "Resolution"]
+__all__ = ["PERMISSION_INTERRUPT", "PermissionApprovals"]

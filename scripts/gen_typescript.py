@@ -91,7 +91,12 @@ from app.agent.events import (
 from app.api import auth, capabilities, interrupts, messages, runs, threads
 from app.core.errors import VALIDATION_FAILED_CODE, AppError
 from app.hitl.interrupts import Interrupt
-from app.hitl.prompts import PermissionAnswer, PermissionPrompt
+from app.hitl.prompts import (
+    PermissionAnswer,
+    PermissionPrompt,
+    QuestionAnswer,
+    QuestionPrompt,
+)
 
 #: §11's landing place for generated client types. Committed on purpose: the
 #: frontend must build without running codegen, and a reviewer must see a wire change
@@ -162,6 +167,14 @@ WIRE: tuple[Wire, ...] = (
     Wire(Interrupt, "response"),
     Wire(PermissionPrompt, "response"),
     Wire(PermissionAnswer, "response"),
+    # The question kind (T8.3), registered for the same two reasons as the permission pair:
+    # its prompt rides an SSE frame's open ``payload`` dict, and its answer is the body of
+    # a resolve request — so a dialog that renders four questions and posts four answers
+    # gets both shapes from their producers. The nested ``QuestionItem``/``QuestionOption``
+    # and ``QuestionAnswerItem`` come along with them (the driver inlines nested models),
+    # which is what lets T8.5 render the card without inventing a key.
+    Wire(QuestionPrompt, "response"),
+    Wire(QuestionAnswer, "request"),
     # Threads.
     Wire(threads.ThreadView, "response"),
     Wire(threads.ActiveRunView, "response"),

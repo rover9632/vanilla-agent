@@ -1018,4 +1018,6 @@ def test_default_disabled_names_are_exactly_the_unimplemented_ones() -> None:
     }
     assert disabled_default == set(BUILTIN_TOOL_NAMES) - implemented
     assert implemented.isdisjoint(disabled_default)
-    assert len(disabled_default) == 6, "M8–M10's set, no more and no fewer"
+    # Five, not six: T8.3's `ask_user` left this set in the same change that gave it a
+    # handler, which is the rule above being exercised rather than described.
+    assert len(disabled_default) == 5, "M8–M10's remaining set, no more and no fewer"

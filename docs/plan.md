@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**51 / 82 TODO 完成**（r3.60）。**M0-M7 收官**（T0.1–T7.6，T7.5 ➖ 取消见 §13-D6）。**M8 进行中**：T8.1 ✅（`interrupt` 机制层落地：`InterruptRepo` CAS + `InterruptService` raise/resolve/expire + 开机回收收窄——**有 pending interrupt 的 `awaiting_input` 行保留**，且 boot 先把超时已过的 pending 落 expired）。**T8.2 ✅**（dispatcher 的 ask 分支改为 interrupt 驻留；`GET /interrupts` + `POST /interrupts/{iid}/resolve` 落地，resolve 自此是 `SessionGrantStore` 的唯一写入口；跨重启续跑：resolve 后 rebuild task 并**真重放已批准的那次调用**）。**下一项：T8.3**（`builtin/ask.py` 的 `ask_user` + `type=question` 的 prompt/response 子 schema）。**接线后果（已变）**：default 模式下 `bash`/`http_fetch` 命中 ask 不再终局拒绝，而是**停在该调用上等人答案**（`tool_call` 行留 `pending`、run 行 `awaiting_input`、审批窗默认 1800s）；`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；session 授权现在可被记住，但只记引擎为该 interrupt 写过的那条 `grant_pattern`。**受众边界（§13-D6，T7.6 已落）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；`reason` 只说机制 + `note` + pattern，配置文件名与行号只住 `tool_call.rule_source` 列。
+> 当前进度：**52 / 82 TODO 完成**（r3.61）。**M0-M7 收官**（T0.1–T7.6，T7.5 ➖ 取消见 §13-D6）。**M8 进行中**：T8.1 ✅（`interrupt` 机制层落地：`InterruptRepo` CAS + `InterruptService` raise/resolve/expire + 开机回收收窄——**有 pending interrupt 的 `awaiting_input` 行保留**，且 boot 先把超时已过的 pending 落 expired）。**T8.2 ✅**（dispatcher 的 ask 分支改为 interrupt 驻留；`GET /interrupts` + `POST /interrupts/{iid}/resolve` 落地，resolve 自此是 `SessionGrantStore` 的唯一写入口；跨重启续跑：resolve 后 rebuild task 并**真重放已批准的那次调用**）。**T8.3 ✅**（`ask_user` 落地并随同改动开启：`type=question` 的 prompt/response 进 `hitl/prompts.py`、双侧策略进新 `hitl/questions.py`、`/resolve` 的按-kind 分发进新 `hitl/answers.py`；新增 `ToolSpec.self_bounded` 让等人的截止只由 `interrupt.timeout_at` 给，`ToolContext` 多带 `questions`+`tool_call_id`；人等待时间退还 run 墙钟；跨重启的续跑现在也认领"已 `running` 的 self-bounded 行"）。**下一项：T8.4**（`enter_plan_mode`/`exit_plan_mode` 的 plan 审批 interrupt）。**接线后果（已变）**：default 模式下 `bash`/`http_fetch` 命中 ask 不再终局拒绝，而是**停在该调用上等人答案**（`tool_call` 行留 `pending`、run 行 `awaiting_input`、审批窗默认 1800s）；`read_file`/`list_dir`/`glob`/`grep` 走 read_only 直通不受影响；`ask_user` 同样是 read_only 直通（所以**问题之上不会叠一层审批**），但它的行驻留期间是 `running` 而非 `pending`——等人与其执行是同一件事；session 授权现在可被记住，但只记引擎为该 interrupt 写过的那条 `grant_pattern`，而 question 的答案不记住任何东西（无 scope、无 grant、无 audit）。**受众边界（§13-D6，T7.6 已落）**：用户侧只有 once/session/拒绝，没有 `always` 也不被指向“去改配置”；`reason` 只说机制 + `note` + pattern，配置文件名与行号只住 `tool_call.rule_source` 列。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -578,6 +578,52 @@ class PermissionApprovals:
     # mint/不再补审计；grant 的 pattern 只读行、generation 在世取 run.config_version、
     # 续跑取当前代（§13-D4）；needs_resume 只报告不擅自重建。
 
+# app/hitl/prompts.py 续（T8.3 加 question 这一类的两个形状）
+class QuestionItem(BaseModel):  # QuestionPrompt{questions: 1..4}；QuestionOption{label,description}
+    question: str; header: str | None; options: list[QuestionOption]  # 2..4
+    multi_select: bool; allow_other: bool = True   # Other 是服务端给的逃生门，模型无权关
+class QuestionAnswer(BaseModel):  # QuestionAnswerItem{index, selected, other}
+    answers: list[QuestionAnswerItem]   # 无 scope：问一句不记住任何东西
+# 边界值（1-4 问 / 2-4 选项 / 各字段长度）**住在 app/tools/builtin/ask.py**：那些数字是
+# provider schema 要显示给模型的东西，prompts.py 反向 import 它们（hitl→tools 合法，
+# tools→hitl 被守卫禁），于是行与 schema 只有一份真相；行的上限之和远小于
+# INTERRUPT_JSON_MAX_CHARS（64 KiB 那道墙是抛异常、不是截断）。
+# 与 PermissionAnswer"无自由文本"的刻意分歧：这里的 other 就是用户对自己 agent 说话
+# （与 chat 输入同一身份），回灌时经 wrap_untrusted 中和控制标记 —— 要界、不要禁。
+
+# app/hitl/questions.py —— T8.3 落地：question 这一类的两侧策略
+class QuestionAsks:
+    async def ask(*, ctx, tool_call_id, args) -> QuestionReplies   # run 侧（handler 内）
+    # 同 T8.2 的三分支（无→建行；已终态→采纳；仍 pending→await_open）。差别是等待发生在
+    # tool_call 行已 running 之后——所以 QuestionReplies 带 waited_ms（行的跨度），由
+    # dispatcher 经 ToolResult.metadata 读走、退给 run 墙钟。cancelled 的行不返回值而是
+    # 抛 CancelledError（intent 不是 result，不变量#3）。
+    async def answer(principal, iid, *, response, scope) -> Resolution  # 答案侧
+    # 校验全部读 server 侧那行的 prompt（label 必须是被 offer 过的、单选取一、index 一一
+    # 对应）——与"不接受客户端自带 pattern"是同一条纪律。**不 mint grant、不写 audit**：
+    # §8.9 的身份要求由 interrupt.resolver_user_id 满足，AuditAction 的 approve/deny 专指
+    # 权限结局，为"答了一题"新造 action 会让 T13.7 的审计把偏好读成授权。
+
+# app/hitl/answers.py —— T8.3 落地：一个 /resolve 端点、四类 interrupt 的分发处
+class InterruptAnswers:
+    async def answer(principal, iid, *, response, scope, ip) -> Resolution
+    # 先读行拿 type 再分发（**行决定处理器，不是 payload 的形状决定**）；未落地的类型给
+    # 400 并指名里程碑。多出来的那次按主键读是有意的：type 不可变、settle 才是仲裁。
+    async def list(principal, **fields) -> list[Interrupt]   # 刻意不分 kind：角标数的是等待
+# Resolution 自此住 app/hitl/interrupts.py（机制层）：它描述"一次 resolve 请求做了什么"，
+# 四类共用；permission 独有的两个字段（scope/grant_pattern）对问句就是 None。
+
+# app/tools/builtin/ask.py + ToolSpec/ToolContext 的两处新契约（T8.3）
+class ToolSpec:  self_bounded: bool = False
+    # "handler 自带耐久截止，dispatcher 不套 per-call asyncio.timeout"。只给 HITL 工具，
+    # 且由 test_tools_exec.py 按名字钉住谁可以声明。理由（两个钟赛跑会把 run 行留在
+    # awaiting_input 直到下次开机回收）见 base.py 的字段文档。
+class ToolContext:  questions: object | None; tool_call_id: int | None
+    # questions 与 sandbox 同姿态（tools 层不得 import hitl → 协议 + 运行时形状检查住在
+    # ask.py，先例 _exec.SandboxLike/sandbox_of）；tool_call_id 是 dispatcher 已握着建行
+    # 返回的 row id，交互式工具靠它把 interrupt 挂到这次调用上（续跑读回的键）。
+class ToolFailure: … | "hitl_unavailable"   # 与 sandbox_unavailable 对称：部署事实
+
 # app/permissions/grants.py —— 取代原 DB 规则表（T7.4 落地）
 class SessionGrant:           # frozen: user_id + thread_id + pattern + generation
 class SessionGrantStore:      # (user, thread) → {pattern: 编译后的 ParsedPattern}
@@ -645,7 +691,11 @@ config/                              # 随项目提交，服务只读
 | `message_part` | id, message_id, type(text/tool_call/tool_result/thinking/image/file), body_json, artifact_id | part 化便于回放渲染 |
 | `run` | id, thread_id, user_id, parent_run_id, agent_name, status, model, turn_count, max_turns, started_at, finished_at, error_code, in_tok, out_tok, cache_read_tok, cost_usd, cancel_requested, **config_version**, params_json | `config_version` 让"这轮用的哪套能力"可复现 |
 | `event_log` | id INTEGER PK AUTOINCREMENT(cursor), run_id, thread_id, seq, ts, type, payload_json, source_run_id, visibility(ui/internal) | 真相流；retention 可裁剪 |
-| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**三列都在 DB、无任何端点或事件读**：其中 `rule_source` 是**配置身份**，不进用户可见面（§13-D6）；`permission_effect`/`grant_scope` 若要在 T8.5 的 trace 视图展示，先定 visibility。T8.2 的两处变化：`args_json` 自此写**校验后的 dict**（审批卡摘要之外还要能取到整条调用；模型原文仍在 assistant part）；`grant_scope` 有了生产者（once/session 由审批答案决定），而被批准的调用 `permission_effect` 仍记 `ask`——「谁问的」与「答案值多少」是两个事实、两列。`status` 语义不变：驻留期间就是 `pending`（`started_at` 仍 NULL）。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
+| `tool_call` | id, run_id, call_id, tool_name, namespace, kind, args_json, status, started_at, finished_at, duration_ms, exit_code, artifact_id, permission_effect, **rule_source**(file:line, 非 FK), **grant_scope**(once/session/none), error_message | 审计 + trace；`rule_source` 只作证据，不指回可写规则行。**三列都在 DB、无任何端点或事件读**：其中 `rule_source` 是**配置身份**，不进用户可见面（§13-D6）；`permission_effect`/`grant_scope` 若要在 T8.5 的 trace 视图展示，先定 visibility。T8.2 的两处变化：`args_json` 自此写**校验后的 dict**（审批卡摘要之外还要能取到整条调用；模型原文仍在 assistant part）；`grant_scope` 有了生产者（once/session 由审批答案决定），而被批准的调用 `permission_effect` 仍记 `ask`——「谁问的」与「答案值多少」是两个事实、两列。`status` 语义不变：**permission** 审批驻留期间就是 `pending`（`started_at` 仍 NULL，handler
+一次都没跑）；**T8.3 的 `question` 驻留期间是 `running`**——`ask_user` 的执行就是等人回答，
+所以行已进入 running，退掉人等待时间的是 `finish` 写的 `duration_ms`（= 实测 − 通道报告的
+`waited_ms`）与 `ToolOutcome.waited_ms`，不是状态位。两者都是"这一列记录哪个事实"的同一套
+纪律，不是新增的第三种状态。**status 定稿于 T6.2**：`pending`→`running`→`completed`/`failed`/`denied`/`cancelled`（`started_at` 由 `mark_running` 写，故被拒/未执行的行它是 NULL）；值集与 `app/db/tool_calls.py` 的 `TOOL_CALL_*` 由结构守卫钉成相等 |
 | `interrupt` | id, run_id, tool_call_id, type, prompt_json, status, response_json, created_at, timeout_at, resolved_at, resolver_user_id | 所有 HITL（含权限）统一；**效果不落库**（session grant 在内存）。T8.1 首写者：终态一律 CAS（`response`/`resolver_user_id` 恰属于 `resolved`）；开机回收的 keep 判定读它的 `pending`；status/type 值集由迁移守卫钉成相等。T8.2 起 `tool_call_id` 有生产者（ask 驻留时写入）也是**续跑的读键**：`latest_for_tool_call` 读回已答记录，把「答案在进程死时到达」这件事从内存事实变成行事实 |
 | `artifact` | id, sha256 UQ, kind(tool_output/file/compact_summary), media_type, size, storage(path/blob), path, created_by_run_id | 大输出落盘 + 去重 |
 | `usage` | id, user_id, run_id, thread_id, model, in_tok, out_tok, cache_read_tok, cache_write_tok, cost_usd, tool_calls, created_at | 配额与看板 |
@@ -676,7 +726,7 @@ config/                              # 随项目提交，服务只读
 | POST | `/threads/{id}/steer` | 运行中追加引导，下一个 turn 边界注入 |
 | POST | `/threads/{id}/compact` | 强制压缩上下文 |
 | GET | `/interrupts?status=pending` | 待办审批（前端角标）。T8.2 落地：`{interrupts:[Interrupt], truncated:bool}`，按 `created_at` 倒序、`limit≤200`；`truncated` 是「可能还有」而不是计数——队列会在读的过程中被答掉，给精确总数是假话。**无 `GET /interrupts/{iid}`**（§7 只列这一对；单行读是 SSE 帧之外的第二条得知路径） |
-| POST | `/interrupts/{iid}/resolve` | `{response, scope?: once\|session}` —— T8.2 落地：`response` 按 kind 校验（`permission` ⇒ `PermissionAnswer`，其余 kind 明确 400 指名 T8.3/T8.4/T11.x）；`scope` 与 `response.scope` 都接受但不许互相矛盾，deny 带 scope 是 400；**请求里没有 pattern 字段**（扩权面）。响应 `{interrupt, delivered: waiter\|resumed\|recorded, resume_reason?, resumed_calls}` —— 三者是不同事实，端点报告发生了哪个而不是把它们糊成一个成功 |
+| POST | `/interrupts/{iid}/resolve` | `{response, scope?: once\|session}` —— T8.2 落地：`response` 按 **行上的 kind** 校验（`permission` ⇒ `PermissionAnswer`，`question` ⇒ `QuestionAnswer`（T8.3），其余 kind 明确 400 指名 T8.4/T11.x）——分发住在 `app/hitl/answers.py`，路由本身不含 switch，且是"行决定处理器"而非"payload 形状决定"；`scope` 与 `response.scope` 都接受但不许互相矛盾，deny 带 scope 是 400，**给 question 带 scope 也是 400**（问一句没有"记多久"）；**请求里没有 pattern 字段**（扩权面）。响应 `{interrupt, delivered: waiter\|resumed\|recorded, resume_reason?, resumed_calls}` —— 三者是不同事实，端点报告发生了哪个而不是把它们糊成一个成功 |
 | GET | `/capabilities` | **只读、用户视角**：可调用的 tools/skills/agents（名称+描述+是否需审批）；**不含**配置来源 hash、MCP command/args/env 名、hook matcher、plugin 路径 |
 | GET | `/mcp/status` | **只读、已脱敏**：server 名称、连接状态、工具数、last_error（命令行与环境变量名不外泄） |
 | GET | `/usage/summary` | 当前用户用量与预算余量（**无 `?user_id=` 变体**，因为没有能看别人数据的角色） |
@@ -820,7 +870,7 @@ SSE 细节：
 |---|---|---|---|
 | T8.1 | `hitl/`：`interrupt` 表 + `raise_interrupt`（写库→`INTERRUPT_RAISED`→Future 等待）+ resolve（校验用户、幂等、唤醒）+ timeout→expired。**收窄 T4.5 的回收规则**：开机回收目前把三个 active 态一律落 `failed`（M4 没有 interrupt 表，无法区分"可恢复的等待"与"被抛弃的等待"）；本项起改为 **有 pending interrupt 的 `awaiting_input` 行保留**，其余照旧。**落地**（§4 草图更新）：表首写者 `InterruptRepo`（settle 全 CAS、输家采纳行、`expire_overdue` 为第二处 no-principal 写）+ `InterruptService`（状态位由 service 写、等待方自恢复；raise 两缝 rollback；cancel→shielded `cancelled`）；回收收窄做在 `reclaim_active` 的 SQL 里并返回 `(reclaimed, kept)`，`reclaim_dangling` 先 expire 后 sweep；事件载荷类型化进 gen-ts（expired/cancelled 借 resolved 事件的 `status`） | e2e：ask→resolve→循环恢复；重复 resolve 幂等；超时置 expired；**重启演练**：带 pending interrupt 的行开机后仍可 resolve，无 interrupt 的 `awaiting_input` 行被回收 | ✅ |
 | T8.2 | 权限接入：`ask` → `type=permission` interrupt → once/session/拒绝；**session 授权只能落引擎为该 interrupt 记录的那条 `grant_pattern`（不接受客户端自带 pattern，否则一次点确认就能扩权），generation 取该 run 的 snapshot.version**；拒绝回灌为模型可读的错误（机制名 + 规则 `note` + `grant_pattern` 都可以给——那是“拦的是什么、记住的是什么”的解释；**不给 `rule_source`、不给配置文件名、不给 YAML**——§13-D6，T7.6 已收口引擎句式）；崩溃恢复（pending 重启后仍可 resolve） | e2e + 重启测试（进程重启后同一 interrupt 可 resolve，run 继续）。**落地**：ask 驻留做在 dispatcher（新增 `ApprovalChannel` 协议 + `Approval`；行的 `pending`→`mark_running` 之前 await，三出口 deny/expired/cancel 各自先行落终态行）；问题文本由引擎拥有（`GateDecision.ask: PermissionAsk`，`ask` 与 `effect=="ask"` 由 `__post_init__` 钉成互为充要）；`app/hitl/prompts.py` 定义 `type=permission` 的 prompt/answer 线形状并进 gen-ts，`app/hitl/permission.py` 是 grant 的唯一写入口（pattern 只读行、generation 在世取 `run.config_version`／续跑取当前代）；人等待时间经 `ToolOutcome.waited_ms` 从 run 墙钟里退还；跨重启：`latest_for_tool_call` 读回已答记录 + `RunAssembler.resume` 重建同一 run 行并真重放该调用 | 见 [progress.md](progress.md) §2 T8.2 | ✅ |
-| T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本） | 单测：payload schema、答案回灌格式 | ⬜ |
+| T8.3 | `builtin/ask.py`：`ask_user`（1-4 问、选项、multiSelect、Other 自由文本）+ `type=question` 的 prompt/response 子 schema。**落地**：线形状 `QuestionPrompt`/`QuestionAnswer` 进 `hitl/prompts.py`（边界值住 `builtin/ask.py`，被 prompts 反向 import ⇒ schema 与行一份真相），策略住新 `hitl/questions.py`（run 侧三分支同 T8.2；答案侧全部约束读 server 行上的 prompt；**不 mint grant、不写 audit**），端点分发住新 `hitl/answers.py`（行决定处理器）。三处契约新增：`ToolSpec.self_bounded`（等人的截止由 `interrupt.timeout_at` 给，dispatcher 不套 per-call 超时——避免双钟赛跑把 run 行留在 `awaiting_input`）、`ToolContext.questions`/`tool_call_id`（照 `sandbox` 的结构化接缝先例）、`ToolFailure.hitl_unavailable`。等待的时间经 `ToolResult.metadata.waited_ms` → `ToolOutcome.waited_ms` 退还 run 墙钟（否则 1800s 的等待正好把 `wall_clock_s=1800` 的 run 判死）。**跨重启一起修**：`_resumable_calls` 除 `pending` 外还认领"工具声明 self_bounded 的行已 `running`"的调用（`bash` 由声明排除，重放副作用不可能），`ToolCallRepo.reassert_running` 提供不重写 `started_at` 的 `running`→`running` CAS。**开启**：`ask_user` 在同一次改动里从 `_unimplemented_entry` 翻成默认 enabled（`tools.yaml` 同步），`read_only: true`+kind=`interactive` 保证问题之上不再叠审批 | 单测：payload schema（`test_tools_ask_user.py` 走真 registry 断言派生 schema 与逐字节回灌文本）、答案回灌格式；通道双侧（`test_hitl_questions.py`，29 例）；e2e 含"重启后 running 行被认领且答案送到模型"与 parked 时 cancel（`test_api_hitl_e2e.py`）；守卫同步：roster 11 个、`self_bounded` 名单、mode 矩阵双向镜像、shipped config enabled 集、gen-ts 提交物 | ✅ |
 | T8.4 | `enter_plan_mode`/`exit_plan_mode`：plan 审批 interrupt（含 plan 文本）+ 批准后 mode 切换（会话级，非配置） | e2e：plan→批准→写工具解禁；拒绝→留在 plan | ⬜ |
 | T8.5 | 前端审批 UI：`ApprovalDialog`（工具/目标/diff 摘要/风险 + 规则 `note` + **once / session 两档**（附“本会话将记住 `bash(git *)`”一行，即 `grant_pattern`）+ 取消按钮）、待办角标、重连后恢复 pending。**卡片不含配置身份**：无 `rule_source`、无文件名、无 YAML、无“去改配置”提示，也不提供复制按钮（§13-D6：用户侧只有这三档结局，没有永久档，也没有指向运维面的替代方案） | 手动验证 + vitest（store 状态迁移） | ⬜ |
 | T8.6 | 运行中引导：`/threads/{id}/steer` + loop 在 turn 边界注入 + 前端输入不阻塞 | e2e：长 run 中追加指令被采纳 | ⬜ |

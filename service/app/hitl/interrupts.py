@@ -48,8 +48,9 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -64,6 +65,9 @@ from app.core.errors import ConflictError, NotFoundError
 from app.core.principal import Principal
 from app.db.interrupts import INTERRUPT_PENDING, InterruptRecord, InterruptRepo
 from app.db.runs import RunRepo
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
+    from app.hitl.prompts import PermissionScope
 
 log = logging.getLogger("app.hitl.interrupts")
 
@@ -149,6 +153,59 @@ class Interrupt(BaseModel):
             ),
             resolver_user_id=record.resolver_user_id,
         )
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """What one resolve request did — the report every interrupt kind returns.
+
+    Living here rather than in :mod:`app.hitl.permission` is a T8.3 move, not a tidy-up:
+    the §7 endpoint serves four kinds with one response body, so the object describing
+    "the answer landed, and here is what happened to the run" cannot belong to one kind's
+    policy module without the next kind importing a permission concept it does not have
+    (a question's answer has no scope and mints no grant — both fields are simply ``None``,
+    which is the truth rather than a stretch).
+
+    ``needs_resume`` is the restart case told honestly: the answer is durable and no task
+    in this process is parked on it, so the run only continues if someone rebuilds it
+    (:meth:`app.agent.assembly.RunAssembler.resume`). It is a *report*, not a promise —
+    the caller decides whether to ask for that, and a resume a concurrency guard refuses
+    is reported rather than hidden.
+    """
+
+    interrupt: Interrupt
+    run_id: str
+    #: The run's thread, or ``None`` when the run row could not be read (deleted between
+    #: the ask and the answer). The answer still lands — §6: the row is a record — but
+    #: then there is no thread to scope an effect to, and this is where that shows up.
+    thread_id: str | None
+    #: What the answer was worth: ``once``/``session`` for an approval, ``None`` for a
+    #: refusal and for every non-permission kind. Not the ``tool_call.grant_scope``
+    #: vocabulary, which also carries a ``none`` value for a call never approved at all.
+    scope: PermissionScope | None
+    #: Whether a future in this process was woken — the live path. ``False`` plus a
+    #: durable answer is the restart path (:attr:`needs_resume`).
+    woke_waiter: bool
+    needs_resume: bool
+    #: The pattern a ``session`` answer was remembered under. Never client-supplied, and
+    #: always ``None`` for a kind that remembers nothing.
+    grant_pattern: str | None = None
+
+
+def waited_ms_of(created_at: datetime, resolved_at: datetime | None) -> int:
+    """How long a wait actually held a run, from the row's own stamps.
+
+    Read from the record rather than from a monotonic clock because the row is the one
+    thing that survives a restart: a resumed run adopting an answer gets the *whole*
+    human span credited back to its wall-clock budget, including the part that elapsed
+    while no process existed. Both HITL channels need this (T8.2's approval, T8.3's
+    question), which is why it lives beside the mechanism instead of in either policy
+    module. A negative span (a clock moving backwards) yields ``0`` — time this layer
+    cannot account for must never be *added* to a run's budget.
+    """
+    if resolved_at is None:
+        return 0
+    return max(0, int((resolved_at - created_at).total_seconds() * 1000))
 
 
 class InterruptService:
@@ -506,4 +563,6 @@ __all__ = [
     "Interrupt",
     "InterruptService",
     "InterruptStatus",
+    "Resolution",
+    "waited_ms_of",
 ]
