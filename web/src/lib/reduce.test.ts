@@ -11,10 +11,13 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   emptyChat,
   isActiveStatus,
+  isRunWaiting,
   reduce,
   reduceAll,
   runText,
   runs,
+  waitingInterrupts,
+  waitingKind,
 } from "@/lib/reduce";
 import type { ChatUiState } from "@/lib/reduce";
 import { makeEvent, resetClocks } from "@/lib/testing";
@@ -573,5 +576,146 @@ describe("several runs on one thread stream", () => {
     });
     const state = fold(shared, other, shared);
     expect(runs(state).map(runText)).toEqual(["A", "B"]);
+  });
+});
+
+describe("folding a HITL wait (T8.5)", () => {
+  // The frames are folded, not rendered: the card's *content* comes from the queue read
+  // (`GET /interrupts`), because boot expires pending rows without writing any event at all
+  // (T8.1). What the stream has to answer is "is this run parked, and on what kind".
+  it("marks a run as parked on an approval and stops counting the frame as ignored", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({ type: "message.started", payload: { turn: 1 } }),
+      makeEvent({
+        type: "interrupt.raised",
+        payload: {
+          interrupt_id: "int-1",
+          type: "permission",
+          prompt: { tool: "bash" },
+        },
+      }),
+    );
+    const run = runs(state)[0];
+    expect(isRunWaiting(run)).toBe(true);
+    expect(waitingInterrupts(run).map((entry) => entry.type)).toEqual([
+      "permission",
+    ]);
+    expect(run.ignored["interrupt.raised"]).toBeUndefined();
+  });
+
+  it("closes the wait on resolved, expired or cancelled — all three borrow the same frame", () => {
+    for (const status of ["resolved", "expired", "cancelled"] as const) {
+      const state = fold(
+        makeEvent({
+          type: "interrupt.raised",
+          payload: { interrupt_id: "int-1", type: "question", prompt: {} },
+        }),
+        makeEvent({
+          type: "interrupt.resolved",
+          payload: { interrupt_id: "int-1", status, response: null },
+        }),
+      );
+      const run = runs(state)[0];
+      expect(run.interrupts["int-1"]).toEqual({
+        id: "int-1",
+        type: "question",
+        status,
+      });
+      expect(isRunWaiting(run)).toBe(false);
+    }
+  });
+
+  it("keeps a resolved frame whose raised half was above the resume cursor", () => {
+    // A stream joined mid-run (`?after=` past the raised frame) still learns the wait ended.
+    // The kind is genuinely unknown, and the fold says so rather than defaulting one.
+    const state = fold(
+      makeEvent({
+        type: "interrupt.resolved",
+        payload: { interrupt_id: "int-9", status: "expired", response: null },
+      }),
+    );
+    expect(runs(state)[0].interrupts["int-9"]).toEqual({
+      id: "int-9",
+      type: null,
+      status: "expired",
+    });
+  });
+
+  it("treats an unmodelled status as the ending the frame's own name states", () => {
+    const state = fold(
+      makeEvent({
+        type: "interrupt.raised",
+        payload: { interrupt_id: "int-1", type: "plan_approval", prompt: {} },
+      }),
+      makeEvent({
+        type: "interrupt.resolved",
+        payload: { interrupt_id: "int-1", status: "void", response: null },
+      }),
+    );
+    expect(runs(state)[0].interrupts["int-1"].status).toBe("resolved");
+    expect(isRunWaiting(runs(state)[0])).toBe(false);
+  });
+
+  it("ignores a frame with no interrupt id instead of inventing a key", () => {
+    const state = fold(
+      makeEvent({ type: "message.started", payload: { turn: 1 } }),
+      makeEvent({ type: "interrupt.raised", payload: { type: "permission" } }),
+    );
+    expect(waitingInterrupts(runs(state)[0])).toEqual([]);
+  });
+
+  it("names the kind the panel is waiting on, across runs, first parked wins", () => {
+    const state = fold(
+      makeEvent({
+        runId: "run-a",
+        type: "interrupt.raised",
+        payload: { interrupt_id: "int-1", type: "question", prompt: {} },
+      }),
+      makeEvent({
+        runId: "run-b",
+        type: "interrupt.raised",
+        payload: { interrupt_id: "int-2", type: "plan_approval", prompt: {} },
+      }),
+    );
+    expect(waitingKind(runs(state))).toBe("question");
+  });
+
+  it("is replay-idempotent: a re-sent raised frame leaves one entry", () => {
+    const raised = makeEvent({
+      type: "interrupt.raised",
+      payload: { interrupt_id: "int-1", type: "permission", prompt: {} },
+      seq: 5,
+      cursor: 5,
+    });
+    const state = fold(
+      makeEvent({
+        type: "run.started",
+        payload: { model: "gpt-x" },
+        seq: 1,
+        cursor: 1,
+      }),
+      raised,
+      raised,
+    );
+    expect(Object.keys(runs(state)[0].interrupts)).toEqual(["int-1"]);
+  });
+
+  it("leaves a parked wait open at the terminal frame (the run ended, the row may not have)", () => {
+    // T8.3's documented zombie: a call that settled by another route can leave its wait
+    // pending. The fold keeps it — the card then says "this run has already ended", which is
+    // a truer sentence than silently clearing a wait the queue still lists.
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({
+        type: "interrupt.raised",
+        payload: { interrupt_id: "int-1", type: "permission", prompt: {} },
+      }),
+      makeEvent({ type: "run.cancelled", payload: { status: "cancelled" } }),
+    );
+    const run = runs(state)[0];
+    expect(run.terminal?.status).toBe("cancelled");
+    expect(isRunWaiting(run)).toBe(true);
+    expect(waitingKind([run])).toBe("permission");
   });
 });

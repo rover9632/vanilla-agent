@@ -37,6 +37,7 @@
 import type {
   Event,
   EventType,
+  Interrupt,
   RunView,
   ToolArgsDeltaPayload,
   ToolCallOutcomePayload,
@@ -136,6 +137,18 @@ export interface TerminalUi {
   notes: string[];
 }
 
+/** One HITL wait, as the stream announced it (T8.5). The *content* of the wait is not
+ *  here on purpose: `interrupt.raised` carries the prompt, but the card renders the row
+ *  from `GET /interrupts`, because a queue read is the only source that also learns about
+ *  a wait this stream never announced (boot expires pending rows silently — T8.1). */
+export interface InterruptUi {
+  id: string;
+  /** `null` for a `resolved` frame that arrived without its `raised` (a stream joined
+   *  mid-run): the ending is still worth folding, and the kind is simply unknown. */
+  type: Interrupt["type"] | null;
+  status: "pending" | "resolved" | "expired" | "cancelled";
+}
+
 export interface RunUi {
   runId: string;
   status: KnownRunStatus;
@@ -155,6 +168,9 @@ export interface RunUi {
   error: { code: string; message: string } | null;
   /** `run.started.repair`: notes about the history this run was built from (§4). */
   notes: string[];
+  /** Waits this run announced, by interrupt id. Drives "the run is waiting on you" and the
+   *  queue re-read; never the badge count, and never the card's content. */
+  interrupts: Record<string, InterruptUi>;
   /** Event types this build knows but does not model (M6+ tool/permission/hook
    *  vocabulary). Counted, never dropped silently, so a later milestone can see what
    *  an old client would have ignored. */
@@ -250,6 +266,32 @@ function outcomePayload(
   };
 }
 
+/**
+ * The interrupt kind and ending, narrowed rather than trusted.
+ *
+ * Both mirror a closed vocabulary the server also enforces (`hitl/prompts.py::INTERRUPT_TYPES`
+ * and `InterruptService`'s three terminal states), and the `interrupt.*` payloads are typed
+ * models on the wire (`InterruptRaisedPayload` / `InterruptResolvedPayload`) — so a rename
+ * there is a `make gen-ts` diff, while these two guards are what stops a foreign value from
+ * becoming a card state here.
+ */
+function asInterruptType(payload: Payload): Interrupt["type"] | null {
+  const value = payload["type"];
+  return value === "permission" ||
+    value === "question" ||
+    value === "plan_approval" ||
+    value === "elicitation"
+    ? value
+    : null;
+}
+
+function asInterruptStatus(payload: Payload): InterruptUi["status"] | null {
+  const value = payload["status"];
+  return value === "resolved" || value === "expired" || value === "cancelled"
+    ? value
+    : null;
+}
+
 /** The four terminal statuses, narrowed from a string rather than trusted. */
 function asCallStatus(
   payload: Payload,
@@ -326,6 +368,7 @@ function newRun(event: Event): RunUi {
     terminal: null,
     error: null,
     notes: [],
+    interrupts: {},
     ignored: {},
   };
 }
@@ -530,6 +573,47 @@ function applyToRun(run: RunUi, event: Event): RunUi {
         })),
       };
     }
+    case "interrupt.raised":
+    case "interrupt.resolved": {
+      // Both frames are addressed by `interrupt_id`, and both are folded — not rendered:
+      // the card's content comes from the queue read, and this map is only "is this run
+      // parked, and on what". A frame without an id is nothing the fold can act on, so it
+      // leaves the run untouched rather than inventing a key (the row is durable either
+      // way, and the next queue read will show it).
+      const id = asString(payload, "interrupt_id");
+      if (id === null) return base;
+      if (event.type === "interrupt.raised") {
+        return {
+          ...base,
+          interrupts: {
+            ...base.interrupts,
+            [id]: {
+              id,
+              type: asInterruptType(payload),
+              // `raised` means pending; there is no other reading, and the server writes
+              // the frame only for a row it just created in that state.
+              status: "pending",
+            },
+          },
+        };
+      }
+      const status = asInterruptStatus(payload);
+      const known = base.interrupts[id];
+      return {
+        ...base,
+        interrupts: {
+          ...base.interrupts,
+          [id]: {
+            id,
+            type: known?.type ?? null,
+            // A `resolved` frame whose status this build cannot name still ends the wait:
+            // "not pending" is the fact the panel needs, and `resolved` is the frame's own
+            // name for it (T8.1: expiry and cancellation borrow this event's `status`).
+            status: status ?? "resolved",
+          },
+        },
+      };
+    }
     case "usage": {
       return {
         ...base,
@@ -684,4 +768,29 @@ export function runText(run: RunUi): string {
  *  not closing the run, so "is it over" is a question about the run, not the socket). */
 export function isRunOver(run: RunUi): boolean {
   return run.terminal !== null;
+}
+
+/** The waits this run announced that its stream has not seen end. */
+export function waitingInterrupts(run: RunUi): InterruptUi[] {
+  return Object.values(run.interrupts).filter(
+    (entry) => entry.status === "pending",
+  );
+}
+
+/** True while this run is parked on a human. `run.status` is not the source: §7 keeps
+ *  `run.status` frames internal (only `run.started` and the terminal frame reach the UI
+ *  stream), so `awaiting_input` is often exactly the status a live panel cannot see. */
+export function isRunWaiting(run: RunUi): boolean {
+  return waitingInterrupts(run).length > 0;
+}
+
+/** Whose turn it is, across every run on screen: what the composer says instead of a
+ *  spinner. `null` means nothing in this fold is parked. */
+export function waitingKind(runs: RunUi[]): InterruptUi["type"] | null {
+  for (const run of runs) {
+    for (const wait of waitingInterrupts(run)) {
+      return wait.type;
+    }
+  }
+  return null;
 }

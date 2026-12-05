@@ -26,9 +26,11 @@ import { useRouter } from "next/navigation";
 
 import { CapabilitiesPanel } from "@/components/CapabilitiesPanel";
 import { useActiveThread } from "@/lib/activeThread";
+import { badge, waitingRunIds } from "@/lib/interrupts";
 import { formatRelative } from "@/lib/time";
 import { threadLabel } from "@/lib/titles";
 import { useCapabilities } from "@/lib/useCapabilities";
+import { useInterrupts } from "@/lib/useInterrupts";
 import { useSession } from "@/lib/useSession";
 import { useThreads } from "@/lib/useThreads";
 
@@ -42,6 +44,12 @@ export function Sidebar() {
   const { state, user, signOut } = useSession();
   const threads = useThreads(state === "authenticated");
   const caps = useCapabilities(state === "authenticated");
+  // The pending-wait badge (T8.5). Counted from the queue *read*, never from the stream:
+  // boot expires pending rows without writing a frame (T8.1), so an event-derived number can
+  // be wrong forever and look authoritative while it is.
+  const interrupts = useInterrupts(state === "authenticated");
+  const waiting = badge(interrupts.state);
+  const parked = waitingRunIds(interrupts.state);
   const authenticated = state === "authenticated";
   const close = () => setOpen(false);
 
@@ -62,7 +70,7 @@ export function Sidebar() {
         aria-label="open thread list"
         className="fixed left-2 top-2 z-50 rounded-md border border-stone-300 bg-white px-2 py-1 text-xs text-stone-700 shadow-sm md:hidden"
       >
-        ☰ threads
+        ☰ threads{waiting.count > 0 ? ` · ${waiting.count}` : ""}
       </button>
       {open ? (
         <div
@@ -76,8 +84,19 @@ export function Sidebar() {
           open ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="flex items-center justify-between px-3 py-3">
-          <span className="text-sm font-semibold">vanilla-agent</span>
+        <div className="flex items-center justify-between gap-2 px-3 py-3">
+          <span className="flex items-center gap-2 text-sm font-semibold">
+            vanilla-agent
+            {waiting.count > 0 ? (
+              // "N waiting" is the whole point of the chip: a run is parked and will sit
+              // there until its deadline. `truncated` is the server's "this page was full", so
+              // a full one prints `N+` instead of a number nobody promised is the total.
+              <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white">
+                {waiting.count}
+                {waiting.truncated ? "+" : ""} waiting
+              </span>
+            ) : null}
+          </span>
           <Link
             href="/chat/new"
             onClick={close}
@@ -122,6 +141,12 @@ export function Sidebar() {
             <ul className="flex flex-col gap-0.5">
               {threads.threads.map((thread) => {
                 const active = thread.id === activeThreadId;
+                // Which thread a wait belongs to is answerable here without a new endpoint:
+                // §7's `ThreadView.last_run_id` is the parked run (one active run per thread),
+                // and the queue rows carry their `run_id`. A thread whose run moved on simply
+                // stops matching, and the header chip still counts it.
+                const parkedHere =
+                  thread.last_run_id !== null && parked.has(thread.last_run_id);
                 return (
                   <li key={thread.id}>
                     <Link
@@ -134,8 +159,19 @@ export function Sidebar() {
                           : "block w-full rounded-md px-2 py-1.5 text-left hover:bg-stone-200/60"
                       }
                     >
-                      <span className="block truncate text-[13px] text-stone-800">
-                        {threadLabel(thread.id, thread.title)}
+                      <span className="flex items-baseline gap-1.5">
+                        <span className="min-w-0 flex-1 truncate text-[13px] text-stone-800">
+                          {threadLabel(thread.id, thread.title)}
+                        </span>
+                        {parkedHere ? (
+                          <span
+                            aria-label="waiting for an answer"
+                            title="waiting for an answer"
+                            className="shrink-0 self-center rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-white"
+                          >
+                            ⚐
+                          </span>
+                        ) : null}
                       </span>
                       <span className="block truncate text-[11px] text-stone-500">
                         {formatRelative(thread.updated_at)} · {thread.model}

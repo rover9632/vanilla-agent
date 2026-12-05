@@ -26,11 +26,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
+import { ApprovalTray } from "@/components/ApprovalCard";
 import { MessageRow } from "@/components/MessageRow";
 import { setActiveThread } from "@/lib/activeThread";
+import {
+  hiddenCount,
+  knownRunIds,
+  outcomesFor,
+  pendingFor,
+  type PendingCard,
+} from "@/lib/interrupts";
+import { isRunOver } from "@/lib/reduce";
 import { buildTranscript } from "@/lib/transcript";
 import { useChat } from "@/lib/useChat";
+import { useInterrupts } from "@/lib/useInterrupts";
 import { useSession } from "@/lib/useSession";
+import type { ResolveBody } from "@/types/generated/api";
 
 export function ChatPanel({ threadId }: { threadId: string | null }) {
   const router = useRouter();
@@ -68,6 +79,55 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
     () => buildTranscript(chat.messages, chat.liveRuns),
     [chat.messages, chat.liveRuns],
   );
+
+  // The waits this thread owns (T8.5). Two reads of the same queue exist by design — the
+  // sidebar's badge and this tray each hold a `useInterrupts`, the same one-hook-per-consumer
+  // stance T5.5 accepted for `useSession` rather than introducing a provider — and each
+  // re-reads on `INTERRUPTS_CHANGED_EVENT`, which `useChat` fires when a stream carries an
+  // `interrupt.*` frame.
+  //
+  // Which rows belong *here* is a set-membership test on run ids, not a guess: §7's queue
+  // read is user-scoped with no thread filter, and a run belongs to exactly one thread.
+  const interrupts = useInterrupts(state === "authenticated");
+  const runIds = useMemo(
+    () =>
+      knownRunIds(
+        chat.messages,
+        chat.liveRuns,
+        chat.thread?.active_run?.id ?? null,
+      ),
+    [chat.liveRuns, chat.messages, chat.thread],
+  );
+  const cards = useMemo(
+    () => pendingFor(interrupts.state, runIds),
+    [interrupts.state, runIds],
+  );
+  const hidden = hiddenCount(interrupts.state, runIds);
+  const outcomes = outcomesFor(interrupts.state, runIds);
+  // A run whose terminal frame landed: its wait can still be answered (the row outlives the
+  // run — T8.3's documented zombie), and the card has to say that nothing will continue.
+  const endedRuns = useMemo(
+    () =>
+      new Set(
+        chat.liveRuns.filter((run) => isRunOver(run)).map((run) => run.runId),
+      ),
+    [chat.liveRuns],
+  );
+
+  const answer = (
+    card: PendingCard,
+    body: ResolveBody,
+    token: string,
+  ): void => {
+    void interrupts.answer(card.interrupt, body, token).then((response) => {
+      // `resumed` is the cross-restart case (T8.2): the run was rebuilt server-side, so
+      // this tab's fold and history are behind it. Re-reading is what the terminal-frame
+      // refetch would have done had we been watching.
+      if (response !== null && response.delivered === "resumed") {
+        void chat.retry();
+      }
+    });
+  };
 
   // Auto-scroll to the newest content. `rows` changes on every streamed delta (the
   // last bubble's text grows) and on every persisted row, so following it is what
@@ -183,6 +243,25 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
           )}
         </div>
       </div>
+
+      {/* The tray is *outside* the scroller on purpose: a wait that scrolls away with the
+          transcript is a wait nobody answers, and its run is parked until it expires. */}
+      <ApprovalTray
+        cards={cards}
+        hiddenCount={hidden}
+        onRestoreAll={interrupts.restoreAll}
+        outcomes={outcomes}
+        onAcknowledge={interrupts.acknowledge}
+        queueError={interrupts.state.error}
+        onRetry={interrupts.refresh}
+        sending={interrupts.state.sending}
+        errors={interrupts.state.errors}
+        now={interrupts.now}
+        runs={chat.liveRuns}
+        endedRuns={endedRuns}
+        onAnswer={answer}
+        onDismiss={interrupts.dismiss}
+      />
 
       <div className="mx-auto w-full max-w-3xl">
         <Composer

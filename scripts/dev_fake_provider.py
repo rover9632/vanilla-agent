@@ -22,6 +22,7 @@ Invocation (kept in one string so ``--help`` and the docstring cannot disagree):
 
     cd service && uv run python ../scripts/dev_fake_provider.py [--port 8000]
         [--data-dir DIR] [--answer TEXT] [--chunk-delay-s S] [--secure-cookie]
+        [--interrupt-demo approval|question|plan]
 
 Pair it with the frontend via `make dev` (it starts both processes), or run this on :8000
 and `npm --prefix web run dev` on :3000 — the Next rewrite in `web/next.config.ts` targets
@@ -81,6 +82,63 @@ DEMO_CONTENT = (
     "the SSE frame all agreed.\n"
 )
 
+#: The first call of each demo mode, as ``(tool, arguments)``.
+#:
+#: ``approval`` is the one call the default permission mode parks: ``bash`` is an ``exec``
+#: tool, so the dispatcher raises a ``type=permission`` interrupt and the run sits in
+#: ``awaiting_input`` until someone answers — which is the whole T8.5 surface, reachable from
+#: a browser without a provider key, a sandbox, or a rule change. With ``SANDBOX_MODE=off`` the
+#: call answers ``sandbox_unavailable`` *after* the approval, which is the correct outcome to
+#: watch: the approval was real, and the refusal is the next card.
+#:
+#: ``question`` parks on ``ask_user`` instead (one row per call, 1-4 questions, free text), and
+#: ``plan`` on ``exit_plan_mode``, whose answer is a permission-mode switch rather than a grant
+#: — create that thread with ``{"permission_mode": "plan"}`` or the tool replies that there is
+#: no plan to leave.
+DEMO_INTERRUPTS: dict[str, tuple[str, dict[str, Any]]] = {
+    "approval": ("bash", {"command": "git status --short"}),
+    "question": (
+        "ask_user",
+        {
+            "questions": [
+                {
+                    "question": "which branch should this land on?",
+                    "header": "branch",
+                    "options": [
+                        {"label": "main", "description": "ship it directly"},
+                        {
+                            "label": "a release branch",
+                            "description": "name it in the box",
+                        },
+                    ],
+                    "multi_select": False,
+                },
+                {
+                    "question": "what should the change cover?",
+                    "options": [
+                        {"label": "the reducer only"},
+                        {"label": "reducer + tests"},
+                        {"label": "everything in the plan"},
+                    ],
+                    "multi_select": True,
+                },
+            ]
+        },
+    ),
+    "plan": (
+        "exit_plan_mode",
+        {
+            "plan": (
+                "## plan\n\n"
+                "1. fold `interrupt.raised` / `interrupt.resolved` in the reducer\n"
+                "2. dock the tray above the composer\n"
+                "3. count the badge from the queue read, not the frames\n\n"
+                "Verified by `make web-check` and one manual approval round trip."
+            )
+        },
+    ),
+}
+
 
 class Typing(ScriptedModelClient):
     """A client that answers *every* request with the same chunked reply.
@@ -100,6 +158,10 @@ class Typing(ScriptedModelClient):
     also the honest way to see the difference between the two refusal shapes: with
     ``SANDBOX_MODE=off`` a ``bash`` demo would answer ``sandbox_unavailable``, so this
     script picks a host-side tool and always produces a *success*.
+
+    ``interrupt_demo`` replaces that first call with one the run cannot finish on its own
+    (T8.5's tray): the parked card, the ``awaiting_input`` run and the answer round trip are
+    the point, and a ``sandbox_unavailable`` *after* an approval is the right thing to watch.
     """
 
     def __init__(
@@ -108,6 +170,7 @@ class Typing(ScriptedModelClient):
         chunk_delay_s: float,
         *,
         tool_demo: bool = True,
+        interrupt_demo: str | None = None,
         data_dir: Path | None = None,
     ) -> None:
         super().__init__(delay_s=chunk_delay_s)
@@ -117,11 +180,13 @@ class Typing(ScriptedModelClient):
         # disagree with the persisted row.
         self._chunks = re.findall(r"\S+\s*", answer) or [answer]
         self._tool_demo = tool_demo
+        self._interrupt_demo = interrupt_demo
         self._data_dir = data_dir
         self._awaiting_result = False
+        self._missing: set[str] = set()
 
     async def stream(self, req: ModelRequest) -> Any:
-        if self._tool_demo and not self._awaiting_result and self._can_call(req):
+        if self._demo_tool(req) is not None and not self._awaiting_result:
             self._awaiting_result = True
             self.queue(ScriptedTurn(self._call_events(req)))
             return await super().stream(req)
@@ -138,23 +203,51 @@ class Typing(ScriptedModelClient):
         self.queue(ScriptedTurn(tuple(events)))
         return await super().stream(req)
 
-    def _can_call(self, req: ModelRequest) -> bool:
-        """Only ask for a tool the request actually offered.
+    def _demo_tool(self, req: ModelRequest) -> str | None:
+        """The tool this run should call first, or ``None`` to just answer.
 
-        ``tools.yaml`` decides that, so a deployment that switched ``read_file`` off sees
-        the plain text reply rather than a card that fails with ``disabled_tool`` — the
-        dev server should demonstrate the wired path, not invent a configuration error.
+        Only a tool the request actually offered: ``tools.yaml`` decides the catalog, so a
+        deployment that switched ``read_file`` off sees the plain text reply rather than a card
+        that fails with ``disabled_tool``. The dev server should demonstrate the wired path, not
+        invent a configuration error. Which wait the chosen tool then parks on is the
+        permissions snapshot's and the thread's own business — ``plan`` needs a thread created
+        in plan mode, and an ask rule has to say ``ask`` about ``bash`` for ``approval`` to
+        raise; both are visible in the card if they hold and silently absent if they do not.
         """
-        return any(tool.name == "read_file" for tool in req.tools)
+        wanted = (
+            DEMO_INTERRUPTS[self._interrupt_demo][0]
+            if self._interrupt_demo is not None
+            else "read_file"
+        )
+        if self._interrupt_demo is not None and not self._tool_demo:
+            return None
+        offered = any(tool.name == wanted for tool in req.tools)
+        if not offered:
+            # Not a configuration error to hide: say which knob is off, once per tool rather
+            # than once per provider request (the reply it replaces is the same every time).
+            if wanted not in self._missing:
+                self._missing.add(wanted)
+                print(
+                    f"dev_fake_provider: {wanted} is not in this snapshot's catalog "
+                    "(config/tools.yaml), answering instead",
+                    flush=True,
+                )
+            return None
+        return wanted
 
     def _call_events(self, req: ModelRequest) -> tuple[Any, ...]:
         self._seed_workspace()
-        arguments = json.dumps({"path": DEMO_PATH})
+        tool, payload = (
+            DEMO_INTERRUPTS[self._interrupt_demo]
+            if self._interrupt_demo is not None
+            else ("read_file", {"path": DEMO_PATH})
+        )
+        arguments = json.dumps(payload)
         # Arguments in two fragments, deliberately: one fragment would exercise the easy
         # path and never show what ``tool_call.args_delta`` is for.
         half = len(arguments) // 2
         return (
-            ToolCallDelta(index=0, call_id="call_dev_1", name="read_file"),
+            ToolCallDelta(index=0, call_id="call_dev_1", name=tool),
             ToolCallDelta(index=0, arguments_delta=arguments[:half]),
             ToolCallDelta(index=0, arguments_delta=arguments[half:]),
             UsageDelta(input_tokens=len(req.messages), output_tokens=1),
@@ -260,6 +353,15 @@ def main(argv: list[str] | None = None) -> int:
         help="answer directly instead of making one read_file call first (T6.8's card)",
     )
     parser.add_argument(
+        "--interrupt-demo",
+        choices=sorted(DEMO_INTERRUPTS),
+        default=None,
+        help="park the first call of each run on a human instead of reading a file: "
+        "`approval` (bash → a permission card), `question` (ask_user → a question card), "
+        "`plan` (exit_plan_mode → a plan card; create the thread with "
+        '"permission_mode": "plan"). The T8.5 tray and badge are what this is for.',
+    )
+    parser.add_argument(
         "--secure-cookie",
         action="store_true",
         help="mark the session cookie Secure (only correct behind https)",
@@ -274,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
             args.answer,
             args.chunk_delay_s,
             tool_demo=not args.no_tool_demo,
+            interrupt_demo=args.interrupt_demo,
             data_dir=env.data_dir,
         )
 
@@ -283,7 +386,15 @@ def main(argv: list[str] | None = None) -> int:
         f"  data dir   {env.data_dir}\n"
         f"  listening  http://{args.host}:{args.port}  (API prefix /api/v1)\n"
         "  frontend   http://127.0.0.1:3000  (next dev, proxies /api/v1 here)\n"
-        f"  tools      {'first turn calls read_file (T6.8 card); --no-tool-demo to stop' if not args.no_tool_demo else 'off (--no-tool-demo)'}"
+        "  tools      "
+        + (
+            f"first turn calls {DEMO_INTERRUPTS[args.interrupt_demo][0]} "
+            "(parks on an approval — answer it in the tray)"
+            if args.interrupt_demo is not None and not args.no_tool_demo
+            else "first turn calls read_file (T6.8 card); --no-tool-demo to stop"
+            if not args.no_tool_demo
+            else "off (--no-tool-demo)"
+        ),
         f"\n  sandbox    SANDBOX_MODE={env.sandbox_mode}"
         + (
             "  ← glob/grep/bash will answer 'no sandbox is wired'"

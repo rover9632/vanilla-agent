@@ -17,9 +17,11 @@ import {
   getMe,
   getThread,
   listMessages,
+  listInterrupts,
   login,
   postMessage,
   requestJson,
+  resolveInterrupt,
   newClientMsgId,
   withQuery,
 } from "@/lib/api";
@@ -321,5 +323,53 @@ describe("newClientMsgId", () => {
     const id = newClientMsgId();
     expect(typeof id).toBe("string");
     expect(id.length).toBeGreaterThan(0);
+  });
+});
+
+describe("the /interrupts pair (T8.5)", () => {
+  it("reads the pending queue with the status filter the badge needs", async () => {
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({ interrupts: [], truncated: false }),
+    ]);
+    await listInterrupts({ status: "pending" }, { fetchImpl });
+    expect(urls).toEqual([`${API_PREFIX}/interrupts?status=pending`]);
+  });
+
+  it("omits an unset filter instead of sending an empty one", async () => {
+    // `?status=` is a 422 server-side (`Literal[...] | None`), where an absent key means
+    // "every status" — the same rule `withQuery` exists for.
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({ interrupts: [], truncated: false }),
+    ]);
+    await listInterrupts(undefined, { fetchImpl });
+    expect(urls).toEqual([`${API_PREFIX}/interrupts`]);
+  });
+
+  it("posts an answer as §7's body, with the CSRF header", async () => {
+    vi.stubGlobal("document", {
+      cookie: `${CSRF_HEADER_NAME.toLowerCase()}=nope; vanilla_csrf=tok123`,
+    });
+    const { fetchImpl, urls, inits } = fakeFetch([
+      fakeJsonResponse({
+        interrupt: {},
+        delivered: "waiter",
+        resume_reason: null,
+        resumed_calls: 0,
+      }),
+    ]);
+    await resolveInterrupt(
+      "int/1",
+      { response: { decision: "allow" }, scope: "session" },
+      { fetchImpl },
+    );
+    // The id is a path segment, so it is encoded: an id containing `/` must not address a
+    // different route.
+    expect(urls).toEqual([`${API_PREFIX}/interrupts/int%2F1/resolve`]);
+    expect(inits[0]?.method).toBe("POST");
+    expect(inits[0]?.headers).toMatchObject({ [CSRF_HEADER_NAME]: "tok123" });
+    expect(JSON.parse(String(inits[0]?.body))).toEqual({
+      response: { decision: "allow" },
+      scope: "session",
+    });
   });
 });

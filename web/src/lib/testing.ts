@@ -13,19 +13,24 @@ import type { BubbleUi, RunUi, ToolCallUi } from "@/lib/reduce";
 import type {
   Event,
   EventType,
+  Interrupt,
+  InterruptPage,
   MessagePartView,
   MessageView,
+  ResolveResponse,
 } from "@/types/generated/api";
 
 let seqClock = 0;
 let cursorClock = 0;
 let messageClock = 0;
+let interruptClock = 0;
 
 /** Reset the id clocks so one test cannot inherit another's numbering. */
 export function resetClocks(): void {
   seqClock = 0;
   cursorClock = 0;
   messageClock = 0;
+  interruptClock = 0;
 }
 
 export interface EventInit {
@@ -253,7 +258,80 @@ export function makeRunUi(init: Partial<RunUi> = {}): RunUi {
     terminal: null,
     error: null,
     notes: [],
+    interrupts: {},
     ignored: {},
     ...init,
+  };
+}
+
+// — HITL rows ————————————————————————————————————————————————————————————————————
+
+export interface InterruptInit {
+  id?: string;
+  runId?: string;
+  type?: Interrupt["type"];
+  /** The row's own `prompt_json` shape (`hitl/prompts.py`), un-narrowed on purpose: the
+   *  point of most of these fixtures is what a *bad* prompt does to the card. */
+  prompt?: Record<string, unknown>;
+  status?: Interrupt["status"];
+  response?: Record<string, unknown> | null;
+  toolCallId?: number | null;
+  /** Minutes from the epoch, so a fixture's ordering is written down rather than implied
+   *  by a clock the test does not control. */
+  ageMin?: number;
+  timeoutMin?: number;
+}
+
+/**
+ * One `interrupt` row as `GET /interrupts` sends it.
+ *
+ * `created_at` / `timeout_at` are explicit minutes because every interesting assertion here
+ * is about a *deadline*: "overdue drops the row", "the countdown says 4m 12s", "the oldest
+ * wait is on top". A fixture built from `Date.now()` would make each of those a race.
+ */
+export function makeInterrupt(init: InterruptInit = {}): Interrupt {
+  interruptClock += 1;
+  const created = (init.ageMin ?? interruptClock) * 60_000;
+  const timeout = init.timeoutMin ?? created / 60_000 + 30;
+  return {
+    id: init.id ?? `int-${interruptClock}`,
+    run_id: init.runId ?? "run-1",
+    tool_call_id: init.toolCallId ?? 42,
+    type: init.type ?? "permission",
+    prompt: init.prompt ?? {
+      tool: "bash",
+      kind: "exec",
+      target: "git push origin main",
+      mode: "default",
+      reason: "a configuration rule requires approval (pattern 'bash *')",
+      grant_pattern: "bash *",
+      scopes: ["once", "session"],
+    },
+    status: init.status ?? "pending",
+    response: init.response ?? null,
+    created_at: new Date(created).toISOString(),
+    timeout_at: new Date(timeout * 60_000).toISOString(),
+    resolved_at: null,
+    resolver_user_id: null,
+  };
+}
+
+/** A `GET /interrupts` page: the rows plus the server's "there may be more" flag. */
+export function makeInterruptPage(
+  interrupts: Interrupt[],
+  truncated = false,
+): InterruptPage {
+  return { interrupts, truncated };
+}
+
+/** A `POST /resolve` response, per `api/interrupts.py::ResolveResponse`. */
+export function makeResolveResponse(
+  init: Partial<ResolveResponse> & { interrupt?: Interrupt } = {},
+): ResolveResponse {
+  return {
+    interrupt: init.interrupt ?? makeInterrupt({ status: "resolved" }),
+    delivered: init.delivered ?? "waiter",
+    resume_reason: init.resume_reason ?? null,
+    resumed_calls: init.resumed_calls ?? 0,
   };
 }

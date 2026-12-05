@@ -26,6 +26,7 @@ import type {
   CancelRunResponse,
   CapabilitiesResponse,
   CreateThreadBody,
+  InterruptPage,
   LoginBody,
   LoginResponse,
   LogoutResponse,
@@ -37,6 +38,8 @@ import type {
   PostMessageBody,
   RegisterBody,
   RegisterResponse,
+  ResolveBody,
+  ResolveResponse,
   RunAccepted,
   RunEventsPage,
   RunView,
@@ -515,6 +518,49 @@ export function cancelRun(
   return requestJson<CancelRunResponse>(
     `/runs/${encodeURIComponent(runId)}/cancel`,
     { ...options, method: "POST" },
+  );
+}
+
+// —— interrupts (HITL) —————————————————————————————————————————————————————————
+
+/**
+ * The waiting queue a badge counts (§7's `/interrupts` pair, T8.2).
+ *
+ * Scoped by the service to the caller's runs (`?status=pending` is the filter the
+ * card tray and the badge both use), and deliberately *not* filtered by thread —
+ * there is no thread parameter. A thread-local card therefore intersects this page
+ * against the run ids the panel already knows (`lib/interrupts.ts`), which is exact
+ * because ids are: a run belongs to one thread and the stream/history name its run.
+ *
+ * `truncated` is "there may be more", never a total: the queue is answered *while* it
+ * is being read, so a count would be a promise the server cannot keep.
+ */
+export function listInterrupts(
+  query?: Query,
+  options?: RequestOptions,
+): Promise<InterruptPage> {
+  return requestJson<InterruptPage>("/interrupts", { ...options, query });
+}
+
+/**
+ * The one write that answers a wait — and the only door into the service's session
+ * grant store (§7's `POST /interrupts/{iid}/resolve`).
+ *
+ * Two asymmetries carry the security argument, so `ResolveBody` stays exactly §7's
+ * shape: the body has **no pattern and no mode** field of its own (`response` is the
+ * kind's own payload, whose fields are declared by the row's prompt), and the
+ * response separates the three real outcomes (`delivered`: a task in this process
+ * woke, the run was rebuilt after a restart, or the answer merely became durable)
+ * instead of collapsing them into one "success".
+ */
+export function resolveInterrupt(
+  interruptId: string,
+  body: ResolveBody,
+  options?: RequestOptions,
+): Promise<ResolveResponse> {
+  return requestJson<ResolveResponse>(
+    `/interrupts/${encodeURIComponent(interruptId)}/resolve`,
+    { ...options, method: "POST", body },
   );
 }
 

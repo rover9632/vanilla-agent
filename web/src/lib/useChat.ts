@@ -51,6 +51,7 @@ import type { ChatUiState, RunUi } from "@/lib/reduce";
 import { openEventStream } from "@/lib/sse";
 import type { EventStreamHandle, StreamStatus } from "@/lib/sse";
 import { firstUserText, seedDerivedTitle } from "@/lib/titles";
+import { notifyInterruptsChanged } from "@/lib/useInterrupts";
 import { notifyThreadsChanged } from "@/lib/useThreads";
 import type {
   MessageView,
@@ -141,7 +142,15 @@ export interface ChatPanel {
  *  A brand-new thread provably has no active run (nothing was ever submitted on it),
  *  so the widening is honest rather than an `as` on a nullable field. */
 function asDetail(thread: ThreadView): ThreadDetail {
-  return { ...thread, active_run: null };
+  // A brand-new thread has no in-process mode switch to report (T8.4's `ThreadModeStore` is
+  // keyed on the thread id, which this one only just acquired), so its effective mode *is*
+  // the row value — `effective_permission_mode` cannot be a guess here, and `null` for the
+  // run is provable for the same reason: nothing has been submitted on it yet.
+  return {
+    ...thread,
+    active_run: null,
+    effective_permission_mode: thread.permission_mode,
+  };
 }
 
 export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
@@ -232,6 +241,16 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
           ...current,
           chat: reduce(current.chat, event),
         }));
+        if (
+          event.type === "interrupt.raised" ||
+          event.type === "interrupt.resolved"
+        ) {
+          // A wait opened or closed: the queue *reader* (T8.5's tray and badge) re-reads
+          // it. The fold keeps its own copy of "this run is parked", but the count is a
+          // fetch's business — boot expires pending rows without writing a frame at all
+          // (T8.1), so a number built from events alone can stay wrong forever.
+          notifyInterruptsChanged();
+        }
       },
       onStatus: (status) => {
         if (!alive()) return;
