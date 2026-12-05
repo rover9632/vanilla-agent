@@ -40,10 +40,13 @@ from pydantic import BaseModel
 
 from app.agent.assembly import build_context
 from app.auth.deps import AuthedPrincipal
+from app.config.schema import PermissionMode
 from app.config.snapshot import ConfigSnapshot, ConfigStore
 from app.core.errors import InvalidRequestError, NotFoundError
+from app.core.principal import Principal
 from app.db.runs import Run, RunRepo
 from app.db.threads import Thread, ThreadRepo
+from app.permissions.thread_modes import ThreadModeStore, resolve_thread_mode
 
 #: The list page size a caller gets when it does not ask. Deliberately small: this is
 #: a sidebar, and §7's list is not where an archive gets drained.
@@ -85,6 +88,20 @@ class ThreadDetail(ThreadView):
     #: §7's refuse-a-second-message rule uses, because a client that could not tell the
     #: difference would learn about the refusal only by triggering it.
     active_run: ActiveRunView | None
+    #: What this thread is enforced under **right now** (T8.4), which is
+    #: :attr:`ThreadView.permission_mode` unless a plan approval switched it.
+    #:
+    #: Both fields exist because they are both true and the client cannot derive one from
+    #: the other: the column is the mode the user chose at creation (durable, never written
+    #: by a run), the override is in this process's memory and dies on restart or reload.
+    #: Showing only the column would let ``enter_plan_mode`` — which asks nothing, because
+    #: it can only make the thread *stricter* — leave the UI describing a conversation whose
+    #: write tools are actually refused, with no hint of how to get out. Equality is the
+    #: "was it switched" test; the interrupt row and ``audit_log`` carry who did it.
+    #:
+    #: Detail only: the list route does not consult the store per row, and a sidebar has no
+    #: use for a per-thread enforcement mode it cannot act on.
+    effective_permission_mode: str
 
 
 class ThreadListResponse(BaseModel):
@@ -128,6 +145,36 @@ def active_run_view(run: Run | None) -> ActiveRunView | None:
     )
 
 
+def _effective_mode(
+    thread_modes: ThreadModeStore | None,
+    snapshot: ConfigSnapshot,
+    principal: Principal,
+    thread: Thread,
+) -> str:
+    """What this thread is enforced under, as the detail route states it (T8.4).
+
+    A row that names no :class:`PermissionMode` is echoed verbatim rather than repaired to
+    a default: this endpoint reports a stored fact, and inventing ``default`` for a row
+    nobody can interpret would put an assertion of ours into a field the user reads as
+    policy. (A *run* refuses such a row loudly — ``PERMISSION_MODE_UNKNOWN`` in
+    :func:`app.agent.context._resolve_mode` — because there the value decides enforcement.)
+
+    The identity is the caller's, not the row's: ``threads.get`` already refused a foreign
+    thread, and a mode keyed on whoever is asking is the only question worth answering.
+    """
+    try:
+        row = PermissionMode(thread.permission_mode)
+    except ValueError:
+        return thread.permission_mode
+    return resolve_thread_mode(
+        thread_modes,
+        snapshot=snapshot,
+        user_id=str(principal.user_id),
+        thread_id=thread.id,
+        fallback=row,
+    ).value
+
+
 def encode_cursor(thread: Thread) -> str:
     """An opaque keyset cursor over ``(updated_at, id)``.
 
@@ -166,6 +213,7 @@ def build_router(
     store: ConfigStore,
     *,
     default_page: int = DEFAULT_PAGE,
+    thread_modes: ThreadModeStore | None = None,
 ) -> APIRouter:
     """``/threads`` CRUD, mounted under ``/api/v1`` by :func:`app.main._build_asgi`.
 
@@ -176,6 +224,13 @@ def build_router(
     ``store`` is read per request rather than captured: the allow-set belongs to the
     live snapshot, so a thread created after a ``SIGHUP`` sees the new one (§7's
     non-goal is a configuration that only takes effect on restart).
+
+    ``thread_modes`` (T8.4) is the process's override store, and this route is its only
+    reader inside :mod:`app.api` — a **read-only** handle, because the writer is the plan
+    channel behind ``POST /interrupts/{iid}/resolve`` and a route that could set a mode
+    would be the authorization endpoint this API has refused to have since T7.4. ``None``
+    answers every detail with the row's mode, which is the honest reading of a build that
+    cannot switch (and what ``test_permissions_thread_modes.py``'s guard keeps true).
     """
     router = APIRouter()
 
@@ -266,7 +321,14 @@ def build_router(
             await runs.active_for(principal, thread.id) if with_active_run else None
         )
         return ThreadDetail(
-            **thread_view(thread).model_dump(), active_run=active_run_view(active)
+            **thread_view(thread).model_dump(),
+            active_run=active_run_view(active),
+            # Read against the live generation, not the thread's: "what is enforced now"
+            # has one clock, and an override from a snapshot this process replaced is
+            # already unreachable inside the store itself (§13-D4).
+            effective_permission_mode=_effective_mode(
+                thread_modes, store.current, principal, thread
+            ),
         )
 
     return router

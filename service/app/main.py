@@ -95,8 +95,10 @@ from app.db.usage import UsageRepo
 from app.hitl.answers import InterruptAnswers
 from app.hitl.interrupts import InterruptService
 from app.hitl.permission import PermissionApprovals
+from app.hitl.plans import PlanModes
 from app.hitl.questions import QuestionAsks
 from app.permissions.grants import SessionGrantStore
+from app.permissions.thread_modes import ThreadModeStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
 
@@ -159,6 +161,12 @@ class Runtime:
     #: handle on it, so no endpoint can be added by accident, and a restart clears it
     #: without a sweeper (§13-D4).
     grants: SessionGrantStore
+    #: The thread-mode overrides a plan approval mints (T8.4). On ``Runtime`` for the
+    #: ``grants`` reason and with the same lifetime: the resolve endpoint writes it, every
+    #: live run's gate and prompt read it, and one process has one memory (ADR-014). A
+    #: restart clears it, which returns each thread to the mode its row names — the
+    #: fail-stricter direction, and the reason this cannot be a column.
+    thread_modes: ThreadModeStore
     #: The durable half of a HITL wait (T8.1). On ``Runtime`` because its two
     #: consumers are one-per-process by construction: the boot sweep inside
     #: ``runner`` expires overdue waits, and T8.2's resolve endpoint answers
@@ -186,6 +194,12 @@ class Runtime:
     #: The §7 endpoint's kind switch: which handler answers which interrupt type
     #: (T8.3). Held by the route, not by each kind, so ``/resolve`` stays one door for the
     #: four kinds ADR-012 unified.
+    #: What a ``plan_approval`` means on both sides of the wait (T8.4): the channel the plan
+    #: tools switch through, and the handler that applies the mode the user chose. One
+    #: instance for both jobs, sharing :attr:`hitl`'s waiter registry and
+    #: :attr:`thread_modes`' one memory — a plan tool and a resolve route that each held
+    #: their own store would leave a thread switched in a place no run reads.
+    plans: PlanModes
     answers: InterruptAnswers
     #: Content-addressed artifact storage (T2.6), handed to every run's dispatcher so an
     #: oversized tool result has somewhere to go. On ``Runtime`` rather than only inside
@@ -300,6 +314,10 @@ async def build_runtime(
     event_repo = EventLogRepo(db)
     runs = RunRepo(db)
     messages = MessageRepo(db)
+    # Built once here (not inline at the assembler) because T8.4's plan channel reads a thread's row to answer
+    # "what mode is this conversation under", and two repos on one table is a second handle
+    # with no benefit (ADR-014's one-memory argument, applied to a reader).
+    threads = ThreadRepo(db)
     events = EventHub(event_repo, runs=runs)
     # Interrupts (T8.1): the repo feeds the boot sweep (expire overdue waits,
     # then keep what they protect), and the service is *the* waiter registry —
@@ -330,6 +348,13 @@ async def build_runtime(
     # (§13-D4). Deliberately NOT in the DB: a durable grant would be a rule source
     # no review ever read (ADR-015).
     grants = SessionGrantStore()
+    # Thread mode overrides (T8.4): the second in-process authorization, scoped the same way
+    # for the same reasons — a plan approval says "this conversation is now in <mode>", and
+    # the answer's reach is this process and this config generation, nothing more. One
+    # instance because there are three readers (every run's gate, every run's prompt, the
+    # thread detail route) and one writer (the resolve endpoint through the plan channel);
+    # a second store would be a thread whose prompt and gate disagree about its own mode.
+    thread_modes = ThreadModeStore()
     # Permission HITL (T8.2): the channel every run's dispatcher parks an ``ask`` on, and
     # the only writer of a session grant in this process. Built here because it needs both
     # of the objects above; one instance for both jobs because they must agree by
@@ -352,11 +377,29 @@ async def build_runtime(
     # rows: an answer changes what the model knows, not what a later call may do (see
     # `app/hitl/questions.py`'s module docstring for both decisions).
     questions = QuestionAsks(hitl=hitl, interrupts=interrupts, runs=runs)
+    # Plan HITL (T8.4): one object for both directions of the mode switch — the tool seam
+    # (`enter_plan_mode` / `exit_plan_mode`, handed to the dispatcher through ``ctx.plans``)
+    # and the handler behind `/resolve`. Same one-instance rule as `approvals` and
+    # `questions`: it shares `hitl`'s waiter registry, and it is the ONLY writer of the mode
+    # store above — a second instance would be a second answer to "what mode did the user
+    # approve", with one of them invisible to every live run (see `app/hitl/plans.py`).
+    plans = PlanModes(
+        hitl=hitl,
+        interrupts=interrupts,
+        runs=runs,
+        threads=threads,
+        thread_modes=thread_modes,
+        audits=audit,
+        current_version=lambda: store.current.version,
+    )
     # One door for four kinds (§7): the route holds no switch, so the row's type is what
     # decides which handler answers — and a kind nobody owns is refused by name rather
-    # than guessed at from the payload.
+    # than guessed at from the payload. Since T8.4 only `elicitation` (T11.x) is unrouted.
     answers = InterruptAnswers(
-        interrupts=interrupts, permission=approvals, questions=questions
+        interrupts=interrupts,
+        permission=approvals,
+        questions=questions,
+        plans=plans,
     )
     registries = ToolRegistries()
     sandbox, sandbox_probe = await _build_sandbox(env, store)
@@ -369,7 +412,7 @@ async def build_runtime(
 
     assembler = RunAssembler(
         store,
-        threads=ThreadRepo(db),
+        threads=threads,
         runs=runs,
         messages=messages,
         usage=UsageRepo(db),
@@ -384,6 +427,8 @@ async def build_runtime(
         grants=grants,
         approvals=approvals,
         questions=questions,
+        plans=plans,
+        thread_modes=thread_modes,
     )
     return Runtime(
         env=env,
@@ -398,10 +443,12 @@ async def build_runtime(
         clients=clients,
         assembler=assembler,
         grants=grants,
+        thread_modes=thread_modes,
         interrupts=interrupts,
         hitl=hitl,
         approvals=approvals,
         questions=questions,
+        plans=plans,
         answers=answers,
         artifacts=artifacts,
         sandbox=sandbox,
@@ -577,7 +624,14 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
     threads = ThreadRepo(runtime.db)
     messages = MessageRepo(runtime.db)
     runs = RunRepo(runtime.db)
-    api.include_router(build_threads_router(threads, runs, runtime.store))
+    # ``thread_modes`` is a read-only handle (T8.4): the detail route answers "what is this
+    # conversation enforced under", which the row alone no longer states. The writer stays
+    # behind /interrupts/{iid}/resolve, so no route in this file can set a mode.
+    api.include_router(
+        build_threads_router(
+            threads, runs, runtime.store, thread_modes=runtime.thread_modes
+        )
+    )
     api.include_router(build_messages_router(threads, messages, runtime.assembler))
     api.include_router(
         build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)

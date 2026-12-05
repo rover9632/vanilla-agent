@@ -26,11 +26,14 @@ Three positions worth reading before using them:
   pretending.
 
 The body shape is §7's: ``{response, scope?}``. ``response`` stays an open dict because
-one endpoint serves four interrupt kinds (T8.2's permission, T8.3's question, T8.4's plan
-approval, MCP elicitation), and the *kind's* handler validates it — so the route holds no
-switch at all: :class:`app.hitl.answers.InterruptAnswers` reads the row's ``type`` and
-routes the answer, refusing an unimplemented kind with the milestone that gives it a shape
-rather than accepting and ignoring it.
+one endpoint serves four interrupt kinds, and the *kind's* handler validates it — so the
+route holds no switch at all: :class:`app.hitl.answers.InterruptAnswers` reads the row's
+``type`` and routes the answer, refusing an unimplemented kind with the milestone that gives
+it a shape rather than accepting and ignoring it. Three kinds are routed as of T8.4
+(permission, question, plan approval); the fourth — MCP's ``elicitation`` — is answered by the
+remote server's client, so its 400 is permanent rather than pending, and ``scope`` means
+something only to the first: a question's answer remembers nothing, and a plan approval's
+*is* its lifetime (this thread, this process).
 
 ``GET /interrupts/{iid}`` deliberately does **not** exist: §7 lists the pair above, and a
 single-row read would be a second way for the frontend to learn about a wait an SSE

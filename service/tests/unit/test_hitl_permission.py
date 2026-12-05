@@ -519,13 +519,17 @@ async def test_a_question_interrupt_is_not_resolved_here(h: Harness) -> None:
 
 async def test_an_unimplemented_kind_still_names_its_milestone(h: Harness) -> None:
     """The other half of the same table: a kind no module owns yet is refused with *when*
-    it lands, because "not yet" and "not ever" are different instructions to a caller."""
+    it lands, because "not yet" and "not ever" are different instructions to a caller.
+
+    ``plan_approval`` left this list in T8.4 — it is answered for real over in
+    ``test_hitl_plans.py`` — so the case now rides ``elicitation``, which is MCP's client
+    side (T11.x) and genuinely has no handler in this service."""
     created = await h.interrupts.create(
-        U1, RUN_ID, type="plan_approval", prompt={"plan": "…"}, timeout_s=60.0
+        U1, RUN_ID, type="elicitation", prompt={"schema": {}}, timeout_s=60.0
     )
     with pytest.raises(InvalidRequestError) as excinfo:
         await h.approvals.answer(U1, created.id, response={"decision": "allow"})
-    assert excinfo.value.details["lands_with"] == "T8.4"  # type: ignore[attr-defined]
+    assert excinfo.value.details["lands_with"] == "T11.x"  # type: ignore[attr-defined]
 
 
 async def test_a_foreign_or_answered_wait_answers_as_absent_or_conflict(

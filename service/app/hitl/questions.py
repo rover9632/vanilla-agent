@@ -261,7 +261,7 @@ class QuestionAsks:
                     "interrupt_type": prior.type,
                     "lands_with": {
                         "permission": "app.hitl.permission.PermissionApprovals",
-                        "plan_approval": "T8.4",
+                        "plan_approval": "app.hitl.plans.PlanModes",
                         "elicitation": "T11.x",
                     }.get(prior.type, "a later milestone"),
                 },

@@ -27,6 +27,7 @@ from app.tools.base import ToolSpec
 from app.tools.builtin.ask import ASK_TOOL_SPECS
 from app.tools.builtin.fs import FS_TOOL_SPECS
 from app.tools.builtin.net import NET_TOOL_SPECS
+from app.tools.builtin.plan import PLAN_TOOL_SPECS
 from app.tools.builtin.search import SEARCH_TOOL_SPECS
 from app.tools.builtin.shell import SHELL_TOOL_SPECS
 
@@ -35,6 +36,7 @@ __all__ = [
     "BUILTIN_TOOL_SPECS",
     "FS_TOOL_SPECS",
     "NET_TOOL_SPECS",
+    "PLAN_TOOL_SPECS",
     "SEARCH_TOOL_SPECS",
     "SHELL_TOOL_SPECS",
 ]
@@ -50,11 +52,14 @@ __all__ = [
 #: the machine from the service process under its own allowlist/SSRF rules
 #: (docs/sandbox.md §7), and ``ask`` reaches neither the workspace nor the network — it
 #: reaches a person, through the HITL channel on ``ctx.questions`` and on the human's
-#: clock rather than the run's (T8.3).
+#: clock rather than the run's (T8.3). ``plan`` reaches the same person for a different
+#: effect: not an answer into this call's history, but a change to which rules the *next*
+#: calls are judged by — a permission-mode switch, offered as a choice they make (T8.4).
 BUILTIN_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     *FS_TOOL_SPECS,
     *SEARCH_TOOL_SPECS,
     *SHELL_TOOL_SPECS,
     *NET_TOOL_SPECS,
     *ASK_TOOL_SPECS,
+    *PLAN_TOOL_SPECS,
 )

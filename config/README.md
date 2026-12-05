@@ -104,6 +104,28 @@ principal := 精确串 | "前缀*" | "*后缀"     # 至多一个 *，且只能�
   kind 不看命令内容，从严是特性）；acceptEdits 的"pre-approved"只描述无规则
   缺省（见上表）。
 
+## plan 模式的运行时出口（T8.4）
+
+`plan` 自 T8.4 起不是死门：两个元工具（`app/tools/builtin/plan.py`）负责进出，
+**且它们的效力与配置文件无关**——不改本目录、不触发 reload、不写任何规则：
+
+| 方向 | 谁批准 | 落地 |
+|---|---|---|
+| 进 `plan`（`enter_plan_mode`） | **不需要人**（只能变严：写/执行/网络从"问你"变"直接拒"） | 立刻生效，无 `interrupt` 行；痕迹是 `tool_call` 行（`args_json` 里的 reason）+ 一条 `audit_log.thread_mode` |
+| 出 `plan`（`exit_plan_mode`） | **必须等人**：`type=plan_approval` 的卡带整篇 plan | 用户在卡上**挑目标 mode**（候选集由服务端算：`allowed_modes` ∩ `{default, acceptEdits}`；`bypass` 与 `plan` 永不入候选），批准后引擎与系统提示词同时改口 |
+
+- **生效 mode 住进程内存**（`app/permissions/thread_modes.py`，key 含快照代次）：`thread`
+  表那一列永不被运行时改写。因此 **重启或 `kill -HUP` 就是第三个出口**——会话回到它建时
+  的 mode。方向上：丢一个"出 plan"的批准会**变严**（安全），丢一个"进 plan"的切换会**变松**
+  但仍在 `allowed_modes` 内、每次副作用照旧 ask。用户侧看见真值的地方是
+  `GET /threads/{id}` 的 `effective_permission_mode`（与 `permission_mode` 不等 = 被切过）。
+- **别给这两个工具写 `ask`/`deny` 规则**（`make config-check` 会报 warning）。规则层排在
+  `read_only` 属性表与 plan 地板**之前**，所以：`deny exit_plan_mode` 会让会话**除了重启没有
+  任何出口**（产品里没得点、也没得改配置）；`ask exit_plan_mode` 则一次决定弹两张卡
+  （权限卡 + plan 卡），正是 `read_only` 本该避免的事。真要"这个部署永不离开 plan"，
+  正确写法是把 `plan` 之外的档从 `allowed_modes` 里拿掉（候选集空 ⇒ 工具直接回状态、不弹卡），
+  而不是加一条 deny。
+
 ## 信任边界（§8.7，重要）
 
 `config/` 的写权限 == agent 能力授权。因此：
@@ -136,17 +158,20 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
 - `registration.open: true`：公网监听时 config-check 会报 error（§8.11），
   部署者必须显式处置；
 - 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）关闭；
-- 十一个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user`），模型可见的
-  catalog 由 `enabled` 位决定；剩下五个尚未实现的元工具（`skill_load`/`task`/
-  `todo_write`/`enter_plan_mode`/`exit_plan_mode`）在这里写着 `enabled: false`，且
+- 十三个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
+  `enter_plan_mode`/`exit_plan_mode`），模型可见的 catalog 由 `enabled` 位决定；剩下三个
+  尚未实现的元工具（`skill_load`/`task`/`todo_write`）在这里写着 `enabled: false`，且
   **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
   带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
-  永远调不到的工具；实现落地的那个里程碑把对应行翻回来（T8.3 就是这么做的，
+  永远调不到的工具；实现落地的那个里程碑把对应行翻回来（T8.3 与 T8.4 都是这么做的，
   `test_config_schema.py` 钉住"默认关闭的名字 == 没有 handler 的名字"两侧一致）；
-- `ask_user` 是 **self-bounded** 工具（`app/tools/base.py` 的
-  `ToolSpec.self_bounded`）：它的执行就是等人回答，截止由 `interrupt.timeout_at`
-  决定，dispatcher 不给它套 `tools.yaml` 的 `timeout_s`。在这里为它写 `timeout_s`
-  不会界住那次等待，registry 会为此报一条 warning——两个钟赛跑的坏处见 plan.md §9 T8.3；
+  **注意 plan 模式与这两个工具是一套东西**：`settings.yaml` 的 `allowed_modes` 含 `plan`
+  而这里把工具关掉，等于给每个 plan 会话上一把只有重启才能开的锁；
+- `ask_user` 与 `exit_plan_mode` 是 **self-bounded** 工具（`app/tools/base.py` 的
+  `ToolSpec.self_bounded`）：它们的执行就是等人，截止由 `interrupt.timeout_at` 决定，
+  dispatcher 不给它们套 `tools.yaml` 的 `timeout_s`。在这里为它们写 `timeout_s` 不会界住
+  那次等待，registry 会为此报一条 warning——两个钟赛跑的坏处见 plan.md §9 T8.3/T8.4
+  （`enter_plan_mode` 不在此列：变严的方向不等人，它仍受普通执行预算约束）；
 - **权限引擎已接线（T7.3）且审批通道已开（T8.2）**：每条 run 的 dispatcher 带一个由本
   快照 + 线程模式构造的 `PermissionEngine`，`config/permissions.yaml` 的规则**真的在拦**
   （不再只是 catalog 授权）。被拒调用的 `tool_call.rule_source` 是 loader 打的

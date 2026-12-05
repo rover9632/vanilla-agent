@@ -39,6 +39,7 @@ from app.agent.context import (
     MCP_TOOL_PREFIX,
     MESSAGE_TOKEN_OVERHEAD,
     MODE_NOTES,
+    MODE_SWITCH_NOTE,
     MODEL_NOT_ALLOWED,
     NETWORK_NOTES,
     PERMISSION_MODE_NOT_ALLOWED,
@@ -502,6 +503,116 @@ def test_mode_section_differs_per_mode() -> None:
     default = sections(builder().build())
     assert "planning, not implementing" in plan["permissions"]
     assert plan["permissions"] != default["permissions"]
+
+
+# ---------------------------------------------------------------------------
+# T8.4: the mode the prompt describes is the mode in force, not the one at birth
+# ---------------------------------------------------------------------------
+
+
+def test_a_plan_prompt_names_its_only_exit() -> None:
+    """The prompt paragraph and the enforcement must be one story: a model told to "stop"
+    in plan mode needs to know the way to hand the plan over, because
+    :func:`app.permissions.modes.decide` refuses the side-effect kinds outright, so the
+    model's only legal move forward is the approval call."""
+    assert "exit_plan_mode" in MODE_NOTES[PermissionMode.PLAN]
+
+
+def test_no_mode_source_leaves_the_builder_byte_identical() -> None:
+    """The seam is additive: with no source wired (every pre-T8.4 caller, every harness,
+    and any build without the plan channel) nothing about the request moves — not the
+    text, not the notes, not the params."""
+    plain = builder(thread=ThreadParams(permission_mode="plan"))
+    frozen = builder(
+        thread=ThreadParams(permission_mode="plan"),
+        mode_source=lambda _birth: PermissionMode.PLAN,
+    )
+    a, b = plain.build(), frozen.build()
+    assert a.request.messages[0].content == b.request.messages[0].content
+    assert a.notes == b.notes
+    assert a.mode_live is b.mode_live
+    assert MODE_SWITCH_NOTE not in b.notes
+    assert b.params_summary()["permission_mode_live"] == "plan"
+
+
+def test_a_switched_mode_renders_the_new_prompt_and_records_both_facts() -> None:
+    """The record keeps two modes rather than overwriting one: ``permission_mode`` is what
+    the run was promised (and what ``run.started`` announced), ``permission_mode_live`` is
+    what this request actually described. Neither is derivable from the other afterwards —
+    the override is process memory that dies with the process."""
+    b = builder(thread=ThreadParams(permission_mode="plan"))
+    birth_text = b.build().request.messages[0].content
+    live = builder(
+        thread=ThreadParams(permission_mode="plan"),
+        mode_source=lambda _birth: PermissionMode.ACCEPT_EDITS,
+    )
+    built = live.build()
+    assert "Permission mode: acceptEdits" in built.request.messages[0].content
+    assert "planning, not implementing" not in built.request.messages[0].content
+    assert built.mode_live is PermissionMode.ACCEPT_EDITS
+    assert built.params.permission_mode is PermissionMode.PLAN
+    summary = built.params_summary()
+    assert summary["permission_mode"] == "plan"
+    assert summary["permission_mode_live"] == "acceptEdits"
+    assert summary["notes"].count(MODE_SWITCH_NOTE) == 1
+    assert birth_text != built.request.messages[0].content
+
+
+def test_only_the_permissions_section_moves() -> None:
+    """A mode switch re-renders, and re-rendering must not disturb anything else: the
+    environment line keeps the run's instant (not the turn's), and the section set is
+    untouched. Otherwise "the prompt changed" would be a diff nobody can read."""
+    birth = sections(builder(thread=ThreadParams(permission_mode="plan")).build())
+    live = builder(
+        thread=ThreadParams(permission_mode="plan"),
+        mode_source=lambda _birth: PermissionMode.DEFAULT,
+    )
+    switched = sections(live.build())
+    assert set(birth) == set(switched)
+    assert birth["permissions"] != switched["permissions"]
+    for name in set(birth) - {"permissions"}:
+        assert birth[name] == switched[name], name
+    # …and a second build at the same live mode changes nothing at all.
+    assert sections(live.build()) == switched
+
+
+def test_the_switch_note_is_stable_and_the_assembly_is_cached() -> None:
+    """Two claims, both cheap to lose: the note must not accumulate per turn, and the
+    per-mode cache is what keeps ``builder.system_message is built.request.messages[0]``
+    true while making a per-turn call cost nothing."""
+    b = builder(
+        thread=ThreadParams(permission_mode="plan"),
+        mode_source=lambda _birth: PermissionMode.BYPASS,
+    )
+    first = b.build()
+    second = b.build()
+    assert first.request.messages[0] is second.request.messages[0]
+    assert b.system_message is first.request.messages[0]
+    assert second.notes.count(MODE_SWITCH_NOTE) == 1
+    # A source that thrashed between modes cannot grow the cache past the vocabulary.
+    seen = [PermissionMode.BYPASS, PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS]
+    thrash = builder(
+        thread=ThreadParams(permission_mode="plan"),
+        mode_source=lambda _birth: seen.pop(0) if seen else PermissionMode.PLAN,
+    )
+    for _ in range(len(seen) + 2):
+        thrash.build()
+    assert len(thrash._assemblies) <= len(PermissionMode)
+
+
+def test_a_bypass_source_still_renders_because_the_clamp_is_not_this_layers_job() -> (
+    None
+):
+    """The prompt renders whatever mode it is handed; refusing to *enforce* an
+    unofferable override belongs to
+    :func:`app.permissions.thread_modes.resolve_thread_mode`. Pinning the split: if this
+    layer grew its own opinion, the engine and the prompt could disagree about which mode
+    a thread is in — the exact failure T8.4 exists to prevent."""
+    b = builder(
+        thread=ThreadParams(permission_mode="default"),
+        mode_source=lambda _birth: PermissionMode.BYPASS,
+    )
+    assert "Permission mode: bypass" in b.build().request.messages[0].content
 
 
 def test_catalog_tables_cover_their_enums() -> None:

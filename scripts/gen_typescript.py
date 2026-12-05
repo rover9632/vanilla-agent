@@ -94,6 +94,8 @@ from app.hitl.interrupts import Interrupt
 from app.hitl.prompts import (
     PermissionAnswer,
     PermissionPrompt,
+    PlanAnswer,
+    PlanPrompt,
     QuestionAnswer,
     QuestionPrompt,
 )
@@ -175,6 +177,12 @@ WIRE: tuple[Wire, ...] = (
     # which is what lets T8.5 render the card without inventing a key.
     Wire(QuestionPrompt, "response"),
     Wire(QuestionAnswer, "request"),
+    # The plan kind (T8.4), registered for the same two reasons. ``PlanPrompt`` carries the
+    # mode offer set the card renders — so a dialog knows which buttons are legal without
+    # guessing — and ``PlanAnswer`` is the resolve body: one decision plus a mode chosen from
+    # that set, and nothing else (a client may not name a mode it was never offered).
+    Wire(PlanPrompt, "response"),
+    Wire(PlanAnswer, "request"),
     # Threads.
     Wire(threads.ThreadView, "response"),
     Wire(threads.ActiveRunView, "response"),

@@ -259,6 +259,27 @@ export interface PermissionPrompt {
   scopes: ("once" | "session")[];
 }
 
+export interface PlanAnswer {
+  decision: "allow" | "deny";
+  mode?: string | null;
+}
+
+export interface PlanPrompt {
+  tool: string;
+  from_mode: string;
+  /**
+   * @minItems 1
+   * @maxItems 4
+   */
+  modes:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string];
+  plan: string;
+  reason: string;
+}
+
 export interface PostMessageBody {
   content: string;
   attachments?: {
@@ -401,6 +422,7 @@ export interface ThreadDetail {
   updated_at: string;
   last_run_id: string | null;
   active_run: ActiveRunView | null;
+  effective_permission_mode: string;
 }
 
 export interface ThreadListResponse {

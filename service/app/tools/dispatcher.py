@@ -37,6 +37,17 @@ The row-lifecycle difference is visible in the trace: an approval parks a row in
 No fourth status was invented for that, and ``mark_running``'s CAS keeps its meaning via
 the narrower :meth:`app.db.tool_calls.ToolCallRepo.reassert_running`.
 
+The mode switch (T8.4) is a third wait and, like the question, it lives in the handler:
+``exit_plan_mode`` parks on a ``plan_approval`` interrupt through ``ctx.plans``, and
+``enter_plan_mode`` does not wait at all (switching a thread *stricter* needs nobody).
+Nothing in this file changes for either, which is the point of having built the seam the
+way T8.2/T8.3 did — with one exception worth naming, because it is where plan differs from
+permission: **the approval's effect is applied by the answer, not by the run**. A permission
+``ask`` unblocks the call that is parked here, so the dispatcher is the natural place to
+notice. A mode switch changes what *later, different* calls may do, so its author is
+:mod:`app.hitl.plans` on the resolve path (and the same module on adoption, after a
+restart), and this layer only measures the pause and refunds it like any other human wait.
+
 What it deliberately does *not* own
 -----------------------------------
 * **Events.** The loop emits every ``tool_call.*`` frame (:mod:`app.agent.loop`
@@ -109,6 +120,7 @@ from app.tools.base import (
     truncate_text,
 )
 from app.tools.builtin.ask import QuestionChannel
+from app.tools.builtin.plan import PlanChannel
 from app.tools.registry import ToolRegistry
 from app.workspace.paths import WorkspacePaths
 
@@ -119,6 +131,7 @@ __all__ = [
     "ArtifactWriter",
     "GateDecision",
     "PermissionAsk",
+    "PlanChannel",
     "QuestionChannel",
     "ToolDispatcher",
     "ToolGate",
@@ -420,6 +433,7 @@ class ToolDispatcher:
         gate: ToolGate | None = None,
         approvals: ApprovalChannel | None = None,
         questions: QuestionChannel | None = None,
+        plans: PlanChannel | None = None,
         resumed_calls: Mapping[str, int] | None = None,
         clock: Clock | None = None,
     ) -> None:
@@ -445,6 +459,13 @@ class ToolDispatcher:
         #: (``app.tools.builtin.ask.question_channel``), which is the same fail-closed
         #: reading as ``approvals=None`` one stage earlier.
         self._questions = questions
+        #: T8.4's mode-switch channel, handed to the plan tools through ``ctx`` exactly as
+        #: ``questions`` is — the protocol, not the implementation, because :mod:`app.tools`
+        #: may not import :mod:`app.hitl`. ``None`` keeps the tools' ``hitl_unavailable``
+        #: refusal, which is the same fail-closed reading as ``questions=None`` one line up:
+        #: no channel means nothing can switch or approve a mode, and the tools say so
+        #: instead of reporting a switch they did not make.
+        self._plans = plans
         #: ``call_id`` -> the ``tool_call`` row already registered for it, for the
         #: calls a **resumed** run re-dispatches (T8.2's cross-restart path). Their
         #: rows exist and are ``pending``; :meth:`_start_row` therefore adopts them
@@ -640,6 +661,7 @@ class ToolDispatcher:
             # to ``await_approval`` — an interrupt must name the call it hangs off, or a
             # resumed run has nothing to read its answer back from.
             questions=self._questions,
+            plans=self._plans,
             tool_call_id=registered.row_id,
         )
 

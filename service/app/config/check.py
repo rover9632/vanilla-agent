@@ -79,6 +79,7 @@ from app.config.schema import (
     BUILTIN_TOOL_NAMES,
     AgentFrontmatter,
     HookKind,
+    PermissionEffect,
     SandboxConfig,
     SkillFrontmatter,
     ToolCatalog,
@@ -103,6 +104,15 @@ _SECRET_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{5,}")),
 )
 _LONG_B64: Final = re.compile(r"[A-Za-z0-9+/]{48,}={0,2}")
+
+#: The two tools whose rules change what a plan-mode conversation can do at all (T8.4).
+#: Named here rather than derived from ``kind == META`` because the check is about these two
+#: flows, not about the kind: ``todo_write`` and ``ask_user`` are meta too and an ``ask`` rule
+#: on them is an ordinary operator choice.
+_PLAN_MODE_TOOLS: Final[frozenset[str]] = frozenset(
+    {"enter_plan_mode", "exit_plan_mode"}
+)
+
 
 _LOOPBACK_PREFIX: Final = "127."
 _LOOPBACK_HOSTS: Final = frozenset({"localhost", "::1"})
@@ -499,6 +509,32 @@ def _reference_issues(
                 must_be_enabled=False,
                 issues=issues,
             )
+            if (
+                parsed.tool in _PLAN_MODE_TOOLS
+                and rule.effect is not PermissionEffect.ALLOW
+            ):
+                # A warning, not an error: an operator *can* decide that no conversation ever
+                # leaves plan mode — that is a coherent policy, and §13-D6's whole point is
+                # that the config file is where such a decision is written. What the check
+                # refuses is letting it be silent, because of how the layers order:
+                # the rule layer answers before ``read_only`` and before the plan floor, so
+                # ``deny exit_plan_mode`` removes the only in-product exit and
+                # ``ask exit_plan_mode`` puts a permission card in front of the approval card
+                # — one decision, two interruptions. The recovery for either is a restart of
+                # the process (the mode override is memory) or editing this file.
+                issues.append(
+                    ConfigIssue.warning(
+                        source,
+                        f"rules[{index}].pattern",
+                        f"a {rule.effect.value} rule on {parsed.tool} breaks the plan-mode"
+                        " flow: rules outrank the tool's read_only exemption, so"
+                        + (
+                            " the thread can no longer leave plan mode without a restart"
+                            if rule.effect is PermissionEffect.DENY
+                            else " the user is asked twice for one decision"
+                        ),
+                    )
+                )
 
     perms_source = snapshot.source_for("permissions.yaml")
     _walk_rules(snapshot.permissions.rules, perms_source)

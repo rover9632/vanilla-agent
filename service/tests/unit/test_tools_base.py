@@ -729,6 +729,23 @@ def test_context_carries_the_hitl_seam_optionally_and_typed() -> None:
         _ctx(tool_call_id="7")  # type: ignore[arg-type]
 
 
+def test_context_carries_the_plan_seam_as_a_peer_of_questions() -> None:
+    """T8.4's channel field, deliberately shaped like T8.3's: ``None`` is a deployment fact
+    the tool reports as ``hitl_unavailable``, and any object at all is acceptable here
+    because the tools layer may not name a HITL type — the consumer shape-checks it
+    (:func:`app.tools.builtin.plan.plan_channel`), exactly as ``ask`` does.
+
+    Asserted as *no validation* on purpose. If this field ever grew a type check, the check
+    would need the class, and the class would need the import this package's guard forbids.
+    """
+    marker = object()
+    assert _ctx().plans is None
+    assert _ctx(plans=marker).plans is marker
+    # Not shared with the question seam: one channel object handed to both would make a
+    # plan approval a kind of answer, and the two differ in what they unlock.
+    assert _ctx(questions=marker).plans is None
+
+
 def test_context_is_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         _ctx().run_id = "other"  # type: ignore[misc]
@@ -923,8 +940,10 @@ CODE_PRODUCERS: dict[str, tuple[str, ...]] = {
     "sandbox_capacity": ("app.tools.builtin._exec",),
     "sandbox_daemon": ("app.tools.builtin._exec",),
     # The T8.3 sibling of ``sandbox_unavailable``: a deployment fact the pipeline cannot
-    # see for itself (no HITL channel wired), named by the tool that needed it.
-    "hitl_unavailable": ("app.tools.builtin.ask",),
+    # see for itself (no HITL channel wired), named by the tool that needed it. T8.4's plan
+    # pair joins it for the same reason and with the same reading — "this build cannot change
+    # or approve a permission mode", not "this tool is broken".
+    "hitl_unavailable": ("app.tools.builtin.ask", "app.tools.builtin.plan"),
 }
 
 

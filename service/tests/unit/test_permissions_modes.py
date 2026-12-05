@@ -56,6 +56,12 @@ SHAPES: tuple[tuple[str, str, bool, bool, str | None], ...] = (
     # T8.3: asking a person moves nothing in the workspace, so it is read_only — which is
     # also what keeps ``ask_user`` from raising an approval on top of its own question.
     ("ask_user", "interactive", True, False, None),
+    # T8.4: the mode-switch pair, appended so the positional indices below do not move.
+    # ``meta`` is what makes them legal *from inside* plan mode (``_PLAN_OK_KINDS``'s stated
+    # reason for existing), and ``read_only`` is what makes the plan approval the only card —
+    # an ``ask`` on top of ``exit_plan_mode`` would be one decision interrupted twice.
+    ("enter_plan_mode", "meta", True, False, None),
+    ("exit_plan_mode", "meta", True, False, None),
 )
 
 ALLOW_POLICY = PermissionsPolicy(disallow_bypass=False)
@@ -113,6 +119,10 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         # read_only answers first, so the question is never itself gated (§13-D6: the
         # human is being asked, not the machine being permitted).
         "ask_user": ("allow", "attribute-default"),
+        # …and the pair that can move a thread *into* this mode is itself ungated: a tool
+        # that had to be approved to ask for approval is a deadlock.
+        "enter_plan_mode": ("allow", "attribute-default"),
+        "exit_plan_mode": ("allow", "attribute-default"),
     },
     PermissionMode.PLAN: {
         "read_file": ("allow", "attribute-default"),
@@ -132,6 +142,12 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         # A plan still asks the person: read_only short-circuits before the floor, and
         # ``interactive`` is in _PLAN_OK_KINDS anyway — planning out loud is the point.
         "ask_user": ("allow", "attribute-default"),
+        # The deadlock ``_PLAN_OK_KINDS`` exists to prevent, stated as cells: the exit is
+        # allowed from inside the mode it exits, because read_only short-circuits before the
+        # floor (and ``meta`` would be exempt anyway). Without these two rows a thread born in
+        # plan could never leave it.
+        "enter_plan_mode": ("allow", "attribute-default"),
+        "exit_plan_mode": ("allow", "attribute-default"),
     },
     PermissionMode.ACCEPT_EDITS: {
         "read_file": ("allow", "attribute-default"),
@@ -145,6 +161,8 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "bash": ("ask", "attribute-default"),
         "http_fetch": ("ask", "attribute-default"),
         "ask_user": ("allow", "attribute-default"),
+        "enter_plan_mode": ("allow", "attribute-default"),
+        "exit_plan_mode": ("allow", "attribute-default"),
     },
     PermissionMode.BYPASS: {
         "read_file": ("allow", "bypass"),
@@ -158,6 +176,8 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "bash": ("allow", "bypass"),
         "http_fetch": ("allow", "bypass"),
         "ask_user": ("allow", "bypass"),
+        "enter_plan_mode": ("allow", "bypass"),
+        "exit_plan_mode": ("allow", "bypass"),
     },
 }
 

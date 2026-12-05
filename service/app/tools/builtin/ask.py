@@ -446,10 +446,12 @@ async def ask_user(ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
     )
 
 
-#: The interactive tools of this build. One entry today; T8.4's
-#: ``enter_plan_mode``/``exit_plan_mode`` land here too (the plan approval is a different
-#: interrupt type but the same "the tool's execution is a wait" shape, so it will want the
-#: same ``self_bounded`` flag).
+#: The interactive tools of this build: one entry, and deliberately so. T8.4's
+#: ``enter_plan_mode``/``exit_plan_mode`` landed in ``plan.py`` rather than here even though
+#: ``exit_plan_mode`` shares the "the tool's execution is a wait" shape and the
+#: ``self_bounded`` flag: an answer to a question goes into the model's history, while a plan
+#: approval changes which rules the *next* calls are judged by. Same mechanism, different
+#: effect, different module.
 ASK_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     ToolSpec.builtin(
         "ask_user",

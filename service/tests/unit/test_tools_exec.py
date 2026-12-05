@@ -434,12 +434,17 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         BUILTIN_TOOL_SPECS,
         FS_TOOL_SPECS,
         NET_TOOL_SPECS,
+        PLAN_TOOL_SPECS,
         SEARCH_TOOL_SPECS,
         SHELL_TOOL_SPECS,
     )
 
     names = [spec.name for spec in BUILTIN_TOOL_SPECS]
-    assert len(names) == len(set(names)) == 11
+    # Thirteen, after T8.4's plan pair. The count is the assertion that matters, not the
+    # number: a new builtin has to be *stated* here, which is the same "a tool that joins the
+    # code must join the matrix" discipline ``test_permissions_modes`` enforces from the other
+    # side (and the reason ``_EXPECTED`` gains cells for both names in the same change).
+    assert len(names) == len(set(names)) == 13
     assert set(names) <= BUILTIN_TOOL_NAMES
     assert BUILTIN_TOOL_SPECS == (
         *FS_TOOL_SPECS,
@@ -447,6 +452,7 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         *SHELL_TOOL_SPECS,
         *NET_TOOL_SPECS,
         *ASK_TOOL_SPECS,
+        *PLAN_TOOL_SPECS,
     )
 
 
@@ -463,7 +469,11 @@ def test_only_the_hitl_tools_declare_themselves_self_bounded() -> None:
     from app.tools.builtin import BUILTIN_TOOL_SPECS
 
     bounded = {spec.name for spec in BUILTIN_TOOL_SPECS if spec.self_bounded}
-    assert bounded == {"ask_user"}, bounded
+    assert bounded == {"ask_user", "exit_plan_mode"}, bounded
+    # ``enter_plan_mode`` is deliberately NOT in the set: it waits for nobody (T8.4 makes the
+    # narrowing direction free), so it has no interrupt row to be bounded by and the
+    # dispatcher's ordinary execution timeout still applies to it. Adding the flag there would
+    # give a microsecond handler an unbounded run.
     # And each one is a tool whose wait a person answers, so it must never be
     # concurrency-safe: two live questions for one run would be one badge for two dialogs.
     for spec in BUILTIN_TOOL_SPECS:
@@ -512,6 +522,8 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
     assert registry.names == (
         "ask_user",
         "bash",
+        "enter_plan_mode",
+        "exit_plan_mode",
         "glob",
         "grep",
         "http_fetch",
@@ -522,8 +534,9 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
     # Zero findings, because since T6.8 the not-yet-implemented names default to
     # *disabled* in the schema (``app.config.schema._unimplemented_entry``): the shipped
     # config asks for these tools, gets them, and there is nothing to warn about — including
-    # no ``ask_user`` timeout warning, since nothing sets a ``timeout_s`` the tool would
-    # ignore (``ToolRegistry._limits`` reports that mismatch deliberately). The
+    # no ``ask_user``/``exit_plan_mode`` timeout warning, since nothing sets a ``timeout_s``
+    # the tools would ignore (``ToolRegistry._limits`` reports that mismatch deliberately).
+    # The
     # aggregate "enabled but nobody implements it" finding is still reachable — an
     # operator can switch one on early — and the next case drives it deliberately.
     assert registry.issues == ()

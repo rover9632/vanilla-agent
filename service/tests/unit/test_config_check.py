@@ -35,16 +35,14 @@ BIG_RAM = 128 * 1024**3
 #: The six builtin names this build declares but does not implement, so their catalog
 #: default is ``enabled: false`` (T6.8). ``test_config_schema.py`` pins this against
 #: ``BUILTIN_TOOL_SPECS``; here it is the expected shape of a default-catalog report.
-#: The catalog names with no handler in this build — `ask_user` left this list in T8.3,
-#: which is the "default flips in the same change as the handler" rule in
-#: ``app/config/schema.py`` being enforced from the other side.
+#: The catalog names with no handler in this build — `ask_user` left this list in T8.3 and
+#: the plan-mode pair in T8.4, which is the "default flips in the same change as the handler"
+#: rule in ``app/config/schema.py`` being enforced from the other side.
 _UNIMPLEMENTED_NAMES = frozenset(
     {
         "skill_load",
         "task",
         "todo_write",
-        "enter_plan_mode",
-        "exit_plan_mode",
     }
 )
 

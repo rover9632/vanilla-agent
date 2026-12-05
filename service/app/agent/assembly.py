@@ -163,9 +163,15 @@ from app.db.tool_calls import ToolCallRecord, ToolCallRepo
 from app.db.usage import UsageRepo
 from app.permissions.engine import PermissionEngine
 from app.permissions.grants import SessionGrantStore
+from app.permissions.thread_modes import (
+    ThreadModeStore,
+    enforceable_mode,
+    resolve_thread_mode,
+)
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
 from app.tools.builtin.ask import QuestionChannel
+from app.tools.builtin.plan import PlanChannel
 from app.tools.dispatcher import (
     ApprovalChannel,
     ArtifactWriter,
@@ -674,6 +680,7 @@ def build_context(
     tools: Sequence[Any] = (),
     skills: Sequence[Any] = (),
     clock: clock_mod.Clock | None = None,
+    mode_source: Callable[[PermissionMode], PermissionMode] | None = None,
 ) -> ContextBuilder:
     """Resolve thread-level intent against a snapshot, in one place for the whole
     HTTP surface.
@@ -690,6 +697,11 @@ def build_context(
     ``None`` on any of the three means "no opinion, use ``settings.yaml``" (§4's
     three-state scalars), which is why the return is a builder whose ``params`` are
     the resolved truth rather than the caller's inputs.
+
+    ``mode_source`` (T8.4) rides through untouched: this function resolves what the caller
+    asked for, and the source answers the different question of what is in force *per turn*.
+    Keeping them separate is what lets ``params.permission_mode`` stay the promised mode
+    while the rendered prompt follows a thread the user switched mid-run.
     """
     try:
         return ContextBuilder(
@@ -702,6 +714,7 @@ def build_context(
                 permission_mode=permission_mode,
             ),
             clock=clock,
+            mode_source=mode_source,
         )
     except ContextError as exc:
         raise InvalidRequestError(
@@ -771,6 +784,19 @@ class RunAssembler:
         #: ``hitl_unavailable`` to the model, because a tool that invents an answer is worse
         #: than a tool that cannot run.
         questions: QuestionChannel | None = None,
+        #: T8.4 seam: the process's thread-mode overrides. Injected rather than built here
+        #: for the grants argument — :meth:`app.hitl.plans.PlanModes.answer` (the resolve
+        #: path) has to write to the same object every live run reads, and one process has
+        #: one memory (ADR-014). Unlike ``grants``, ``None`` does NOT mean "no switching":
+        #: this assembler creates its own, because an assembler that could not read the
+        #: override would build runs in a mode its own prompt describes differently.
+        thread_modes: ThreadModeStore | None = None,
+        #: T8.4 seam: the channel the plan tools switch through
+        #: (:class:`app.tools.builtin.plan.PlanChannel`, implemented by
+        #: :class:`app.hitl.plans.PlanModes`). ``None`` is a real deployment posture, the same
+        #: reading as ``questions`` one line up: the tools answer ``hitl_unavailable`` rather
+        #: than reporting a switch this process could not make.
+        plans: PlanChannel | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -802,6 +828,13 @@ class RunAssembler:
         self._grants = grants if grants is not None else SessionGrantStore()
         self._approvals = approvals
         self._questions = questions
+        self._plans = plans
+        # Built when not injected, for the reason spelled out on the parameter: this object
+        # is one of the two readers, so "no store" is not a posture — it is a run whose
+        # prompt and gate could disagree with whatever the resolve endpoint wrote.
+        self._thread_modes = (
+            thread_modes if thread_modes is not None else ThreadModeStore()
+        )
         if not self._tools_ready:
             # One INFO line, at boot, naming what is missing. The alternative — a
             # silent tool-less run — is how T6.6's hand-off note predicted this would
@@ -1302,7 +1335,11 @@ class RunAssembler:
         mode), so the engine cannot disagree with the prompt's mode sentence (T4.3's
         MODE_NOTES), plus the process's grant store (T7.4) — which outlives the run
         but is keyed by the run's snapshot generation, so a reload still cannot leak
-        an approval into a generation that did not mint it. The factory seam (T7.3)
+        an approval into a generation that did not mint it. **The mode store (T8.4) is
+        injected beside it and reads the same way**: ``mode`` is the birth value (already
+        override-resolved by :meth:`_context`), while the gate re-reads the thread per call
+        — so the two objects built here, this dispatcher's gate and the builder's
+        ``mode_source``, consult one memory and cannot drift apart. The factory seam (T7.3)
         lets a test substitute an ungated or scripted gate without editing
         production behavior; a substituted gate has no store unless its factory
         builds one.
@@ -1322,7 +1359,17 @@ class RunAssembler:
         gate = (
             self._gate_factory(snapshot, mode)
             if self._gate_factory is not None
-            else PermissionEngine(snapshot=snapshot, mode=mode, grants=self._grants)
+            else PermissionEngine(
+                snapshot=snapshot,
+                mode=mode,
+                grants=self._grants,
+                # T8.4: the same store the resolve endpoint writes, so a plan approval that
+                # landed mid-run changes what the *next* call in this run is allowed to do —
+                # which is the whole product ("批准后写工具解禁"), not a side effect of it.
+                # A substituted gate (the test seam) has no store unless its factory builds
+                # one, exactly as it has no grant store unless it asks for one.
+                thread_modes=self._thread_modes,
+            )
         )
         return ToolDispatcher(
             principal=principal,
@@ -1338,6 +1385,7 @@ class RunAssembler:
             gate=gate,
             approvals=self._approvals,
             questions=self._questions,
+            plans=self._plans,
             resumed_calls=resumed_calls,
         )
 
@@ -1358,16 +1406,54 @@ class RunAssembler:
         snapshot's allowlist because a *thread* can be older than the config.
         ``POST /threads`` passes nothing because it only asks the builder whether the
         model and mode are allowed.
+
+        T8.4 makes this the one place a thread's mode is decided for a run, twice over: the
+        **birth** value (so ``run.started``, ``params_json`` and the gate all start from it)
+        and the **per-turn source** (so the prompt cannot fall behind a switch the same run
+        is enforcing). Both go through the clamp in :mod:`app.permissions.thread_modes`, so
+        an override that this snapshot stopped offering is invisible here *and* to the gate —
+        one refusal, two readers, no way for the prompt to describe a mode nothing enforces.
         """
+        override = enforceable_mode(
+            self._thread_modes,
+            snapshot=snapshot,
+            # ``str`` because Principal/Thread carry UUIDs and the store's key is canonical
+            # text (the grants lookup does the same). A thread's override belongs to its
+            # owner alone: ``thread.user_id`` is why a foreign row cannot be switched.
+            user_id=str(thread.user_id),
+            thread_id=thread.id,
+        )
         return build_context(
             snapshot,
             model=thread.model,
             temperature=thread.temperature,
-            permission_mode=thread.permission_mode,
+            permission_mode=(
+                thread.permission_mode if override is None else override.value
+            ),
             tools=tools,
             skills=self._skills,
             clock=self._clock,
+            mode_source=self._mode_source(snapshot, thread),
         )
+
+    def _mode_source(
+        self, snapshot: ConfigSnapshot, thread: Thread
+    ) -> Callable[[PermissionMode], PermissionMode]:
+        """The builder's per-turn read (T8.4). A method rather than a lambda at the call
+        site because the same three identity arguments are used twice in this class, and a
+        closure that got one of them wrong would switch *another thread's* mode into this
+        run's prompt — a bug no type checker sees."""
+
+        def source(birth: PermissionMode) -> PermissionMode:
+            return resolve_thread_mode(
+                self._thread_modes,
+                snapshot=snapshot,
+                user_id=str(thread.user_id),
+                thread_id=thread.id,
+                fallback=birth,
+            )
+
+        return source
 
     async def _history(self, principal: Principal, thread_id: str) -> list[Message]:
         """Every message row of the thread, paged forward.

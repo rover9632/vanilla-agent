@@ -3,8 +3,10 @@
 §7 gives HITL a single answer route — ``POST /interrupts/{iid}/resolve`` — because ADR-012
 made the four kinds one mechanism. That leaves one question this file exists to answer in
 exactly one place: **which handler gets the answer.** Leaving it to the route would spread
-an ``if/elif`` over M8's remaining milestones (T8.4's plan approval arrives next), and a
-kind that nobody routed is a kind whose rows sit pending until they expire.
+an ``if/elif`` over M8's milestones, and a kind that nobody routed is a kind whose rows sit
+pending until they expire. Since T8.4 three of the four are routed; the fourth
+(``elicitation``) belongs to MCP's client, not to this server, so its 400 is permanent rather
+than pending.
 
 The rule it enforces is the boring but load-bearing one: the **row** decides the handler,
 never the request. A client that sent a permission-shaped answer to a question row gets a
@@ -29,14 +31,16 @@ from app.core.principal import Principal
 from app.db.interrupts import InterruptRepo
 from app.hitl.interrupts import Interrupt, Resolution
 from app.hitl.permission import PermissionApprovals
+from app.hitl.plans import PlanModes
 from app.hitl.prompts import PermissionScope
 from app.hitl.questions import QuestionAsks
 
-#: Which milestone or module owns each kind that this build cannot answer yet. Reported in
-#: the 400 because "not yet" and "not ever" are different instructions to a caller — and
-#: the difference is exactly what a frontend decides its button does about.
+#: Which milestone owns each kind this build cannot answer. Reported in the 400 because
+#: "not yet" and "not ever" are different instructions to a caller — and the difference is
+#: exactly what a frontend decides its button does about. One entry left as of T8.4:
+#: ``elicitation`` is answered by the *remote MCP server's client*, per ADR-007's split, so
+#: it is not merely unimplemented here.
 _UNIMPLEMENTED: dict[str, str] = {
-    "plan_approval": "T8.4",
     "elicitation": "T11.x",
 }
 
@@ -50,6 +54,7 @@ class InterruptAnswers:
         interrupts: InterruptRepo,
         permission: PermissionApprovals,
         questions: QuestionAsks | None = None,
+        plans: PlanModes | None = None,
     ) -> None:
         self._interrupts = interrupts
         self._permission = permission
@@ -57,6 +62,10 @@ class InterruptAnswers:
         #: that assembles a router slice). A ``question`` row then refuses by name rather
         #: than being silently answered by the wrong handler.
         self._questions = questions
+        #: The plan kind's handler (T8.4), optional for the same reason: a harness that
+        #: assembles this router without the plan channel gets a named refusal instead of a
+        #: switch applied by whoever happens to be wired.
+        self._plans = plans
 
     async def answer(
         self,
@@ -82,6 +91,18 @@ class InterruptAnswers:
             raise NotFoundError("interrupt not found")
         if prior.type == "permission":
             return await self._permission.answer(
+                principal, interrupt_id, response=response, scope=scope, ip=ip
+            )
+        if prior.type == "plan_approval":
+            if self._plans is None:
+                raise InvalidRequestError(
+                    "this build cannot answer a plan approval interrupt",
+                    details={
+                        "interrupt_type": prior.type,
+                        "reason": "no PlanModes channel was wired",
+                    },
+                )
+            return await self._plans.answer(
                 principal, interrupt_id, response=response, scope=scope, ip=ip
             )
         if prior.type == "question":

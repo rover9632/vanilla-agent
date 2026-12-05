@@ -2,20 +2,24 @@
 
 :mod:`app.db.interrupts` keeps two JSON blobs per wait — ``prompt_json`` (what was
 asked) and ``response_json`` (what was answered) — and this module is the vocabulary
-for the two kinds wired so far: ``type='permission'`` (T8.2) and ``type='question'``
-(T8.3). The other two (``plan_approval`` T8.4, ``elicitation`` T11.x) add their models
-here rather than inventing dicts at their call sites, because the row is read by
+for the three kinds wired so far: ``type='permission'`` (T8.2), ``type='question'``
+(T8.3) and ``type='plan_approval'`` (T8.4). The last one (``elicitation``, T11.x) adds its
+models here rather than inventing dicts at their call sites, because the row is read by
 *someone else* in every case — the dialog, the trace, a resumed run's adoption path —
 and an undocumented dict is a contract that fails at the first rename.
 
-The two kinds differ in **who authors the question**, and that difference is why their
-models are not one model: a permission prompt is written by the permission engine from
+The kinds differ in **who authors the question and what the answer unlocks**, and that is
+why they are not one model: a permission prompt is written by the permission engine from
 the run's configuration (so it carries ``mode``/``reason``/``grant_pattern`` and is
 subject to §13-D6's audience rule), while a question prompt is a projection of what the
 **model** asked for in its tool call, which the server bounds and completes
 (:func:`question_prompt` adds the one field the caller never owns,
-:attr:`QuestionItem.allow_other`). Both are frozen and ``extra="forbid"`` for the same
-reason: the row outlives the code that wrote it.
+:attr:`QuestionItem.allow_other`). A plan prompt is the third shape and the only one whose
+payload is *both*: the plan document is the model's words, while the
+:attr:`PlanPrompt.modes` it may be switched to are computed from the snapshot by the channel
+— which is why :class:`PlanAnswer` accepts a mode but never a plan, and why that list has to
+live on the row rather than be re-derived when the answer lands. All of them are frozen and
+``extra="forbid"`` for the same reason: the row outlives the code that wrote it.
 
 Why typed at all, when :class:`app.agent.events.InterruptRaisedPayload` keeps
 ``prompt: dict``: the event envelope serves four kinds with one model and cannot
@@ -36,6 +40,7 @@ unreachable from these fields, and ``tests/unit/test_hitl_permission.py`` guards
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -328,6 +333,143 @@ class QuestionAnswer(BaseModel):
         }
 
 
+# ---------------------------------------------------------------------------
+# type='plan_approval' — the mode switch a plan unlocks (docs/plan.md T8.4)
+# ---------------------------------------------------------------------------
+
+#: How much the channel's own sentence on a plan card may carry. Authored by
+#: :mod:`app.hitl.plans` (never by the model, never by a rule), so unlike the plan text this
+#: bound lives with the row rather than with the provider schema.
+PLAN_PROMPT_REASON_MAX_CHARS: Final = 600
+
+#: How many modes one card may offer. ``PermissionMode`` has four members and two are
+#: excluded by rule (``plan`` — the mode being left — and ``bypass`` — §13-D6's operator
+#: tier, unreachable from a dialog), so two is today's real maximum and this is the ceiling
+#: that keeps a future enum member from turning an approval card into a mode picker.
+PLAN_MODE_OFFER_MAX: Final = 4
+
+#: The card's copy of the plan document. Bounded by the tool's own limit
+#: (:data:`app.tools.builtin.plan.PLAN_TEXT_MAX_CHARS`), which is the number the model reads
+#: in its schema — a second, larger bound here would be a promise the tool could never reach,
+#: and a smaller one would raise in the repo layer instead of refusing the call.
+from app.tools.builtin.plan import (
+    PLAN_MODE_MAX_CHARS,
+    PLAN_TEXT_MAX_CHARS,
+)
+
+
+class PlanPrompt(BaseModel):
+    """What one ``exit_plan_mode`` call asked the user.
+
+    Two documents in one row, which is why the model exists: the **plan** (what they are
+    approving) and the **offer set** (what approving it will do). The second is as
+    load-bearing as the first and must be read back from the row when the answer arrives —
+    a mode the user was never shown cannot be the mode they chose, exactly as a
+    ``grant_pattern`` nobody quoted cannot be remembered (:mod:`app.hitl.permission`), and
+    for the same reason: accepting it from the request would turn one click into a widening.
+
+    ``reason`` is the channel's sentence for *why this is being asked now*, written to the
+    same audience rule as :attr:`PermissionPrompt.reason` (§13-D6: mechanism, never a
+    configuration's identity — and a plan card has no rule behind it at all, so the field
+    cannot even name the category).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: The tool that asked (``exit_plan_mode``) — the same string ``tool_call.tool_name``
+    #: holds, so a card and a trace row describe one call.
+    tool: str
+    #: The mode being left. A *name*, not a file or a rule: the mode is the user's own
+    #: creation-time choice, and the card explaining it leaks nothing.
+    from_mode: Annotated[str, Field(min_length=1, max_length=PLAN_MODE_MAX_CHARS)]
+    #: The modes an approval may put in its place, in the order a dialog should present them.
+    #: :func:`app.hitl.plans.offered_modes` derives this from the snapshot and guarantees
+    #: non-empty (an empty set means the tool answers a state reply instead of asking), plus
+    #: ``modes[0]`` is the answer an omitted :attr:`PlanAnswer.mode` resolves to — the
+    #: safest, not the first one a config file happened to list.
+    modes: Annotated[list[str], Field(min_length=1, max_length=PLAN_MODE_OFFER_MAX)]
+    #: The plan document, verbatim after the tool stripped its outer padding.
+    plan: Annotated[str, Field(min_length=1, max_length=PLAN_TEXT_MAX_CHARS)]
+    reason: Annotated[str, Field(max_length=PLAN_PROMPT_REASON_MAX_CHARS)] = ""
+
+
+class PlanAnswer(BaseModel):
+    """What a human answered a :class:`PlanPrompt` with (§7's ``response`` body).
+
+    ``mode`` is the user's choice, and it is checked against the row's
+    :attr:`PlanPrompt.modes` — never against this model. No ``pattern``, no ``scope``, no
+    free text:
+
+    * **no ``scope``**: a mode switch already has exactly one lifetime (this thread, this
+      process), so there is no "once versus session" to ask. A resolve request that brings
+      the field for this kind is refused by name, as a question's is.
+    * **no free text**: same argument as :class:`PermissionAnswer` — an approval's
+      model-readable sentence belongs to the server, and a text box on a confirm button is a
+      prompt-injection channel with a UI on it. The plan *document* is already on screen; the
+      answer is a choice, not a conversation (that is what ``ask_user`` is for).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: ``allow``/``deny`` reuse :data:`PermissionAnswer`'s spellings rather than inventing
+    #: ``approve``/``reject``: the frontend's buttons and ``AuditAction`` both mean "a human
+    #: answered a HITL request with a yes or a no", and two vocabularies for that would be a
+    #: second dialog state machine to render.
+    decision: Literal["allow", "deny"]
+    mode: Annotated[str, Field(max_length=PLAN_MODE_MAX_CHARS)] | None = None
+
+    @property
+    def approved(self) -> bool:
+        return self.decision == "allow"
+
+    def as_response(self, *, enforced: str | None = None) -> dict[str, Any]:
+        """The ``response_json`` form, carrying only the mode that **will be enforced**.
+
+        ``enforced`` is passed in rather than read back off :attr:`mode` deliberately: the
+        caller (:meth:`app.hitl.plans.PlanModes.answer`) is the place that resolves both
+        "the user said allow and named no mode" (→ the safest offered mode) and "the offered
+        mode is not one this build can name" (→ nothing), so the row stores the server's
+        answer and not the shape of the request that arrived. Falling back to
+        :attr:`self.mode` here would re-admit exactly the value the caller refused.
+
+        A denial stores no mode at all: an unanswered "no" must never be readable as a switch,
+        which is :meth:`PermissionAnswer.as_response` dropping ``scope`` for the same reason.
+        """
+        if self.decision == "deny":
+            return {"decision": "deny"}
+        resolved = enforced
+        if not resolved:
+            # The prompt was unreadable, so no mode could be named. Storing ``""`` would give
+            # the next reader an empty-string mode to mistake for a choice — and
+            # :func:`app.hitl.plans._resolved_mode` would then report a switch that never
+            # happened. The absence IS the record: an approval with no mode to enforce.
+            return {"decision": "allow"}
+        return {"decision": "allow", "mode": resolved}
+
+
+def plan_prompt(
+    *,
+    tool: str,
+    from_mode: str,
+    modes: Sequence[str],
+    plan: str,
+    reason: str,
+) -> PlanPrompt:
+    """The one place a plan card's row is written.
+
+    Thin by design — every argument is computed by the caller, and this function's job is
+    that a future field added to :class:`PlanPrompt` forces a change at the single call site
+    instead of silently defaulting to something the user was never shown.
+    """
+    return PlanPrompt(
+        tool=tool,
+        from_mode=from_mode,
+        modes=[mode for mode in modes if mode.strip()][:PLAN_MODE_OFFER_MAX],
+        plan=plan,
+        reason=reason,
+    )
+
+
 def question_prompt(args: AskUserArgs) -> QuestionPrompt:
     """Validated ``ask_user`` arguments as the question a row records.
 
@@ -400,10 +542,14 @@ def permission_prompt(ask: PermissionAsk) -> PermissionPrompt:
 
 __all__ = [
     "BASE_SCOPE",
+    "PLAN_MODE_OFFER_MAX",
+    "PLAN_PROMPT_REASON_MAX_CHARS",
     "PROMPT_TARGET_MAX_CHARS",
     "PermissionAnswer",
     "PermissionPrompt",
     "PermissionScope",
+    "PlanAnswer",
+    "PlanPrompt",
     "QuestionAnswer",
     "QuestionAnswerItem",
     "QuestionItem",
@@ -411,5 +557,6 @@ __all__ = [
     "QuestionPrompt",
     "display_target",
     "permission_prompt",
+    "plan_prompt",
     "question_prompt",
 ]

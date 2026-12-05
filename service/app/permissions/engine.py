@@ -18,6 +18,21 @@ so the rules themselves are still user-blind; the tests pin both halves (a
 deny answers every principal alike, and a grant never crosses a
 user/thread/generation boundary).
 
+**T8.4 adds a second identity read, and it is a different kind of one.** A thread's
+*mode* can now be switched at runtime — by a ``plan_approval`` interrupt the user answered
+(:mod:`app.hitl.plans`) — so the mode this gate composes with comes from
+:func:`app.permissions.thread_modes.resolve_thread_mode` instead of from ``self._mode``
+alone. What stayed true: the **rules** are still snapshot-only (``modes.decide`` receives a
+mode and nothing else, so T7.3's isolation acceptance survives — it moved one line up, to
+"which mode is an input"), the override can never lift an operator ``deny`` (rule layer
+outranks every mode, ``modes.py:208``), and it can never reach ``bypass`` (the clamp refuses
+overrides naming it, §13-D6). What changed, and must be said plainly: identity can now move
+the whole composition, not one bit — a thread approved into ``plan`` is refused writes it
+would otherwise be *asked* about, and a thread approved out of ``plan`` is asked about writes
+the floor used to refuse. That is the feature; it is also why the same resolved value must
+reach the system prompt (:mod:`app.agent.context`), or the model reads one promise while
+being enforced under another.
+
 Failure posture: everything raised here propagates to the dispatcher, which
 records the call ``failed``/``gate_error`` — fail closed, never a silent
 pass. That includes :class:`app.permissions.modes.ModePolicyError` (a mode
@@ -27,7 +42,9 @@ exceptions from ``spec.target_for`` (a tool that cannot name its own target
 must not be guessed at — T6.1's rule, inherited through this call).
 :class:`app.permissions.grants.SessionGrantStore` cannot contribute a raise at
 match time: patterns are compiled at the write, so a stored grant is a pattern
-that already parsed.
+that already parsed. :class:`~app.permissions.thread_modes.ThreadModeStore` cannot
+either: an unenforceable override is clamped to the run's birth mode, not raised,
+because one of its readers is the prompt builder on a live path.
 
 Grants (T7.4) sit between :meth:`evaluate` and :func:`project`, never inside
 ``modes.decide`` — the mode layer is config-only and grants are process state.
@@ -72,6 +89,10 @@ from app.permissions.grants import (
     SessionGrantStore,
     covers,
     grantable_pattern,
+)
+from app.permissions.thread_modes import (
+    ThreadModeStore,
+    resolve_thread_mode,
 )
 from app.permissions.types import (
     PermissionResult,
@@ -227,6 +248,11 @@ class PermissionEngine:
     process's and this object's is the run's. ``None`` — the unit-test default
     and a legitimate deployment posture — means no call is ever remembered, so
     every ask offers ``once`` and nothing else.
+
+    ``thread_modes`` is the same argument for T8.4's mode override: one instance for the
+    whole process (the resolve endpoint writes it, every live run reads it), and ``None``
+    means the run cannot be switched at all — which is what a build without the plan
+    channel is, so the birth mode answers and nothing here pretends otherwise.
     """
 
     def __init__(
@@ -235,16 +261,50 @@ class PermissionEngine:
         snapshot: ConfigSnapshot,
         mode: PermissionMode,
         grants: SessionGrantStore | None = None,
+        thread_modes: ThreadModeStore | None = None,
     ) -> None:
         self._snapshot = snapshot
         self._mode = mode
         self._grants = grants
+        self._thread_modes = thread_modes
 
     @property
     def mode(self) -> PermissionMode:
-        """The run's mode — T8.2's interrupt prompt renders it beside the
-        decision, and the assembly keeps one source for both objects."""
+        """The mode this run was **born** with — the thread-row value, frozen with the
+        snapshot (invariant #6).
+
+        Not the mode decisions are composed under once a plan approval has switched the
+        thread: that one is per-call and comes from :meth:`_effective_mode`, because a
+        run outlives the wait and the switch belongs to the conversation, not to the run.
+        The two are deliberately both reachable: a trace that cannot say "this run started
+        in ``plan`` and was moved out of it at turn 4" cannot explain the calls it holds.
+        """
         return self._mode
+
+    def _effective_mode(self, ctx: ToolContext) -> PermissionMode:
+        """What this thread is enforced under for this call.
+
+        One call, one read, five users (:meth:`evaluate` passes the result to
+        ``modes.decide``, to :func:`_reason``, into :class:`PermissionResult` and — through
+        it — into :class:`PermissionAsk`). Asking per site would be five chances for the
+        decision, the sentence, the card and the record to name different modes.
+
+        No store wired means no identity read either — the same short-circuit
+        :meth:`_grant_hit` uses, and it is what keeps T7.3's claim testable: an engine
+        built without the process's mode store is a pure function of
+        (snapshot, mode, spec, args), provable with a principal that has no ``user_id``.
+        """
+        if self._thread_modes is None:
+            return self._mode
+        return resolve_thread_mode(
+            self._thread_modes,
+            snapshot=self._snapshot,
+            # ``str`` because Principal.user_id is a UUID and the store's key is the same
+            # canonical text every other repo in app/db uses (grants.py's lookup does this).
+            user_id=str(ctx.principal.user_id),
+            thread_id=ctx.thread_id,
+            fallback=self._mode,
+        )
 
     def evaluate(
         self,
@@ -254,15 +314,22 @@ class PermissionEngine:
     ) -> PermissionResult:
         """The full decision for one call.
 
-        ``ctx`` reaches this method's output through one expression — the grant
-        lookup in :meth:`_grant_hit` — and never through ``modes.decide``, which
-        still sees only (snapshot, mode, spec, args). That is the boundary T7.3's
+        ``ctx`` reaches this method's output through two expressions: the grant
+        lookup in :meth:`_grant_hit`, and the mode override in
+        :meth:`_effective_mode` — and never through ``modes.decide``, which still
+        sees only (snapshot, mode, spec, args). That is the boundary T7.3's
         isolation acceptance rests on: the *rules* are user-blind, and identity
-        can only ever select a previously-given approval of the same thread.
+        can select a previously-given approval or a previously-approved mode of
+        the same thread, nothing more.
         """
         target = spec.target_for(args)
+        # T8.4: resolved ONCE, then handed to every consumer below — the composition, the
+        # sentence, the result record, and through it the approval card. Five readers of
+        # one value is what keeps "the card says plan" and "the gate enforced acceptEdits"
+        # from being two facts about one call.
+        mode = self._effective_mode(ctx)
         outcome = modes.decide(
-            mode=self._mode,
+            mode=mode,
             policy=self._snapshot.permissions.policy,
             rules=self._snapshot.permissions.rules,
             origins=self._snapshot.rule_origins,
@@ -282,23 +349,24 @@ class PermissionEngine:
             match=match,
             tool_name=spec.name,
             kind=spec.kind.value,
-            mode=self._mode,
+            mode=mode,
             read_only=spec.read_only,
         )
         suggested_grant: Literal["once", "session"] | None = None
         grant_pattern: str | None = None
 
         if decision is PermissionEffect.ASK:
-            # The one identity-dependent step in this method, and it can only
-            # ever turn an ask into an allow: a deny (rule or plan floor) never
-            # reaches this branch, so no approval can override it (module
-            # docstring; ``PermissionResult.__post_init__`` pins the same).
+            # The identity-dependent step *inside* the mode composition, and it can
+            # only ever turn an ask into an allow: a deny — authored rule or plan floor
+            # under the mode the user left it in — never reaches this branch, so no
+            # grant can override it (module docstring; ``PermissionResult.__post_init__``
+            # pins the same). The mode itself was resolved above, before any of this.
             hit = self._grant_hit(ctx, spec.name, target)
             if hit is not None:
                 decision = PermissionEffect.ALLOW
                 grant_pattern = hit.pattern
                 reason = _grant_reason(
-                    grant=hit, match=match, kind=spec.kind.value, mode=self._mode
+                    grant=hit, match=match, kind=spec.kind.value, mode=mode
                 )
             else:
                 scope = self._scope(spec.name, target, match)
@@ -311,7 +379,10 @@ class PermissionEngine:
         return PermissionResult(
             decision=decision,
             rule=rule,
-            mode=self._mode,
+            # The mode this decision was composed UNDER, which since T8.4 is not always
+            # the mode the run was promised at birth. ``tool_call`` evidence and the
+            # approval card both read this field, so both tell the truth about the switch.
+            mode=mode,
             reason=reason,
             suggested_grant=suggested_grant,
             grant_pattern=grant_pattern,
@@ -382,10 +453,12 @@ class PermissionEngine:
         out through :attr:`GateDecision.ask`.
 
         The prompt is built here rather than in :meth:`evaluate` because the tool's name
-        and kind are the caller's inputs, not snapshot data, and it is built from
-        :attr:`PermissionResult.target` rather than a second ``spec.target_for(args)``
-        call — the card must quote the string the rule actually matched, and re-deriving
-        a permission principal is a second answer to one question.
+        and kind are the caller's inputs, not snapshot data, and every field is read off
+        :class:`PermissionResult` rather than re-derived — the target because re-running
+        ``spec.target_for`` would be a second answer to one question, and the **mode**
+        (T8.4) because ``self._mode`` is the birth value: a thread whose plan approval
+        moved it out of ``plan`` would otherwise be shown a card claiming ``mode: plan``
+        for a call the floor had already stopped applying. One decision, one mode, one card.
         """
         result = self.evaluate(ctx, spec, args)
         ask = (
@@ -393,7 +466,7 @@ class PermissionEngine:
                 tool=spec.name,
                 kind=spec.kind.value,
                 target=result.target,
-                mode=self._mode.value,
+                mode=result.mode.value,
                 reason=result.reason,
                 grant_pattern=result.grant_pattern,
                 suggested_grant=result.suggested_grant,

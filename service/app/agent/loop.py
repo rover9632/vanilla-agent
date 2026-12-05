@@ -753,6 +753,15 @@ async def _announce_running(
             "turn_budget": turn_budget,
             "wall_clock_s": params.wall_clock_s,
             "config_version": params.config_version,
+            # The mode the run was **born** under, which since T8.4 is not necessarily the
+            # mode it ends under: a plan approval mid-run moves the thread, and this frame is
+            # written before any tool has run. The other two records say their own moments —
+            # ``run.params_json`` carries ``permission_mode_live`` (the mode of the last
+            # assembled request) plus the ``mode_switch_in_session`` note — and on a resumed
+            # run this frame appears **twice**, the second time reporting the mode the
+            # resuming generation resolved from the store (see
+            # :meth:`app.agent.assembly.RunAssembler.resume`). Three timestamps, one fact
+            # each, no key meaning two tenses.
             "permission_mode": params.permission_mode.value,
             "tools": len(deps.context.tools),
             "history": history_len,

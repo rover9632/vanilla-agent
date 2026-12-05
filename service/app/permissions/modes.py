@@ -99,9 +99,14 @@ _PLAN_FLOOR_KINDS: Final[frozenset[str]] = frozenset({"write", "exec", "network"
 
 #: Plan-mode kinds that never touch the workspace, so the planning run may
 #: still use them (``todo_write``, ``ask_user``; ``enter/exit_plan_mode`` is
-#: the deadlock this exemption exists for). M8 re-checks this list when the
-#: tools exist; ``agent`` is NOT in it — a plan does not delegate (the
-#: sub-run's mode inheritance is T10.3's, until then: deny).
+#: the deadlock this exemption exists for, and T8.4 is what made it real: both
+#: plan tools are ``kind=meta``, so a run born in ``plan`` can ask to leave it,
+#: and a run that left it can ask to come back). Re-checked as T8.4 landed — the
+#: list did not need to grow, and both tools are additionally ``read_only``, which
+#: the attribute table answers first. ``agent`` is NOT in it: a plan does not
+#: delegate (the sub-run's mode inheritance is T10.3's, until then: deny), and
+#: T10.3 must also decide whether a sub-run shares its parent's switched mode
+#: rather than silently rewriting the thread it was spawned in.
 _PLAN_OK_KINDS: Final[frozenset[str]] = frozenset({"meta", "interactive"})
 
 #: Which of the composition steps answered. ``rule`` is the only layer that

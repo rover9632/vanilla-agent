@@ -1018,6 +1018,7 @@ def test_default_disabled_names_are_exactly_the_unimplemented_ones() -> None:
     }
     assert disabled_default == set(BUILTIN_TOOL_NAMES) - implemented
     assert implemented.isdisjoint(disabled_default)
-    # Five, not six: T8.3's `ask_user` left this set in the same change that gave it a
-    # handler, which is the rule above being exercised rather than described.
-    assert len(disabled_default) == 5, "M8–M10's remaining set, no more and no fewer"
+    # Three, not five: `ask_user` left this set in T8.3 and the plan-mode pair in T8.4, each
+    # in the same change that gave it a handler — the rule above being exercised rather than
+    # described. What remains is exactly M8's todo_write plus T9.2/M10.
+    assert len(disabled_default) == 3, "M8–M10's remaining set, no more and no fewer"

@@ -61,6 +61,12 @@ class AuditAction(StrEnum):
     LOGOUT = "logout"  # T3.2
     PASSWORD_CHANGED = "password_changed"  # T3.2 (/auth/password + sessions revoked)
     SESSION_GRANT = "session_grant"  # §8.9: grant 只进内存，痕迹在这
+    # T8.4: the same argument one layer up. A plan approval can move a thread to another
+    # permission mode, and that mode lives only in process memory — so without this row,
+    # "which conversations is this process currently enforcing loosely, and who said so" has
+    # no answer after the fact. ``target`` is ``plan->acceptEdits``: mode names only, never a
+    # file or rule location (§13-D6).
+    THREAD_MODE = "thread_mode"
     APPROVE = "approve"  # T8.2: resolve(allow) 带身份
     DENY = "deny"  # T8.2: resolve(deny)
     RELOAD = "reload"  # T5.2: SIGHUP outcome (incl. refusals)

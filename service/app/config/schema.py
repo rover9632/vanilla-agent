@@ -489,23 +489,26 @@ class ToolCatalog(BaseModel):
     grep: ToolEntry = Field(default_factory=ToolEntry)
     bash: BashToolEntry = Field(default_factory=BashToolEntry)
     http_fetch: HttpFetchToolEntry = Field(default_factory=HttpFetchToolEntry)
-    # —— declared, not yet built (T6.8) ——
-    # These five default to **disabled**, unlike every name above, and the asymmetry is
+    # —— declared, and built as of M8 (T6.8 named the split) ——
+    # These names default to **disabled**, unlike every name above, and the asymmetry is
     # the point: `ToolEntry.enabled`'s permissive default exists so a tree that says
     # nothing about a tool gets the tool, which is meaningless for a name no build
     # implements — it would report as enabled in `config-check` and `GET /capabilities`
-    # while the model could never call it. The implementation milestone (M8 for
-    # `todo_write`/the plan-mode pair, T9.2 for `skill_load`, M10 for `task`) flips the
-    # default in the same change that adds the handler, so a capability cannot switch
-    # itself on before the code for it exists. `ask_user` left this list in T8.3, which
-    # is that same-change flip — and `test_config_schema.py` is what proves it was not
-    # done ahead of the handler.
+    # while the model could never call it. The implementation milestone flips the default in
+    # the same change that adds the handler, so a capability cannot switch itself on before
+    # the code for it exists: `ask_user` left this list in T8.3 and the plan-mode pair in
+    # T8.4, which is that rule being exercised rather than described, and
+    # `test_config_schema.py` is what proves it was never done ahead of a handler. Remaining:
+    # `todo_write` (M8), `skill_load` (T9.2), `task` (M10).
     ask_user: ToolEntry = Field(default_factory=ToolEntry)
+    # …and the plan-mode pair left with T8.4's handlers (``app/tools/builtin/plan.py``): the
+    # runtime switch needs an entry, not just a mode. Three names remain, for
+    # ``skill_load``/``task``/``todo_write``.
+    enter_plan_mode: ToolEntry = Field(default_factory=ToolEntry)
+    exit_plan_mode: ToolEntry = Field(default_factory=ToolEntry)
     skill_load: ToolEntry = Field(default_factory=_unimplemented_entry)
     task: ToolEntry = Field(default_factory=_unimplemented_entry)
     todo_write: ToolEntry = Field(default_factory=_unimplemented_entry)
-    enter_plan_mode: ToolEntry = Field(default_factory=_unimplemented_entry)
-    exit_plan_mode: ToolEntry = Field(default_factory=_unimplemented_entry)
 
 
 #: Derived from the catalog above — the single authoritative builtin tool

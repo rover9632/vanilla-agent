@@ -632,11 +632,11 @@ def test_the_replies_value_refuses_incoherent_reports() -> None:
 
 async def test_an_unrouted_kind_names_the_milestone_that_answers_it(h: Harness) -> None:
     created = await h.interrupts.create(
-        U1, RUN_ID, type="plan_approval", prompt={"plan": "…"}, timeout_s=60.0
+        U1, RUN_ID, type="elicitation", prompt={"schema": {}}, timeout_s=60.0
     )
     with pytest.raises(InvalidRequestError) as excinfo:
         await h.answers.answer(U1, created.id, response={"approved": True})
-    assert excinfo.value.details["lands_with"] == "T8.4"  # type: ignore[attr-defined]
+    assert excinfo.value.details["lands_with"] == "T11.x"  # type: ignore[attr-defined]
 
 
 async def test_a_question_is_not_answered_by_the_approval_handler(h: Harness) -> None:

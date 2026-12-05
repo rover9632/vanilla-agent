@@ -32,6 +32,7 @@ from app.config.schema import (
 )
 from app.config.snapshot import ConfigSnapshot
 from app.core.clock import DEFAULT_FAKE_START
+from app.core.principal import Principal
 from app.permissions.engine import PermissionEngine, project
 from app.permissions.modes import ModePolicyError
 from app.permissions.types import PermissionResult
@@ -368,6 +369,142 @@ def test_engine_exposes_the_run_mode() -> None:
     # promised exactly one source for both objects.
     engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.PLAN)
     assert engine.mode is PermissionMode.PLAN
+
+
+# ---------------------------------------------------------------------------
+# T8.4: the mode a call is composed under can be the thread's switched one
+# ---------------------------------------------------------------------------
+
+
+def pctx(user: str = "user-1", thread: str = "thread-1") -> Any:
+    """Identity-shaped, with a real :class:`~app.core.principal.Principal`: reading the
+    mode override needs ``principal.user_id``, which the plain-string ``ctx`` above
+    deliberately does not carry (no store wired there ⇒ that field is never touched)."""
+    return SimpleNamespace(principal=Principal(user), thread_id=thread, run_id="run-1")
+
+
+def modes_store(mode: PermissionMode | None, *, generation: int = 1) -> Any:
+    from app.permissions.thread_modes import ThreadModeStore
+
+    store = ThreadModeStore()
+    if mode is not None:
+        store.set_mode(
+            user_id="user-1", thread_id="thread-1", mode=mode, generation=generation
+        )
+    return store
+
+
+async def test_an_override_into_plan_moves_ask_to_the_floor() -> None:
+    """A ``default`` run on a thread the model switched into plan: writes are refused, not
+    asked about — the same composition as a thread born in plan, reached a different way."""
+    engine = PermissionEngine(
+        snapshot=snapshot(),
+        mode=PermissionMode.DEFAULT,
+        thread_modes=modes_store(PermissionMode.PLAN),
+    )
+    result = engine.evaluate(pctx(), WRITER, {"path": "notes/a.txt"})
+    assert (result.decision.value, result.mode) == ("deny", PermissionMode.PLAN)
+    assert "plan mode refuses" in result.reason
+    # …and the run's own promised mode is still readable: two facts, and a trace needs both.
+    assert engine.mode is PermissionMode.DEFAULT
+
+
+async def test_an_override_out_of_plan_lifts_the_floor_and_says_so_everywhere() -> None:
+    """The acceptance case: plan → approved → the write tool is no longer floor-refused.
+
+    The four readers of the mode (composition, sentence, result record, approval card) must
+    all name the *effective* mode, or the card the user reads describes a rule that already
+    stopped applying to them.
+    """
+    engine = PermissionEngine(
+        snapshot=snapshot(),
+        mode=PermissionMode.PLAN,
+        thread_modes=modes_store(PermissionMode.DEFAULT),
+    )
+    result = engine.evaluate(pctx(), BASH, {"path": "ls"})
+    assert (result.decision.value, result.mode) == ("ask", PermissionMode.DEFAULT)
+    assert "requires approval in default mode" in result.reason
+    decision = await engine.decide(pctx(), BASH, {"path": "ls"})
+    assert decision.ask is not None
+    assert decision.ask.mode == "default", decision.ask
+    assert decision.ask == PermissionAsk(
+        tool="bash",
+        kind="exec",
+        target="ls",
+        mode="default",
+        reason=result.reason,
+        grant_pattern=None,
+        suggested_grant="once",
+    )
+
+
+async def test_a_card_never_claims_the_birth_mode() -> None:
+    """The regression this exists to prevent: ``PermissionAsk.mode`` was built from
+    ``self._mode`` rather than from the decision, so every card after a switch said
+    ``plan`` for a thread being enforced as something else.
+
+    Asserted as the *negative* too (a plan-born thread overridden to acceptEdits) because
+    the two directions fail differently: one would show a mode whose floor no longer
+    applies, the other a mode whose pre-approval the user never got.
+    """
+    for override in (PermissionMode.DEFAULT, PermissionMode.ACCEPT_EDITS):
+        engine = PermissionEngine(
+            snapshot=snapshot(),
+            mode=PermissionMode.PLAN,
+            thread_modes=modes_store(override),
+        )
+        ask = (await engine.decide(pctx(), BASH, {"path": "ls"})).ask
+        assert ask is not None and ask.mode == override.value, override
+        assert "plan mode refuses" not in ask.reason
+
+
+async def test_an_override_never_lifts_an_operator_deny() -> None:
+    """The boundary T7.4 drew for grants, redrawn for modes: an approval changes which
+    *mode* composes, and a ``deny`` rule answers inside every mode. An operator's "never"
+    is not a tier a chat click can step over (§13-D6)."""
+    for mode in PermissionMode:
+        engine = PermissionEngine(
+            snapshot=snapshot(rules=[{"effect": "deny", "pattern": "bash"}]),
+            mode=PermissionMode.PLAN,
+            thread_modes=modes_store(mode),
+        )
+        result = engine.evaluate(pctx(), BASH, {"path": "ls"})
+        assert result.decision.value == "deny", mode
+        assert result.rule is not None, mode
+
+
+async def test_a_bypass_override_is_clamped_instead_of_enforced() -> None:
+    """An entry naming bypass cannot come from this product (§13-D6 refuses it at the
+    read), and the fallback must not raise either: the engine's own policy gate would turn
+    a hand-written row into ``gate_error`` on every call, which is a loud way to say the
+    quiet thing — clamp, then answer under the promised mode."""
+    engine = PermissionEngine(
+        snapshot=snapshot(disallow_bypass=False),
+        mode=PermissionMode.DEFAULT,
+        thread_modes=modes_store(PermissionMode.BYPASS),
+    )
+    result = engine.evaluate(pctx(), BASH, {"path": "ls"})
+    assert (result.decision.value, result.mode) == ("ask", PermissionMode.DEFAULT)
+
+
+async def test_an_override_from_another_generation_does_not_apply() -> None:
+    """§13-D4 again: a reload moved the config, so the approval that predates it cannot
+    be enforcing this run — the thread falls back to the mode its row names."""
+    engine = PermissionEngine(
+        snapshot=snapshot(),  # version 1
+        mode=PermissionMode.PLAN,
+        thread_modes=modes_store(PermissionMode.DEFAULT, generation=2),
+    )
+    result = engine.evaluate(pctx(), WRITER, {"path": "a"})
+    assert (result.decision.value, result.mode) == ("deny", PermissionMode.PLAN)
+
+
+async def test_no_store_wired_means_the_birth_mode_answers() -> None:
+    """The default every existing case runs under, pinned as behavior rather than as an
+    accident of the constructor's default."""
+    engine = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.PLAN)
+    result = engine.evaluate(ctx(), WRITER, {"path": "a"})
+    assert (result.decision.value, result.mode) == ("deny", PermissionMode.PLAN)
 
 
 # ---------------------------------------------------------------------------

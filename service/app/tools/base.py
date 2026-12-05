@@ -426,6 +426,12 @@ class ToolContext:
     does not exist: :data:`app.tools.builtin.BUILTIN_TOOL_SPECS` is a module
     constant shared by every run and generation.
 
+    ``plans`` is the same seam for T8.4's pair (:func:`app.tools.builtin.plan.plan_channel`):
+    one channel object serving both directions of the mode switch, because a thread's mode
+    is neither a question to answer nor a call to approve — it is the one authorization
+    effect the plan tools own, and folding it into ``questions`` would make a plan approval
+    a kind of answer.
+
     ``tool_call_id`` is the audit row the dispatcher registered for this call
     (``None`` when the registration itself was refused, which means the handler
     never runs). It is here rather than derived so an interactive tool can hang
@@ -447,6 +453,10 @@ class ToolContext:
     #: (``ask_user`` T8.3). ``None`` = this build did not wire one; such a tool
     #: answers with ``hitl_unavailable`` rather than pretending it asked.
     questions: object | None = None
+    #: T8.4's mode-switch channel (``enter_plan_mode`` / ``exit_plan_mode``). Same
+    #: ``None``-means-deployment-fact reading as ``questions``: a plan tool with no channel
+    #: cannot switch anything, and says so instead of reporting a switch it did not make.
+    plans: object | None = None
     #: ``tool_call.id`` of this call's row, or ``None`` before/outside registration.
     tool_call_id: int | None = None
 
@@ -659,9 +669,10 @@ class ToolSpec:
 
     ``self_bounded`` says the handler carries its own durable deadline, so
     :meth:`app.tools.dispatcher.ToolDispatcher._invoke` must not wrap it in
-    :func:`asyncio.timeout`. It exists for the HITL tools (T8.3's ``ask_user``,
-    T8.4's plan pair) whose execution *is* waiting for a person, and the two
-    clocks cannot both be right:
+    :func:`asyncio.timeout`. It exists for the HITL tools whose execution *is*
+    waiting for a person — T8.3's ``ask_user`` and T8.4's ``exit_plan_mode``
+    (which is the only one of the plan pair that waits; entering plan mode asks
+    nobody) — and the two clocks cannot both be right:
 
     * a human answer takes minutes, and :data:`app.config.schema.TOOL_TIMEOUT_S_HARD_MAX`
       (3600) over ``tools.yaml``'s 60s default would have to be raised per tool

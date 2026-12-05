@@ -38,20 +38,20 @@ CONFIG_DIR = REPO_ROOT / "config"
 
 TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
 
-#: The eleven builtin tools this build implements, and which of them the shipped config
+#: The thirteen builtin tools this build implements, and which of them the shipped config
 #: leaves on. Two groups are off for two different reasons, and the split is the review:
 #:
 #: * the four write-class tools exist and work — they are off because T1.5 decided an
 #:   open-registration first release reads, thinks and asks, but does not modify. Opening
 #:   one is an operator action (and, after M7, an approval posture).
-#: * the five remaining interaction/meta tools are off because **no build has a handler for
-#:   them yet** (todo_write/plan-mode pair with M8's later items, skill_load with T9.2, task
-#:   with M10). Listing them as enabled made `config-check` clean and `GET /capabilities`
-#:   promise a call the model could never make. The schema default matches, so the
-#:   capability arrives in the same change as its code — see ``test_config_schema.py``.
-#:   `ask_user` moved to the enabled side in T8.3, which is that rule being followed: the
-#:   file's own "reads, thinks and asks" sentence became true in the same commit that made
-#:   the asking possible.
+#: * the three remaining meta tools are off because **no build has a handler for them yet**
+#:   (todo_write with M8's later items, skill_load with T9.2, task with M10). Listing them as
+#:   enabled made `config-check` clean and `GET /capabilities` promise a call the model could
+#:   never make. The schema default matches, so the capability arrives in the same change as
+#:   its code — see ``test_config_schema.py``. `ask_user` moved to the enabled side in T8.3
+#:   and the plan-mode pair in T8.4, both following that rule: the pair is what makes the
+#:   shipped `plan` mode escapable at all, so enabling the mode in settings.yaml and leaving
+#:   the tools off would advertise a trap.
 EXPECTED_ENABLED = {
     "read_file",
     "list_dir",
@@ -60,6 +60,8 @@ EXPECTED_ENABLED = {
     "ask_user",
     "bash",
     "http_fetch",
+    "enter_plan_mode",
+    "exit_plan_mode",
 }
 EXPECTED_DISABLED = {
     "write_file",
@@ -69,8 +71,6 @@ EXPECTED_DISABLED = {
     "skill_load",
     "task",
     "todo_write",
-    "enter_plan_mode",
-    "exit_plan_mode",
 }
 
 

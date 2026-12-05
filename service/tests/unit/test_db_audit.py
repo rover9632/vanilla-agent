@@ -199,6 +199,10 @@ def test_action_enum_values_are_the_plan_vocabulary() -> None:
         "password_changed",
         "logout",
         "session_grant",
+        # T8.4: a plan approval can move a thread to another permission mode, and that mode
+        # lives only in process memory — so this row is the sole durable trace of it, exactly
+        # as session_grant is for a remembered pattern.
+        "thread_mode",
         "approve",
         "deny",
         "reload",

@@ -54,7 +54,7 @@ from test_api_tools_e2e import Scripts, call_turn, payloads
 from app.agent.model import ScriptedTurn
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
-from app.hitl.prompts import PermissionPrompt, QuestionPrompt
+from app.hitl.prompts import PermissionPrompt, PlanPrompt, QuestionPrompt
 
 pytestmark = pytest.mark.anyio
 
@@ -415,20 +415,22 @@ async def test_an_unrouted_kind_is_refused_with_its_milestone(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
     """One endpoint, four kinds, and a kind with no answer schema is *refused* rather than
-    accepted-and-ignored. The row is written by hand because no tool can raise one yet —
-    ``plan_approval`` is T8.4's, and the 400 has to say so, because "not yet" and "not ever"
-    are different instructions for the button a frontend puts on the card.
+    accepted-and-ignored. The row is written by hand because no tool in this build raises
+    one: ``elicitation`` belongs to MCP's client side (T11.x), so the 400 has to name the
+    milestone rather than pretend to be a transient failure — "not yet" and "not ever" are
+    different instructions for the button a frontend puts on the card.
 
-    (``question`` left this list in T8.3: it is answered for real over in
-    :func:`test_an_ask_user_call_parks_the_run_and_the_answer_reaches_the_model`.)
+    (``question`` left this list in T8.3 and ``plan_approval`` in T8.4: both are answered for
+    real over in :func:`test_an_ask_user_call_parks_the_run_and_the_answer_reaches_the_model`
+    and :func:`test_a_plan_approval_switches_the_thread_mode_and_the_prompt_follows`.)
     """
     app, runtime = booted
     parked = await park(app, user, provider)
     iid = await runtime.interrupts.create(
         await principal_of(runtime, user),
         parked.run_id,
-        type="plan_approval",
-        prompt={"plan": "rewrite the parser"},
+        type="elicitation",
+        prompt={"schema": {}},
         timeout_s=60.0,
     )
     response = await user.post(
@@ -436,8 +438,8 @@ async def test_an_unrouted_kind_is_refused_with_its_milestone(
     )
     assert response.status_code == 400, response.text
     details = response.json()["error"]["details"]
-    assert details["lands_with"] == "T8.4", details
-    assert details["interrupt_type"] == "plan_approval", details
+    assert details["lands_with"] == "T11.x", details
+    assert details["interrupt_type"] == "elicitation", details
     await resolve(user, parked.interrupt_id)
     await wait_status(user, parked.run_id, "completed")
 
@@ -1042,6 +1044,374 @@ async def test_ask_user_is_offered_by_the_shipped_config_and_needs_no_approval(
     provider.queue(ScriptedTurn.text("thanks"))
     await ask_resolve(user, asked.interrupt_id)
     await wait_status(user, asked.run_id, "completed")
+
+
+# ---------------------------------------------------------------------------
+# the plan kind (T8.4): a thread leaving plan mode is a permission change
+# ---------------------------------------------------------------------------
+
+PLAN_DOC = "## Plan\n\n1. split `parse()`\n2. add tests\n\nNothing else changes."
+PLAN_EXIT_ARGS = json.dumps({"plan": PLAN_DOC})
+PLAN_ENTER_ARGS = json.dumps({"reason": "the rewrite needs a reviewed sequence first"})
+#: The answer that carries a *choice*: not the loosest thing on offer, because a plan
+#: approval is the only place a user can move a thread out of plan mode at all.
+PLAN_ANSWER = {"decision": "allow", "mode": "acceptEdits"}
+#: A command the shipped `ask` rule names, so after the plan floor is lifted it stops being
+#: refused and starts being *asked* — the difference between "denied" and "parked" is the
+#: whole content of plan §9's acceptance line.
+GIT_ARGS = json.dumps({"command": "git status"})
+
+
+@dataclass(frozen=True)
+class Planned:
+    """One run parked on a plan approval, plus the call it is parked on."""
+
+    thread_id: str
+    run_id: str
+    interrupt_id: str
+    tool_call_id: int | None
+    prompt: PlanPrompt
+
+
+async def _new_plan_thread(user: Session) -> str:
+    """A thread born in ``plan``: the mode T8.4 exists to make escapable."""
+    response = await user.post("/threads", json={"permission_mode": "plan"})
+    assert response.status_code == 201, response.text
+    return str(response.json()["id"])
+
+
+async def _parked(user: Session, run_id: str, kind: str) -> dict[str, Any]:
+    """The pending interrupt of one run, once the run has actually parked on it.
+
+    Generous on purpose: a whole provider turn plus the gate and the row writes have to land
+    between the POST and this read, and under a loaded test run two seconds is not a bound a
+    parking assertion should be judged by (the deadline bounds the *test*, not the behavior).
+    """
+    rows: list[dict[str, Any]] = []
+    deadline = 1000
+    while not rows and deadline:
+        await _yield()
+        rows = [r for r in await _pending(user) if r["run_id"] == run_id]
+        deadline -= 1
+    assert rows, f"nothing was asked for run {run_id}"
+    assert rows[0]["type"] == kind, rows
+    return rows[0]
+
+
+async def plan_parked(
+    app: FastAPI,
+    user: Session,
+    provider: Scripts,
+    *,
+    thread_id: str | None = None,
+    first: Any = None,
+    follow_up: Any = _FOLLOW_UP,
+    last: Any = None,
+) -> Planned:
+    """Send one ``exit_plan_mode`` call in a planning thread and wait for the card.
+
+    ``first`` prepends another tool call to the same run (the cases that need a write to be
+    refused *before* the plan is approved, and asked about after it), and ``last`` appends the
+    final turn the loop will ask for once every parked call has been answered — a script with
+    one turn short of that ends the run in ``ScriptExhaustedError``, which reads as a failure
+    of the milestone rather than of the test.
+    """
+    thread_id = thread_id or await _new_plan_thread(user)
+    turns: list[Any] = []
+    if first is not None:
+        turns.append(first)
+    turns.append(call_turn("exit_plan_mode", PLAN_EXIT_ARGS, call_id="p0"))
+    if follow_up is not None:
+        turns.append(follow_up)
+    if last is not None:
+        turns.append(last)
+    provider.queue(*turns)
+    posted = await user.post(
+        f"/threads/{thread_id}/messages", json={"content": "plan this first"}
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+    row = await _parked(user, run_id, "plan_approval")
+    return Planned(
+        thread_id=thread_id,
+        run_id=run_id,
+        interrupt_id=row["id"],
+        tool_call_id=row["tool_call_id"],
+        prompt=PlanPrompt.model_validate(row["prompt"]),
+    )
+
+
+async def plan_resolve(
+    user: Session, interrupt_id: str, *, response: dict[str, Any] = PLAN_ANSWER
+) -> dict[str, Any]:
+    body = await user.post(
+        f"/interrupts/{interrupt_id}/resolve", json={"response": response}
+    )
+    assert body.status_code == 200, body.text
+    return dict(body.json())
+
+
+def system_prompt_of(provider: Scripts, index: int = -1) -> str:
+    """The system message of one request the provider was actually sent.
+
+    Read from the provider's own record because the claim is about the *prompt*, not the
+    tool result: a mode switch that only changed the result text would leave the model
+    reading "You are planning, not implementing" on every later turn while the engine was
+    already letting writes through — the exact disagreement ``modes.py``'s contract forbids.
+    """
+    return provider.client.requests[index].messages[0].content
+
+
+async def test_a_plan_mode_run_refuses_writes_until_the_plan_is_approved(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """plan §9's acceptance line, both halves in one run: the floor refuses first, an
+    approval moves the thread, and the same call is *asked* afterwards instead of refused.
+
+    ``bash(git status)`` is the probe rather than a write tool because the shipped config
+    keeps the four write tools disabled (T1.5) — with this command the three states are
+    distinguishable: refused by the floor, parked on a permission approval, and allowed by a
+    remembered scope. Nothing about the probe is special to the plan kind.
+    """
+    _app, runtime = booted
+    planned = await plan_parked(
+        _app,
+        user,
+        provider,
+        first=call_turn("bash", GIT_ARGS, call_id="b0"),
+        follow_up=call_turn("bash", GIT_ARGS, call_id="b1"),
+        last=ScriptedTurn.text("implemented"),
+    )
+    # The offer set is the server's, and the plan the model wrote is the one on the card.
+    assert planned.prompt.tool == "exit_plan_mode"
+    assert planned.prompt.from_mode == "plan"
+    assert planned.prompt.modes == ["default", "acceptEdits"]
+    assert planned.prompt.plan == PLAN_DOC
+    assert "bypass" not in planned.prompt.modes
+    # No configuration identity reaches a card (§13-D6): no file name, no line, no rule
+    # address, and no pointer at the operator surface — the card says what stopped the call,
+    # never where the rule lives. ``model_dump_json`` rather than ``json.dumps``: the model is
+    # not JSON-serializable by itself, and this assertion is about the wire bytes.
+    wire = planned.prompt.model_dump_json()
+    for fragment in ("permissions.yaml", "config/", ":22", "#0", "rule_source"):
+        assert fragment not in wire, fragment
+
+    rows = await rows_of(runtime, user, planned.run_id)
+    refused = next(row for row in rows if row.call_id == "b0")
+    assert (refused.status, refused.permission_effect) == ("denied", "deny"), refused
+    assert "plan mode refuses" in (refused.error_message or "")
+    assert planned.tool_call_id is not None
+    parked = next(row for row in rows if row.call_id == "p0")
+    assert parked.status == "running", "waiting is this tool's execution (T8.3's shape)"
+
+    resolution = await plan_resolve(user, planned.interrupt_id)
+    assert resolution["delivered"] == "waiter", resolution
+    assert (await user.get(f"/threads/{planned.thread_id}")).json()[
+        "effective_permission_mode"
+    ] == "acceptEdits"
+
+    # The same command is now an ordinary ask, not a floor denial — the acceptance line's
+    # "写工具解禁" asserted as a change in what the gate does, not in what it says. Waiting for
+    # THIS card (rather than reading the request log immediately) is also what makes the prompt
+    # assertion below deterministic: a parked card is proof that a new request was assembled,
+    # so ``requests[-1]`` is that request and not the one that asked for the plan. Reading the
+    # log before the run had its next turn is a race that passes on an idle box and fails under
+    # load, which is the worst kind of green.
+    (second,) = await _pending_until_kind(user, planned.run_id, "permission")
+
+    # The switch is visible to the model before it makes its next call: the prompt's
+    # permissions section moved, and the card agrees with the engine about the mode.
+    prompt = system_prompt_of(provider)
+    assert "Permission mode: acceptEdits" in prompt, prompt[:400]
+    assert "planning, not implementing" not in prompt
+    approval = PermissionPrompt.model_validate(second["prompt"])
+    assert approval.mode == "acceptEdits", "the card names the mode that decided it"
+    await resolve(user, second["id"], decision="allow", scope="once")
+    await wait_status(user, planned.run_id, "completed")
+
+    after = await rows_of(runtime, user, planned.run_id)
+    asked = next(row for row in after if row.call_id == "b1")
+    # The claim is about the *gate*, so the assertion is on the permission evidence rather than
+    # on the execution: this build has no sandbox wired, and a container tool answers with its
+    # own readable refusal (``sandbox_unavailable``) after the approval it was given. What
+    # changed between the two ``bash(git status)`` calls in this run is who stopped it — the
+    # plan floor, then a human — and that is exactly the pair of columns below.
+    assert asked.status != "denied", asked
+    assert (asked.permission_effect, asked.grant_scope) == ("ask", "once"), asked
+    assert "plan mode refuses" not in (asked.error_message or ""), asked
+    exited = next(row for row in after if row.call_id == "p0")
+    # The gate allowed it (read_only + meta), and no scope was remembered for it: a mode
+    # switch is not a grant, so ``grant_scope`` stays NULL and the audit trail is the
+    # ``thread_mode`` row rather than a pattern nobody would understand (plan §6's tool_call
+    # column semantics).
+    assert (exited.status, exited.permission_effect) == ("completed", "allow")
+    assert exited.grant_scope is None
+
+
+async def _pending_until_kind(
+    user: Session, run_id: str, kind: str
+) -> list[dict[str, Any]]:
+    deadline = 1000  # see :func:`_parked`: the poll bounds the test, not the mechanism
+    while deadline:
+        await _yield()
+        rows = [
+            r
+            for r in await _pending(user)
+            if r["run_id"] == run_id and r["type"] == kind
+        ]
+        if rows:
+            return rows
+        deadline -= 1
+    raise AssertionError(f"no {kind} wait appeared for run {run_id}")
+
+
+async def test_a_declined_plan_leaves_the_thread_planning(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """*"拒绝→留在 plan"*, and that the refusal is an answer the model receives: the run
+    completes with a readable sentence rather than stalling on a question that is over."""
+    app, runtime = booted
+    planned = await plan_parked(
+        app,
+        user,
+        provider,
+        follow_up=call_turn("bash", GIT_ARGS, call_id="b1"),
+        last=ScriptedTurn.text("still planning"),
+    )
+    resolution = await plan_resolve(
+        user, planned.interrupt_id, response={"decision": "deny"}
+    )
+    assert resolution["delivered"] == "waiter", resolution
+    await wait_status(user, planned.run_id, "completed")
+
+    text = answered_text(provider)
+    assert "stays in plan mode" in text
+    assert "acceptEdits" not in text
+    # …and enforcement agrees with the sentence: the next write-class call is still refused
+    # by the floor, and the thread detail still reports plan.
+    rows = await rows_of(runtime, user, planned.run_id)
+    still = next(row for row in rows if row.call_id == "b1")
+    assert (still.status, still.permission_effect) == ("denied", "deny"), still
+    assert (await user.get(f"/threads/{planned.thread_id}")).json()[
+        "effective_permission_mode"
+    ] == "plan"
+
+
+async def test_a_plan_answer_may_only_pick_an_offered_mode(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The widening attempt, answered before the row moves: ``bypass`` is not on offer (and
+    could not be honored even if a client named it), a mode nobody offered is refused by name,
+    and a ``scope`` on a plan approval is a field this kind has no use for. Each refusal leaves
+    the wait open, so a typo cannot cost the approval window."""
+    app, _runtime = booted
+    planned = await plan_parked(app, user, provider)
+    for response, field in (
+        ({"decision": "allow", "mode": "bypass"}, "response.mode"),
+        ({"decision": "allow", "mode": "plan"}, "response.mode"),
+        ({"decision": "yes"}, "response"),
+        ({"decision": "allow", "pattern": "bash"}, "response"),
+    ):
+        refused = await user.post(
+            f"/interrupts/{planned.interrupt_id}/resolve", json={"response": response}
+        )
+        assert refused.status_code == 400, (response, refused.text)
+        assert refused.json()["error"]["details"]["field"] == field, response
+
+    scoped = await user.post(
+        f"/interrupts/{planned.interrupt_id}/resolve",
+        json={"response": PLAN_ANSWER, "scope": "session"},
+    )
+    assert scoped.status_code == 400, scoped.text
+    assert scoped.json()["error"]["details"]["field"] == "scope"
+
+    assert [r["id"] for r in await _pending(user)] == [planned.interrupt_id]
+    await plan_resolve(user, planned.interrupt_id)
+    await wait_status(user, planned.run_id, "completed")
+
+
+async def test_enter_plan_mode_asks_nobody_and_still_switches(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """The narrowing direction needs no card (nothing is unlocked), and still must not be
+    invisible: the run completes without a wait, the thread detail reports ``plan``, and the
+    next turn's prompt says so — otherwise a model would keep trying writes the gate refuses.
+    """
+    _app, runtime = booted
+    thread_id = await _new_thread(user)
+    provider.queue(
+        call_turn("enter_plan_mode", PLAN_ENTER_ARGS, call_id="e0"),
+        call_turn("bash", GIT_ARGS, call_id="b0"),
+        ScriptedTurn.text("planning now"),
+    )
+    posted = await user.post(
+        f"/threads/{thread_id}/messages", json={"content": "plan first please"}
+    )
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+    await wait_status(user, run_id, "completed")
+    assert not await _pending(user), "a narrowing asks nobody"
+
+    detail = (await user.get(f"/threads/{thread_id}")).json()
+    assert detail["permission_mode"] == "default", (
+        "the column is never rewritten by a run"
+    )
+    assert detail["effective_permission_mode"] == "plan"
+
+    prompt = system_prompt_of(provider)
+    assert "Permission mode: plan" in prompt, prompt[:400]
+    rows = await rows_of(runtime, user, run_id)
+    by_call = {row.call_id: row for row in rows}
+    assert by_call["e0"].status == "completed"
+    assert by_call["b0"].status == "denied", (
+        "the switch took effect inside the same run"
+    )
+    assert "plan mode refuses" in (by_call["b0"].error_message or "")
+
+
+async def test_a_plan_approval_survives_a_restart_and_is_re_applied(
+    env: Any, provider: Scripts
+) -> None:
+    """The cross-restart half, for the kind whose effect is memory: the row is answered while
+    no waiter lives in the new process, the run is rebuilt (``delivered="resumed"``), and the
+    switch is re-applied **from the row** — so the resumed run's prompt and gate both say
+    ``acceptEdits`` even though the process that took the answer is gone."""
+    app_a, runtime_a = await boot(env, provider)
+    client = open_client(app_a)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        planned = await plan_parked(app_a, user, provider, follow_up=None)
+    finally:
+        await _shutdown(runtime_a, client)
+
+    app_b, runtime_b = await boot(env, provider)
+    client_b = open_client(app_b)
+    try:
+        user_b = await _login(client_b, "ada@example.test")
+        assert [r["id"] for r in await _pending(user_b)] == [planned.interrupt_id]
+        assert (await user_b.get(f"/runs/{planned.run_id}")).json()["status"] == (
+            "awaiting_input"
+        )
+        # No override exists in B yet: it is process memory, and A is gone.
+        assert (await user_b.get(f"/threads/{planned.thread_id}")).json()[
+            "effective_permission_mode"
+        ] == "plan"
+
+        provider.client.queue(ScriptedTurn.text("implementing after the restart"))
+        answer = await plan_resolve(user_b, planned.interrupt_id)
+        assert answer["delivered"] == "resumed", answer
+        assert answer["resumed_calls"] == 1, answer
+        await wait_status(user_b, planned.run_id, "completed")
+
+        assert (await user_b.get(f"/threads/{planned.thread_id}")).json()[
+            "effective_permission_mode"
+        ] == "acceptEdits"
+        text = answered_text(provider)
+        assert "acceptEdits" in text, (
+            "the resumed run tells the model what was approved"
+        )
+    finally:
+        await _shutdown(runtime_b, client_b)
 
 
 __all__ = []

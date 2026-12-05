@@ -68,10 +68,15 @@ _INTERRUPT_COLUMNS = (
 class InterruptRecord:
     id: str
     run_id: str
-    #: NULL for an interrupt no call owns. Both kinds wired so far do write it — a
-    #: permission `ask` (T8.2) and `ask_user` (T8.3) each park one tool call, and the id is
-    #: the key a resumed run adopts its answer by (`latest_for_tool_call`). Plan approval
-    #: (T8.4) is the kind that will legitimately have none: it stops a run, not a call.
+    #: NULL for an interrupt no call owns. All three kinds wired so far do write it — a
+    #: permission `ask` (T8.2), `ask_user` (T8.3) and `plan_approval` (T8.4) each park one
+    #: tool call — and the id is the key a resumed run adopts its answer by
+    #: (`latest_for_tool_call`). T8.1's note here guessed the plan kind would be the one that
+    #: legitimately has none ("it stops a run, not a call"); the landed shape refutes it: a
+    #: plan approval is raised by `exit_plan_mode`, so it has a call, and *not* recording it
+    #: would leave a restarted run unable to find its own answer — raising a second approval
+    #: and re-parking the run for one decision. The column stays nullable because
+    #: `elicitation` (T11.x) genuinely has no call.
     tool_call_id: int | None
     type: str
     prompt: dict[str, Any]
