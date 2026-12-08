@@ -34,16 +34,15 @@ tools:
     # （§8.4③）；同样，容器里的 curl 不受本 allowlist 约束——要出网在这里
     # 逐条评审加域名，并知道这不等于"agent 出网受控"。
     allowed_domains: []
-  # —— 写类工具：已实现（T6.5），初版整体关闭（T1.5 决策）——
-  # 开放注册（§8.11）语境下，第一版让 agent 能读、能想、能问，但不能改
-  # workspace 文件。要启用逐工具改 enabled；权限引擎（T7.2）的默认姿态由
+  # —— 写类工具——
+  # 权限引擎（T7.2）的默认姿态由
   # read_only=false 决定为 ask（permissions.yaml 可逐条放宽），acceptEdits
   # 只预批"编辑"（write_file/edit_file），"毁数据"（delete/move）仍 ask——
   # 这条界线在 app/permissions/modes.py，与 destructive 标记对齐。
-  write_file: { enabled: false }
-  edit_file: { enabled: false }
-  delete_file: { enabled: false }
-  move_file: { enabled: false }
+  write_file: { enabled: true }
+  edit_file: { enabled: true }
+  delete_file: { enabled: true }
+  move_file: { enabled: true }
   # —— 交互 / 元工具 ——
   # 这些名字在 schema 里有 enabled 位。T6.8 之前它们写着 true，于是 `config-check`
   # 干净、`/capabilities` 列出来、模型却调不到 ——三处各说一套。规则：**handler 落地的

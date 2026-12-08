@@ -22,3 +22,6 @@ rules:
   - effect: allow
     pattern: read_file
     note: 只读工具直接放行，不需要你批准
+  - effect: allow
+    pattern: "bash(ls *)"
+    note: 只读工具直接放行，不需要你批准
