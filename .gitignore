@@ -43,3 +43,7 @@ cov.json
 # os / editor
 .DS_Store
 *.swp
+
+# other
+*.log
+**/pid
