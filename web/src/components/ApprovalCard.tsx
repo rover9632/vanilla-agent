@@ -336,7 +336,7 @@ function PermissionBody({
           <summary className="cursor-pointer">
             the whole call, as the model wrote it
           </summary>
-          <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded bg-stone-900 px-2 py-1.5 font-mono text-[12px] leading-relaxed text-stone-100">
+          <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap break-words rounded border border-stone-200 bg-stone-100 px-2 py-1.5 font-mono text-[12px] leading-relaxed text-stone-800">
             {call.args}
           </pre>
         </details>

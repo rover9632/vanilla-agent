@@ -33,6 +33,35 @@ describe("Markdown", () => {
     expect(html).toContain("<p>after</p>");
   });
 
+  it("names the fence's language in the header strip", () => {
+    const html = renderToStaticMarkup(
+      <Markdown text={"```bash\nls -a\n```"} />,
+    );
+    expect(html).toContain(">bash</span>");
+    // The word is the fence's own, lowercased and otherwise untouched: no alias table, and
+    // no normalization a model could disagree with.
+    const mixed = renderToStaticMarkup(
+      <Markdown text={"```Python\nx = 1\n```"} />,
+    );
+    expect(mixed).toContain(">python</span>");
+    expect(mixed).not.toContain(">Python</span>");
+  });
+
+  it("labels an unlabelled fence as code rather than nothing", () => {
+    const html = renderToStaticMarkup(<Markdown text={"```\nplain\n```"} />);
+    expect(html).toContain(">code</span>");
+  });
+
+  it("is light, with the header one shade deeper than the body", () => {
+    // The palette assertion is on the class names, because that is all static markup can
+    // see — and it is what a regression to the old dark block would trip on.
+    const html = renderToStaticMarkup(<Markdown text={"```sh\nls\n```"} />);
+    expect(html).toContain("bg-stone-100");
+    expect(html).toContain("bg-stone-200");
+    expect(html).not.toContain("bg-stone-900");
+    expect(html).not.toContain("text-stone-100");
+  });
+
   it("styles inline code apart from fenced code", () => {
     const html = renderToStaticMarkup(<Markdown text="use `rg` here" />);
     expect(html).toContain("<code>rg</code>");
