@@ -20,6 +20,8 @@
 
 - **2026-12-04 r3.61**：**T8.3 ✅**。`app/tools/builtin/ask.py`（`ask_user`：1-4 问 / 2-4 选项 / multiSelect / Other 自由文本，含 `QuestionChannel` 接缝与 `render_answers` 回灌格式）+ `app/hitl/prompts.py` 的 `question` 两个线模型 + 新 `app/hitl/questions.py`（双侧策略：三分支采纳、答案按行校验、不 mint grant、不写 audit）+ 新 `app/hitl/answers.py`（`/resolve` 的按-kind 分发，`Resolution` 上移到机制层）+ 三处契约新增（`ToolSpec.self_bounded`、`ToolContext.questions`/`tool_call_id`、`ToolFailure.hitl_unavailable`）+ `ToolCallRepo.reassert_running`（不重写 `started_at` 的 `running` CAS）+ `_resumable_calls` 认领 self-bounded 的 running 行 + `ask_user` 随本项默认 enabled。见 §2 T8.3 行。
 
+- **2026-12-08 r3.65**：**T8.5 跟进（二）：中文输入法下回车不误发**（bug 修复，只动 `web/`）。composer 的 `onKeyDown` 此前只问 `key === 'Enter'` 与非 Shift，没问这一下按键此刻归谁；IME 组合态里回车是**选词提交键**，于是候选未落成汉字就连同拉丁字母一起发出。判据移入纯函数 `lib/keyedit.ts:submitsOnEnter`（三个证人任一成立即视为组合中：事件 `isComposing`、`keyCode === 229`、组件跟踪的 compositionstart/end 位；`onBlur` 清位作安全阀，防组合以未被看见的方式结束后回车永久失效）。见 §2「T8.5 跟进（二）」（vitest 256 → 263）。
+
 - **2026-12-08 r3.64**：**T8.5 跟进两则（T8.5 提交后用户提出，只动 `web/`）**。① 审批回执 3s 后自动淡出（timer 挂 `useInterrupts`，纯层不动）；② `Markdown.tsx` 的 `CodeBlock` 由深色改**浅灰**（体 `bg-stone-100`、header 深一档 `bg-stone-200`），header 显示围栏自报的语言（**反转 T5.5 的「不给语言标签」决定**，新口径：标签只是 fence 的词、不做别名表），并修好 copy 按钮在明文 HTTP/LAN 下静默无效——`navigator.clipboard` 在非安全上下文根本不存在，补 `textarea` + `execCommand` 回退（新 `lib/codetext.ts:writeClipboard`，语言标签同批新增 `blockLanguage`）；审批卡的「整条调用」`<pre>` 一并转浅保持同色族。见 §2「T8.5 跟进」。
 
 - **2026-12-05 r3.63**：**T8.5 ✅**（前端审批 UI，纯 web 层 + 一处 dev 脚本；**无任何服务端线改动**——`Interrupt`/`InterruptPage`/`ResolveBody`/`ResolveResponse` 与两类 `interrupt.*` 事件载荷在 T8.1–T8.4 已全部进 gen-ts）。新增 `web/src/lib/interrupts.ts`（纯层：行的 `type` 决定 prompt 读者、逐字段 narrow、队列 store 的状态转移、`delivered`/`resume_reason`/400·409 的句子唯一作者、"整条调用"的配对与歧义即不显示）+ `web/src/lib/useInterrupts.ts`（唯一 fetcher：`GET /interrupts?status=pending` + `POST /resolve`，触发集 boot/SSE 帧/答完/tab 回前台，**无轮询**）+ `web/src/components/ApprovalCard.tsx`（贴底非模态 tray，三类卡共用一个 resolve）；`reduce.ts` 自此折叠 `interrupt.raised|resolved`（不再落 `ignored`）；`ChatPanel` 挂 tray、`Sidebar` 挂角标（头部计数 + 按 `last_run_id` 标记线程行）；`scripts/dev_fake_provider.py` 新增 `--interrupt-demo approval|question|plan`（手动验证的唯一入口，见 §2 T8.5）。§9 T8.5 行的 `ApprovalDialog` 成形为**非模态卡片**（成形偏离，理由与先例见该行）。顺带修 T8.4 遗留：`useChat.asDetail` 未带 `effective_permission_mode` ⇒ `web` 的 `tsc` 在 HEAD 上是红的。详见 §2 T8.5。
@@ -169,3 +171,18 @@
 
 - **验证**：`make web-check` 全绿（eslint / `tsc --noEmit` / prettier / `next build`）；vitest **242 → 256（+14）**：`codetext.test.ts` **+10**（`blockLanguage`：`language-bash`、多 class、大写归一、`language-` 空、非字符串 className、嵌套一层、无标签=null；`writeClipboard`：clipboard 存在时**不碰 DOM**、无 clipboard 走选区回退且**带着同一段文本**且 attach/remove 成对、clipboard reject 后仍回退、`execCommand` 返回 false 与抛异常各自 false 但仍清理、无 `document` 时 false；回退路径把焦点交还给点击前那个元素，且没有它时也不炸）；`markdown.test.tsx` **+4**（header 显示 `bash`；`Python` 归一成 `python` 且不被改写成别的词；无信息串显示 `code`；底色断言 `bg-stone-100`/`bg-stone-200` 且 `bg-stone-900`/`text-stone-100` 不再出现）。**未做的验证**：真实浏览器里的那一次点击——本仓不引 jsdom、也不装 Playwright（§10 把它留给 M13），所以"明文 HTTP 下按钮确实复制了"目前由单元层的路径断言 + `newClientMsgId` 的同因先例支撑，尚未经人工点击确认。
 
+
+
+### M8 T8.5 跟进（二）：中文输入法下的回车不误发
+
+- **症状与根因**：composer 的 `onKeyDown` 判据是 `event.key === "Enter" && !event.shiftKey`，没有问「这个按键此刻归谁」。在拼音/日文等 IME 的组合态里，回车是**选词提交键**，于是候选还没变成汉字就发了一条消息，而且发出去的是那串拉丁字母（用户看到的是「我打的字不见了、还发出去了」）。根因与样式无关，纯粹是 handler 少了一个条件。
+
+- **修法（判据做成纯函数）**：新增 `lib/keyedit.ts:submitsOnEnter(event, composing)`，回答「这次 keydown 该不该发送」。它承认**三个证人**，任一成立就判「正在组合、这一下不属于发送」，因为各家浏览器对同一件事提供的线索不一致：
+  1. `KeyboardEvent.isComposing` —— 规范的答案，Chrome/Firefox/Safari 在提交候选的那次 keydown 上都会置位；
+  2. `keyCode === 229`（Process）—— 遗留线索，有些引擎不维护 `isComposing` 但仍报 229；这就是代码里保留一处 deprecated 读法的理由（注释已写明：我们要的值只活在这个属性上）；
+  3. 组件自己用 `onCompositionStart` / `onCompositionEnd` 跟踪的位 —— 补前两者的时序盲区：`compositionend` 晚于 keydown 的情形第 1 条已覆盖，而**两个字段都不报**的引擎由第 3 条兜住。
+  `onBlur` 清该位是安全阀：引擎以「我们没看见的方式」结束组合（切焦点、候选窗被杀）时，不能让回车从此永久失效。
+
+- **顺带定型的既有语义**（不是新发明，只是第一次写进可测的地方）：Shift+Enter 永远是换行；非 Enter 一律不发送；**Ctrl/Cmd+Enter 照旧发送** —— 本次只补组合态，不顺手发明快捷键。
+
+- **验证**：`make web-check` 全绿（eslint / `tsc --noEmit` / prettier / `next build`）；vitest **256 → 263**：`keyedit.test.ts` **+7**（纯 Enter 发送；非 Enter（含 `"enter"`、`"Enter "`）不发送；Shift+Enter 换行；三个证人各自判住手；组合结束后的下一个 Enter 恢复正常；字段缺失按「未组合」处理而非乱猜；常量 229）。**未做的验证**：真浏览器里用拼音敲一次候选再回车 —— 本仓不引 jsdom、也不装 Playwright（§10 留给 M13），这条靠「三个证人的并集」覆盖，尚未经人工确认；若仍在某引擎下误发，缺的那个证人就是下一步要补的那一个。

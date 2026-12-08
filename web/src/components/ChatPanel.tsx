@@ -36,6 +36,7 @@ import {
   pendingFor,
   type PendingCard,
 } from "@/lib/interrupts";
+import { submitsOnEnter } from "@/lib/keyedit";
 import { isRunOver } from "@/lib/reduce";
 import { buildTranscript } from "@/lib/transcript";
 import { useChat } from "@/lib/useChat";
@@ -343,6 +344,10 @@ function Composer({
 }) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  /** True between `compositionstart` and `compositionend`, i.e. while an IME is holding the
+   *  keystrokes (pinyin not yet chosen). Enter belongs to the editor in that window — see
+   *  `lib/keyedit.ts` for why the event's own flags are not enough on their own. */
+  const composing = useRef(false);
 
   const submit = () => {
     const value = text.trim();
@@ -368,10 +373,35 @@ function Composer({
           value={text}
           disabled={disabled}
           onChange={(event) => setText(event.target.value)}
+          onCompositionStart={() => {
+            composing.current = true;
+          }}
+          onCompositionEnd={() => {
+            composing.current = false;
+          }}
+          onBlur={() => {
+            // The safety valve: an engine that ends a composition without telling us (a
+            // switch of focus, a killed candidate window) must not leave Enter permanently
+            // dead.
+            composing.current = false;
+          }}
           onKeyDown={(event) => {
             // Enter sends, shift-Enter newline: the transcript is a chat and the rare case
-            // (a multi-line paste) is the one with a modifier.
-            if (event.key === "Enter" && !event.shiftKey) {
+            // (a multi-line paste) is the one with a modifier. While an IME is composing,
+            // Enter is the candidate-commit key and belongs to the editor, not to send.
+            if (
+              submitsOnEnter(
+                {
+                  key: event.key,
+                  shiftKey: event.shiftKey,
+                  isComposing: event.nativeEvent.isComposing,
+                  // Deprecated on purpose: 229 ("Process") is only ever reported here, and it
+                  // is the one witness some engines offer instead of `isComposing`.
+                  keyCode: event.keyCode,
+                },
+                composing.current,
+              )
+            ) {
               event.preventDefault();
               submit();
             }
