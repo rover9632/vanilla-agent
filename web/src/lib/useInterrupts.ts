@@ -73,6 +73,11 @@ const TICK_MS = 1000;
  *  first card should appear at once); the trailing one catches anything the burst hid. */
 const COALESCE_MS = 300;
 
+/** How long an outcome line stays on screen. Long enough to read one short sentence once,
+ *  short enough that the tray does not accumulate a log of yesterday's clicks: the line is a
+ *  receipt, not a transcript. `outcomesFor`'s cap keeps the same promise from the store side. */
+const OUTCOME_TTL_MS = 3000;
+
 export interface InterruptsView {
   state: QueueState;
   /** The tab's clock, updated once a second while anything is pending. Passed to the pure
@@ -94,7 +99,7 @@ export interface InterruptsView {
   dismiss: (id: string) => void;
   restore: (id: string) => void;
   restoreAll: () => void;
-  /** Drop one outcome line once it has been read. */
+  /** Drop one outcome line now; each line also drops itself after `OUTCOME_TTL_MS`. */
   acknowledge: (id: string) => void;
 }
 
@@ -139,12 +144,47 @@ export function useInterrupts(enabled: boolean): InterruptsView {
     }, wait);
   }, [refresh]);
 
+  /** id → its fade timer, for the outcome receipts. Scheduled from the *state* rather than
+   *  from the code that appends an outcome, because the append happens inside a `setState`
+   *  updater and a timer is a side effect. The entry is deleted when it fires, so a row that
+   *  re-appears under the same id (a replay after a 409) gets a fresh window. */
+  const fades = useRef<Map<string, number>>(new Map());
+
   useEffect(
     () => () => {
       if (trailing.current !== null) window.clearTimeout(trailing.current);
     },
     [],
   );
+
+  useEffect(() => {
+    const live = new Set(state.outcomes.map((outcome) => outcome.id));
+    for (const outcome of state.outcomes) {
+      if (fades.current.has(outcome.id)) continue;
+      fades.current.set(
+        outcome.id,
+        window.setTimeout(() => {
+          fades.current.delete(outcome.id);
+          setState((current) => clearOutcome(current, outcome.id));
+        }, OUTCOME_TTL_MS),
+      );
+    }
+    // A line that left for another reason — acknowledged by hand, or pushed out by the
+    // store's cap — must not keep a timer whose callback would then fire pointlessly.
+    for (const [id, handle] of [...fades.current]) {
+      if (live.has(id)) continue;
+      window.clearTimeout(handle);
+      fades.current.delete(id);
+    }
+  }, [state.outcomes]);
+
+  useEffect(() => {
+    const timers = fades.current;
+    return () => {
+      timers.forEach((handle) => window.clearTimeout(handle));
+      timers.clear();
+    };
+  }, []);
 
   // The queue is only meaningful to a signed-in tab, and `/auth/me` has not answered yet
   // when `enabled` is false: an unauthenticated 401 here would paint an error strip over a

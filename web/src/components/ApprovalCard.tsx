@@ -83,9 +83,10 @@ export interface TrayProps {
   hiddenCount: number;
   onRestoreAll: () => void;
   /** What this tab's answers did, newest last (`lib/interrupts.ts:QueueState.outcomes`).
-   *  They outlive the card: the row leaves the queue the moment it is answered, and the
-   *  sentence explaining *which* kind of "answered" it was (`delivered`) is the part a user
-   *  needs after the button disappears. */
+   *  They outlive the card — the row leaves the queue the moment it is answered, and the
+   *  sentence saying *which* kind of "answered" it was (`delivered`) is the part a user needs
+   *  after the button disappears — and then fade on their own (`useInterrupts`'
+   *  `OUTCOME_TTL_MS`): a receipt is not a transcript. */
   outcomes: Outcome[];
   onAcknowledge: (id: string) => void;
   /** A queue read failed: the tray keeps showing what it had and says it may be stale,
