@@ -12,6 +12,7 @@ which is a code fact, not a machine one).
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -241,12 +242,33 @@ def test_parses_a_good_skill_into_a_doc(tmp_path: Path) -> None:
     assert doc is not None
     assert (doc.slug, doc.source) == ("alpha", "config/skills/alpha/SKILL.md")
     assert doc.directory == path.parent
+    # T9.2 reads provenance off this (§5's `<root>/<slug>/SKILL.md` layout)
+    assert doc.root == tmp_path
+    assert doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
     assert doc.body.startswith("# Alpha")
     assert doc.body_bytes == len(doc.body.encode("utf-8"))
     fm: SkillFrontmatter = doc.frontmatter
     assert fm.description == "does a thing"
     assert fm.allowed_tools == ["read_file"]
     assert fm.when_to_use is None and fm.model is None and fm.version is None
+
+
+def test_hash_is_of_the_file_not_of_the_body(tmp_path: Path) -> None:
+    # A comment change moves the hash and leaves the body alone. That is the
+    # intended answer to "which skill did this run use": the reviewed unit is the
+    # file, so this is an over-report rather than a blind spot.
+    first = write_skill(tmp_path / "a", "alpha", GOOD)
+    second = write_skill(
+        tmp_path / "b", "alpha", GOOD.replace("---\n", "---\n# a comment\n", 1)
+    )
+    assert second != first  # two trees, same slug, different bytes
+    doc_a, issues_a = parse_skill_file(first, source="config/skills/alpha/SKILL.md")
+    doc_b, issues_b = parse_skill_file(second, source="config/skills/alpha/SKILL.md")
+    assert issues_a == [] and issues_b == []
+    assert doc_a is not None and doc_b is not None
+    assert doc_a.body == doc_b.body
+    assert doc_a.content_sha256 != doc_b.content_sha256
+    assert len(doc_a.content_sha256) == 64
 
 
 def test_optional_fields_round_trip(tmp_path: Path) -> None:

@@ -23,13 +23,15 @@ Provisional, flagged honestly:
   old_string with new_string…"). Rewriting twelve blurbs is a copy task, not a second
   source of truth; the alternative (a table of user prose beside the specs) is exactly
   the drift this milestone removed.
-* skill/agent rows reuse the SAME frontmatter parser as config-check
-  (`app.config.check.scan_resources`) — one grammar, two consumers. They
-  are re-scanned per request from the config tree, because the snapshot
-  is deliberately path-free; that makes these two lists a UI PREVIEW of
-  what is on disk. The authoritative, generation-pinned skill/agent
-  indexes arrive with T9.2/T10.1 (§4), at which point this scan moves
-  into the snapshot and the parameters here disappear.
+* **skills come from the snapshot, not from disk** (T9.2): `store.current.skills`
+  is the same generation-pinned index the service assembled, so this list cannot
+  describe a skill the running snapshot does not have — and a request no longer
+  re-walks `config/skills/` to answer it. Before T9.2 these rows were a preview
+  of whatever was on disk at request time.
+* agent rows are still the one disk-reading half (`app.config.check.scan_agents`
+  shares T9.1's fence reader, so it is judged by the same grammar); they become
+  an index the same way with T10.1, which is the only reason the
+  `config_dir`/`repo_root` parameters survive here at all.
 * `/mcp/status` carries roster truth only (name/transport/enabled/
   approval); live connection state, tool counts and last-error arrive
   with the client lifecycle (T11.2).
@@ -47,7 +49,7 @@ from typing import Final, Literal
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from app.config.check import scan_resources
+from app.config.check import scan_agents
 from app.config.snapshot import ConfigStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
@@ -163,21 +165,19 @@ def capabilities_view(
         for name in sorted(specs)
         if getattr(catalog, name).enabled
     ]
-    rows, _scan_issues = scan_resources(config_dir, repo_root=repo_root)
     skills = [
         CapabilitySkill(
-            slug=r["slug"],
-            name=r["name"],
-            description=r["description"],
-            when_to_use=r.get("when_to_use"),
+            slug=entry.doc.slug,
+            name=entry.doc.frontmatter.name,
+            description=entry.doc.frontmatter.description,
+            when_to_use=entry.doc.frontmatter.when_to_use,
         )
-        for r in rows
-        if r["kind"] == "skill"
+        for entry in snapshot.skills
     ]
+    rows, _scan_issues = scan_agents(config_dir, repo_root=repo_root)
     agents = [
         CapabilityAgent(slug=r["slug"], name=r["name"], description=r["description"])
         for r in rows
-        if r["kind"] == "agent"
     ]
     return CapabilitiesResponse(tools=tools, skills=skills, agents=agents)
 

@@ -21,6 +21,7 @@ warn, and the tests filter exactly that warning class — anything else in
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from app.config.schema import (
     SkillFrontmatter,
 )
 from app.config.snapshot import ConfigSnapshot, load_config
+from app.skills.frontmatter import SKILL_FILENAME
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
@@ -123,6 +125,22 @@ async def test_shipped_config_assembles_without_findings() -> None:
         "mcp.yaml",
         "plugins.yaml",
     } <= names
+
+
+async def test_shipped_skill_is_in_the_snapshot_index() -> None:
+    # "thread 启动时读当前快照" starts here: the shipped tree's one skill must
+    # reach the assembled index with provenance and a content hash, from the same
+    # scan config-check runs — so an operator can compare the running snapshot
+    # against the commit it was assembled from.
+    snap = await snapshot()
+    assert snap.skills.slugs == ("summarize-file",)
+    entry = snap.skills.get("summarize-file")
+    assert entry is not None
+    assert entry.origin == "operator"
+    path = CONFIG_DIR / "skills" / "summarize-file" / SKILL_FILENAME
+    assert entry.doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert entry.doc.body.startswith("# summarize-file")
+    assert entry.doc.frontmatter.allowed_tools  # narrows the surface, never widens
 
 
 async def test_default_posture_is_the_pinned_safest_one() -> None:

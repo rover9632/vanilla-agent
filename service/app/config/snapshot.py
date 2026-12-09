@@ -26,7 +26,11 @@ view: operator documents (with active ``*.local.yaml`` replacements applied)
 unioned with enabled-plugin contributions, provenance recorded per entry
 (:mod:`app.config.merge`); same-name conflicts across sources are merge
 errors. Reference integrity (skills→tools etc.) lands on ``validate`` in
-T1.6. The startup-only ``CONFIG_PERMISSIVE=1``
+T1.6. Since T9.2 the snapshot is also where the ``config/`` **resource trees**
+live: :func:`app.skills.index.scan_skill_index` runs inside assembly, so
+``snapshot.skills`` is one answer per assembly — with its bodies, its display
+paths and its content hashes — and a bad skill refuses the snapshot exactly like
+a bad document does. The startup-only ``CONFIG_PERMISSIVE=1``
 escape hatch mentioned in §4 is deliberately NOT consumed here: refusing to
 boot is the startup wiring's policy (T1.8), not the snapshot builder's.
 
@@ -68,6 +72,7 @@ from app.config.schema import (
 )
 from app.config.trust import apply_trust
 from app.core.clock import get_clock
+from app.skills.index import SkillIndex, scan_skill_index
 
 __all__ = [
     "ConfigIssue",  # §4 nominal home; class object lives in app.config.issue
@@ -123,6 +128,14 @@ class ConfigSnapshot:
     hooks: HookConfig
     mcp: MCPConfig
     plugins: PluginsConfig
+    #: The skills this assembly found (§4's ``skills: SkillIndex``, T9.2): scanned
+    #: from ``config/skills`` plus each enabled plugin's ``skills/`` inside
+    #: :func:`assemble_snapshot`, so no consumer can be handed a snapshot and a
+    #: separate, staler file walk. Bodies travel with it, which is what lets
+    #: ``skill_load`` (T9.3) answer from the snapshot the run is holding.
+    #: Defaults to empty because the agent-layer fixtures build snapshots by hand;
+    #: :func:`assemble_snapshot` never leaves it that way.
+    skills: SkillIndex = dataclasses.field(default_factory=SkillIndex)
     #: Load-time findings that survived into a usable config (warnings).
     #: Error-level findings never reach a snapshot: loading refuses instead.
     issues: tuple[ConfigIssue, ...] = ()
@@ -211,10 +224,16 @@ def assemble_snapshot(
     """Merge base layer + local replacements + plugin contributions into a
     snapshot, refusing anything with error-level findings.
 
+    Not pure since T9.2, and deliberately so: it also scans the resource trees
+    (:func:`app.skills.index.scan_skill_index`) so "which skills does this
+    snapshot have" cannot be answered differently by whoever forgot to call the
+    scanner. That is why :func:`load_config` runs this whole function in a worker
+    thread rather than only the document reads.
+
     Raises:
-        ConfigLoadError: base load, overlay ingestion, merge, or cross-file
-            validation produced errors — the exception carries the COMPLETE
-            diagnosis across every stage and level.
+        ConfigLoadError: base load, overlay ingestion, merge, the resource scan,
+            or cross-file validation produced errors — the exception carries the
+            COMPLETE diagnosis across every stage and level.
         RuntimeError: programming error — the loader promised a model that
             is missing while reporting no error (cannot happen per
             :class:`LoadedConfig`'s contract; guarded anyway).
@@ -249,7 +268,15 @@ def assemble_snapshot(
         config_dir=config_dir,
         permission_marks=perms_marks,
     )
-    all_issues = (*loaded.issues, *overlays.issues, *outcome.issues)
+    # T9.2: resources are scanned against the FINAL plugins document, because
+    # "which skills does this assembly have" depends on which plugins are enabled
+    # after the local overlay won — not on what plugins.yaml alone said.
+    skills, skill_issues = scan_skill_index(
+        config_dir=config_dir,
+        repo_root=repo_root,
+        plugins=finals["plugins"],
+    )
+    all_issues = (*loaded.issues, *overlays.issues, *outcome.issues, *skill_issues)
     snapshot = ConfigSnapshot(
         version=version,
         loaded_at=get_clock().now(),
@@ -260,6 +287,7 @@ def assemble_snapshot(
         hooks=outcome.hooks,
         mcp=outcome.mcp,
         plugins=finals["plugins"],
+        skills=skills,
         issues=tuple(i for i in all_issues if i.level == "warning"),
         rule_origins=outcome.rule_origins,
         hook_origins=outcome.hook_origins,
@@ -281,14 +309,16 @@ async def load_config(
     contributions: Sequence[PluginContribution] = (),
 ) -> ConfigSnapshot:
     """Assemble one snapshot (§4's entry point): base files -> local
-    replacements -> plugin contributions -> cross-file validation.
+    replacements -> plugin contributions -> resource scan (skills, T9.2) ->
+    cross-file validation.
 
     ``config_dir`` defaults to ``<repo_root>/config`` (the §5 layout; the
     deployment may relocate it via ``CONFIG_DIR``, wired in T1.8).
     ``allow_local`` is the ``CONFIG_ALLOW_LOCAL`` gate (env-wired T1.8);
     ``contributions`` arrive from the plugin registrar (produced T12.5).
-    File I/O runs in worker threads so a reload never blocks the event
-    loop; assembly itself is pure.
+    Every file read — the six documents, the overlays and the skill trees —
+    happens in a worker thread, including the assembly step that scans them, so a
+    reload never blocks the one event loop this service runs on (ADR-014).
     """
     config = config_dir if config_dir is not None else repo_root / "config"
     loaded = await asyncio.to_thread(
@@ -304,7 +334,12 @@ async def load_config(
         environ=environ,
         allow_local=allow_local,
     )
-    return assemble_snapshot(
+    # The whole assembly runs off the loop, not just the document reads: since
+    # T9.2 it also walks the skill trees, and one event loop is all this service
+    # has (ADR-014). A reload that blocked it would stall every in-flight run's
+    # stream while files were opened.
+    return await asyncio.to_thread(
+        assemble_snapshot,
         loaded,
         overlays,
         contributions=contributions,

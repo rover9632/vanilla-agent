@@ -301,6 +301,99 @@ async def test_held_snapshot_survives_reload_untorn(tmp_path: Path) -> None:
     assert run_b_config.settings.provider.model_name == "two"
 
 
+SKILL_V1 = """---
+name: summarize
+description: first wording
+allowed_tools: [read_file]
+---
+
+body v1
+"""
+
+
+async def test_reload_updates_the_skill_index(tmp_path: Path) -> None:
+    """T9.2's acceptance pair, in one case: 改文件→reload→index 更新, and 未
+    reload 时旧快照不变.
+
+    Skills are a snapshot field now, so "did my commit take effect" answers the
+    same way as "did my model change take effect": the live generation follows the
+    file, and whatever a run is holding does not move.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    directory = repo / "config" / "skills" / "summarize"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(SKILL_V1, encoding="utf-8")
+
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    held = store.current
+    first = held.skills.get("summarize")
+    assert first is not None and first.doc.body.endswith("body v1")
+
+    (directory / "SKILL.md").write_text(
+        SKILL_V1.replace("first wording", "second wording").replace(
+            "body v1", "body v2"
+        ),
+        encoding="utf-8",
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert report.ok and report.version == 2
+
+    live = store.current.skills.get("summarize")
+    assert live is not None
+    assert live.doc.frontmatter.description == "second wording"
+    assert live.doc.body.endswith("body v2")
+    assert live.doc.content_sha256 != first.doc.content_sha256
+    # ...and the generation a run is holding is untouched, hash and bytes included.
+    assert held is not store.current and held.version == 1
+    stale = held.skills.get("summarize")
+    assert stale is not None
+    assert stale.doc.content_sha256 == first.doc.content_sha256
+    assert stale.doc.body.endswith("body v1")
+
+
+async def test_a_broken_skill_refuses_boot_and_a_failed_reload_keeps_the_index(
+    tmp_path: Path,
+) -> None:
+    """The posture T9.2 chose: a bad resource is a config error, not a smaller list.
+
+    One mistake, both doors: bootstrap raises, reload keeps the previous snapshot
+    (and consumes no version number) — so a typo in a SKILL.md cannot half-start a
+    service, and cannot silently shrink a running one either.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    directory = repo / "config" / "skills" / "summarize"
+    directory.mkdir(parents=True)
+    path = directory / "SKILL.md"
+    path.write_text(SKILL_V1, encoding="utf-8")
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    original = store.current
+
+    path.write_text(
+        SKILL_V1.replace("name: summarize", "name: renamed"), encoding="utf-8"
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert not report.ok
+    hit = [i for i in report.issues if "does not match the directory slug" in i.message]
+    assert len(hit) == 1
+    assert hit[0].level == "error"
+    assert hit[0].source == "config/skills/summarize/SKILL.md"
+    assert store.current is original
+    assert original.skills.get("summarize") is not None
+
+    # Fixing the file is the whole recovery — no rollback, no restart needed.
+    path.write_text(SKILL_V1, encoding="utf-8")
+    again = await store.reload(repo_root=repo, environ={})
+    assert again.ok and again.version == 2
+
+
+async def test_load_config_carries_no_skill_index_when_there_are_none(
+    tmp_path: Path,
+) -> None:
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    snap = await load_config(repo_root=repo, environ={})
+    assert len(snap.skills) == 0 and snap.skills.entries == ()
+
+
 async def test_failed_reload_keeps_old_and_consumes_no_version(tmp_path: Path) -> None:
     repo = make_tree(tmp_path, {"settings.yaml": settings_body("good")})
     store = await ConfigStore.bootstrap(repo_root=repo, environ={})

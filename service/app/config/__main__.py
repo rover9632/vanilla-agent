@@ -89,8 +89,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     _print_issues(issues)
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level == "warning"]
+    # T9.2 adds the skill count: after editing a SKILL.md, "did it get picked up"
+    # is the question, and the documents' file count cannot answer it (the resource
+    # trees are deliberately not in `sources`, which tracks roster documents).
     tail = (
-        f"assembled from {len(snapshot.sources)} files"
+        f"assembled from {len(snapshot.sources)} files, {len(snapshot.skills)} skill(s)"
         if snapshot
         else "core pipeline REFUSED assembly"
     )
@@ -114,12 +117,44 @@ def _masked_mcp_server(server: Any) -> dict[str, Any]:
     }
 
 
+def _skill_rows(snapshot: ConfigSnapshot) -> list[dict[str, Any]]:
+    """Skill rows for dump/report — a projection of ``snapshot.skills`` (T9.2).
+
+    The CLI is the operator surface, so it carries what the user-facing
+    ``/capabilities`` must not: which file authored the skill, which tree it came
+    from (operator or ``plugin:<name>``) and the content hash that answers "is the
+    running snapshot the one my commit describes?". ``body_bytes`` is here because
+    the index section of the system prompt is sized by it (T9.3).
+    """
+    rows: list[dict[str, Any]] = []
+    for entry in snapshot.skills:
+        doc = entry.doc
+        skill = doc.frontmatter
+        rows.append(
+            {
+                "kind": "skill",
+                "slug": doc.slug,
+                "source": doc.source,
+                "origin": entry.origin,
+                "content_sha256": doc.content_sha256,
+                "body_bytes": doc.body_bytes,
+                "name": skill.name,
+                "description": skill.description,
+                "when_to_use": skill.when_to_use,
+                "version": skill.version,
+                "model": skill.model,
+                "allowed_tools": skill.allowed_tools,
+            }
+        )
+    return rows
+
+
 def _report(
     snapshot: ConfigSnapshot, *, repo_root: Path, config_dir: Path
 ) -> dict[str, Any]:
-    rows, _scan_issues = checks.scan_resources(config_dir, repo_root=repo_root)
-    skills = [r for r in rows if r["kind"] == "skill"]
-    agents = [r for r in rows if r["kind"] == "agent"]
+    skills = _skill_rows(snapshot)
+    rows, _scan_issues = checks.scan_agents(config_dir, repo_root=repo_root)
+    agents = rows
     catalog = snapshot.tools.tools
     enabled = sorted(
         n for n in sorted(type(catalog).model_fields) if getattr(catalog, n).enabled

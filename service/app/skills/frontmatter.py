@@ -16,11 +16,13 @@ rules are what lives here:
 - **identity** (the slug rules in :func:`parse_skill_file`) — the *directory* is
   the address: ``skills/<slug>/SKILL.md`` (§5), and the slug is what a model
   types into ``skill_load``. ``name`` in the frontmatter is therefore a claim
-  about that address, and this is where the claim gets checked against it. Both
-  sides are validated, in that order, through the schema's own ``SlugStr``
-  (:func:`is_skill_slug`) rather than a second regex: a directory named
-  ``My_Skill`` has a bad *directory name*, and saying so beats reporting that
-  ``'my-skill'`` does not match ``'My_Skill'``.
+  about that address, and this is where the claim gets checked against it. The
+  directory is validated *first, before the file is opened*, and then the claim —
+  both through the schema's own ``SlugStr`` (:func:`is_skill_slug`) rather than a
+  second regex. The order is the substance: a folder named ``PDF`` would otherwise
+  fail the model's ``name`` constraint and report a field problem for a directory
+  mistake, and ``My_Skill`` with ``name: my-skill`` would report a mismatch when
+  the actionable half is the folder.
 - **size** (:data:`MAX_RESOURCE_FILE_BYTES`, :data:`MAX_SKILL_BODY_BYTES`) — two
   bounds, because two things go wrong. The read bound is what keeps a boot scan
   (T9.2 reads every SKILL.md into the snapshot) from being held hostage by a
@@ -57,6 +59,7 @@ merely restate.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,19 +110,35 @@ class SkillDoc:
     """One parsed, validated ``SKILL.md``.
 
     Carries the *body* as well as the frontmatter, and that is the shape T9.2
-    wants: ``SkillIndex`` holds these, so ``skill_load`` serves the body its
-    snapshot was born with instead of re-reading the file — a mid-run edit then
-    cannot change what an in-flight run sees (invariant #6, §3), and no scan
-    happens on the request path (architecture §6.4's zero-I/O rule for
+    wants: :class:`app.skills.index.SkillIndex` holds these, so ``skill_load``
+    serves the body its snapshot was born with instead of re-reading the file — a
+    mid-run edit then cannot change what an in-flight run sees (invariant #6, §3),
+    and no scan happens on the request path (architecture §6.4's zero-I/O rule for
     rendering). ``source`` is the §4 display path of this file, kept because a
     finding and a dump row must both be able to say where a skill came from.
+
+    ``content_sha256`` is the hash of the **file as read**, not of the body: the
+    reviewed unit is the file (that is what a commit changes), so editing a
+    comment moves it too — which is the honest answer to "which skill did this run
+    use", not an over-report. It is computed from the same bytes as the body
+    rather than by re-reading, because a second read could see a different file
+    and then the hash and the body would disagree about which document they
+    describe.
     """
 
     slug: str
     source: str
     directory: Path
+    #: The scanned skills root this document lives under (``<root>/<slug>/
+    #: SKILL.md``). Carried because provenance is a *fact about the scan*, not
+    #: something a consumer should re-derive from path shapes: T9.2 labels an
+    #: index entry ``operator`` or ``plugin:<name>`` by matching this, and a
+    #: prefix heuristic would break the day one plugin's tree nests inside
+    #: another.
+    root: Path
     frontmatter: SkillFrontmatter
     body: str
+    content_sha256: str
 
     @property
     def body_bytes(self) -> int:
@@ -223,14 +242,16 @@ def split_frontmatter(
     return data, text[end + len(_FENCE_CLOSE) :].strip("\n"), []
 
 
-def read_frontmatter_file(
+def _read_and_split(
     path: Path, *, source: str
-) -> tuple[dict[str, Any] | None, str, list[ConfigIssue]]:
-    """Read one resource file and split it — the size/encoding rules ride along.
+) -> tuple[bytes | None, dict[str, Any] | None, str, list[ConfigIssue]]:
+    """One read of one file: bound → decode → fence.
 
-    ``(None, "", issues)`` for anything unreadable, so no caller has to tell a
-    missing file from a too-big one from undecodable bytes: every failure here is
-    a §4 finding with the same source and no document body to hand back.
+    Returns ``(raw, mapping, body, issues)``; ``mapping`` is ``None`` whenever
+    ``issues`` is non-empty, so a caller tests one thing. Single author on purpose
+    — a skill and an agent document must not be able to disagree about what a
+    too-large or undecodable file means, and the raw bytes come back alongside so
+    a content hash describes exactly the bytes the body came from.
     """
     try:
         with path.open("rb") as handle:
@@ -242,11 +263,13 @@ def read_frontmatter_file(
         reason = exc.strerror or type(exc).__name__
         return (
             None,
+            None,
             "",
             [ConfigIssue.error(source, "", f"cannot read file ({reason})")],
         )
     if len(raw) > MAX_RESOURCE_FILE_BYTES:
         return (
+            None,
             None,
             "",
             [
@@ -263,6 +286,7 @@ def read_frontmatter_file(
     except UnicodeDecodeError as exc:
         return (
             None,
+            None,
             "",
             [
                 ConfigIssue.error(
@@ -272,7 +296,20 @@ def read_frontmatter_file(
                 )
             ],
         )
-    return split_frontmatter(text, source=source)
+    data, body, issues = split_frontmatter(text, source=source)
+    return raw, data, body, issues
+
+
+def read_frontmatter_file(
+    path: Path, *, source: str
+) -> tuple[dict[str, Any] | None, str, list[ConfigIssue]]:
+    """Read one resource file and split it — the size/encoding rules ride along.
+
+    The shape every consumer wants when it does not care about bytes; skills use
+    :func:`parse_skill_file`, which keeps them for the hash.
+    """
+    _raw, data, body, issues = _read_and_split(path, source=source)
+    return data, body, issues
 
 
 # ---------------------------------------------------------------------------
@@ -280,42 +317,41 @@ def read_frontmatter_file(
 # ---------------------------------------------------------------------------
 
 
-def _identity_issues(
-    slug: str, frontmatter: SkillFrontmatter, source: str
-) -> list[ConfigIssue]:
-    """The two slug rules, in the order that names the real mistake.
+def _directory_issue(slug: str, source: str) -> ConfigIssue:
+    """The address itself is not a legal slug.
 
-    Directory first: ``SkillFrontmatter.name`` is a ``SlugStr``, so a legal name
-    can only disagree with an illegal directory, and reporting the *directory* is
-    the actionable half.
+    Asked *before the file is opened*, and before the field model: a directory
+    called ``PDF`` produces a ``SkillFrontmatter.name`` violation for the same
+    mistake (the field is a ``SlugStr`` too), and "field 'name' does not match the
+    pattern" sends the operator to edit the frontmatter of a file whose folder is
+    the problem. One mistake, one finding, pointing at the half that is wrong.
     """
-    if not is_skill_slug(slug):
-        return [
-            ConfigIssue.error(
-                source,
-                "",
-                f"skill directory name {slug!r} is not a valid slug: lowercase "
-                "letters, digits and inner hyphens, at most 64 characters "
-                "(`skills/<slug>/SKILL.md`, §5)",
-            )
-        ]
-    if frontmatter.name != slug:
-        return [
-            ConfigIssue.error(
-                source,
-                "name",
-                f"frontmatter name {frontmatter.name!r} does not match the "
-                f"directory slug {slug!r} — the directory is the address a model "
-                "types into `skill_load`, so one of the two is wrong",
-            )
-        ]
-    return []
+    return ConfigIssue.error(
+        source,
+        "",
+        f"skill directory name {slug!r} is not a valid slug: lowercase letters, "
+        "digits and inner hyphens, at most 64 characters "
+        "(`skills/<slug>/SKILL.md`, §5)",
+    )
+
+
+def _name_claim_issue(
+    frontmatter: SkillFrontmatter, slug: str, source: str
+) -> ConfigIssue:
+    """The frontmatter's ``name`` disagrees with the directory it sits in."""
+    return ConfigIssue.error(
+        source,
+        "name",
+        f"frontmatter name {frontmatter.name!r} does not match the directory slug "
+        f"{slug!r} — the directory is the address a model types into `skill_load`, "
+        "so one of the two is wrong",
+    )
 
 
 def parse_skill_file(
     path: Path, *, source: str
 ) -> tuple[SkillDoc | None, list[ConfigIssue]]:
-    """Parse and validate one ``SKILL.md``: fence, fields, slug, body.
+    """Parse and validate one ``SKILL.md``: slug, fence, fields, body.
 
     One document, all of its file-level rules, no directory walking (that is
     :func:`scan_skills`). A failed rule yields no document *and* its finding: the
@@ -325,16 +361,19 @@ def parse_skill_file(
     ``str(path)``, puts an absolute path into a finding and into a dump row:
     callers pass what :func:`app.config.loader.display_name` gives them.
     """
-    data, body, issues = read_frontmatter_file(path, source=source)
-    if data is None:
+    slug = path.parent.name
+    if not is_skill_slug(slug):
+        # Before the read: the address is wrong, and no field of the document can
+        # be trusted to mean anything until it is not.
+        return None, [_directory_issue(slug, source)]
+    raw, data, body, issues = _read_and_split(path, source=source)
+    if data is None or raw is None:
         return None, issues
     frontmatter, model_issues = validate_model(SkillFrontmatter, data, source)
     if frontmatter is None:
         return None, model_issues
-    slug = path.parent.name
-    identity_issues = _identity_issues(slug, frontmatter, source)
-    if identity_issues:
-        return None, identity_issues
+    if frontmatter.name != slug:
+        return None, [_name_claim_issue(frontmatter, slug, source)]
     if not body:
         return (
             None,
@@ -351,8 +390,12 @@ def parse_skill_file(
         slug=slug,
         source=source,
         directory=path.parent,
+        # §5 fixes the layout as `<skills root>/<slug>/SKILL.md`, so the root is
+        # the grandparent — not a guess a caller has to pass along and keep true.
+        root=path.parent.parent,
         frontmatter=frontmatter,
         body=body,
+        content_sha256=hashlib.sha256(raw).hexdigest(),
     )
     if doc.body_bytes > MAX_SKILL_BODY_BYTES:
         return (

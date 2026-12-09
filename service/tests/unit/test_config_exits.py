@@ -39,7 +39,7 @@ from fastapi.testclient import TestClient
 from app.api.capabilities import build_router
 from app.config.reload import SighupReloader
 from app.config.schema import BUILTIN_TOOL_NAMES
-from app.config.snapshot import ConfigStore, ReloadReport
+from app.config.snapshot import ConfigLoadError, ConfigStore, ReloadReport
 
 SERVICE_DIR = Path(__file__).resolve().parents[2]
 SETTINGS = """provider:
@@ -145,17 +145,39 @@ async def test_capabilities_lists_tools_skills_agents(tmp_path: Path) -> None:
     assert [a["slug"] for a in data["agents"]] == ["reader"]
 
 
-async def test_a_skill_that_fails_the_grammar_is_not_offered(tmp_path: Path) -> None:
-    # T9.1: a resource that fails a file-level rule yields a finding and **no row**.
-    # `/capabilities` advertises what the model can actually load, so a skill whose
-    # slug identity is broken must not appear here even though the directory does.
+async def test_capabilities_reports_the_snapshot_not_the_disk(tmp_path: Path) -> None:
+    # T9.2's read-side consequence: skills come from `store.current.skills`, so a
+    # request no longer re-walks config/skills. Before this slice the sidebar was a
+    # live preview of the working tree, which meant it could advertise a skill the
+    # running generation did not assemble — and could change under an in-flight run.
+    tree = make_tree(tmp_path)
+    store = await boot(tree)
+    path = tree / "config" / "skills" / "summarize-file" / "SKILL.md"
+    path.write_text(
+        SKILL.replace("when asked for a digest", "edited on disk, unreloaded"),
+        encoding="utf-8",
+    )
+    data = client_for(store, tree).get("/capabilities").json()
+    assert data["skills"][0]["when_to_use"] == "when asked for a digest"
+    report = await store.reload(repo_root=tree, environ={})
+    assert report.ok
+    data = client_for(store, tree).get("/capabilities").json()
+    assert data["skills"][0]["when_to_use"] == "edited on disk, unreloaded"
+
+
+async def test_a_skill_that_fails_the_grammar_refuses_boot(tmp_path: Path) -> None:
+    # T9.1 said such a resource yields a finding and no row. T9.2 made that
+    # finding fatal to the snapshot (ADR-015: a wrong config tree is one thing,
+    # not two — the audit and boot must reach the same verdict), so the stronger
+    # guarantee now holds: `/capabilities` cannot be *reached* while a broken skill
+    # is in the tree, and no snapshot can carry it.
     tree = make_tree(tmp_path)
     ghost = tree / "config" / "skills" / "ghost"
     ghost.mkdir(parents=True)
     (ghost / "skill.md").write_text(SKILL, encoding="utf-8")
-    store = await boot(tree)
-    data = client_for(store, tree).get("/capabilities").json()
-    assert [s["slug"] for s in data["skills"]] == ["summarize-file"]
+    with pytest.raises(ConfigLoadError) as excinfo:
+        await boot(tree)
+    assert any("has no SKILL.md" in i.message for i in excinfo.value.issues)
 
 
 async def test_capabilities_response_respects_the_red_line(tmp_path: Path) -> None:

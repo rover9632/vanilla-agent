@@ -734,6 +734,17 @@ def test_cli_check_listens_to_env_listen_addr(tmp_path: Path) -> None:
     assert "non-loopback" in result.stdout
 
 
+def test_cli_check_counts_the_scanned_skills(tmp_path: Path) -> None:
+    # The operator-visible half of T9.2: after editing a SKILL.md, "did it get
+    # picked up" is the question, and `sources` (roster documents only) cannot
+    # answer it — so the summary names the resource scan beside the file count.
+    tree = build_tree(tmp_path, {})
+    write_resource(tree, "config/skills/demo/SKILL.md", skill_body("demo"))
+    result = _run_cli(tree, "check", env_extra={"T6_KEY": "value-not-a-secret"})
+    assert result.returncode == 0, result.stdout
+    assert "1 skill(s)" in result.stdout
+
+
 def test_cli_dump_masks_secrets_and_lists_resources(tmp_path: Path) -> None:
     tree = build_tree(tmp_path, {})
     write_resource(
@@ -749,6 +760,18 @@ def test_cli_dump_masks_secrets_and_lists_resources(tmp_path: Path) -> None:
     assert report["provider"]["api_key"] == "**********"
     assert [s["slug"] for s in report["skills"]] == ["demo"]
     assert [a["slug"] for a in report["agents"]] == ["helper"]
+    skill = report["skills"][0]
+    # T9.2: dump/report is the OPERATOR surface, so it carries the three things
+    # `/capabilities` must not — provenance, the content hash that answers "is the
+    # running snapshot the one my commit describes", and the body's size (the
+    # prompt-side cost of T9.3's index section). The body itself stays out: it is
+    # prose that belongs in the file, and dumping it would make the CLI a second
+    # copy of every skill.
+    assert skill["origin"] == "operator"
+    assert len(skill["content_sha256"]) == 64
+    assert skill["body_bytes"] == len("body")
+    assert skill["source"] == "config/skills/demo/SKILL.md"
+    assert "body" not in skill
     # The default catalog is not "nothing off" any more (T6.8): the five names with no
     # handler in any build are disabled *by default*, so a tree that never mentions
     # tools.yaml reports the truth — eleven live tools (T8.3 added ask_user), five
@@ -757,6 +780,37 @@ def test_cli_dump_masks_secrets_and_lists_resources(tmp_path: Path) -> None:
     assert "read_file" not in report["tools"]["disabled"]
     assert report["version"] == 1
     assert report["sources"][0]["file"] == "config/settings.yaml"
+
+
+def test_enabled_plugin_skills_reach_the_report_with_provenance(tmp_path: Path) -> None:
+    # End-to-end through the CLI: plugins.yaml -> snapshot.skills -> report rows.
+    # This is the wiring case the index unit tests cannot make, because it needs the
+    # real loader (path resolution, containment, trust audit) to agree with the scan.
+    tree = build_tree(
+        tmp_path,
+        {
+            "plugins.yaml": "plugins:\n"
+            "  - {name: pdf, path: config/plugins/pdf, enabled: true}\n"
+            # `sleeping` rather than `off`: YAML 1.1 reads the bare word `off` as
+            # the boolean False, and PluginEntry.name is a strict string — so the
+            # shape that looks natural in a flow mapping is a load error.
+            "  - {name: sleeping, path: config/plugins/sleeping, enabled: false}\n"
+        },
+    )
+    write_resource(tree, "config/skills/mine/SKILL.md", skill_body("mine"))
+    write_resource(
+        tree, "config/plugins/pdf/skills/pdf-notes/SKILL.md", skill_body("pdf-notes")
+    )
+    write_resource(
+        tree, "config/plugins/sleeping/skills/nope/SKILL.md", skill_body("nope")
+    )
+    result = _run_cli(tree, "dump")
+    assert result.returncode == 0, result.stdout
+    report = json.loads(result.stdout)
+    assert [(s["slug"], s["origin"]) for s in report["skills"]] == [
+        ("mine", "operator"),
+        ("pdf-notes", "plugin:pdf"),
+    ]
 
 
 def test_cli_dump_refuses_unbootable_config(tmp_path: Path) -> None:

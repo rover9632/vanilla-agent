@@ -93,7 +93,7 @@ from app.permissions.rules import (
     PatternSyntaxError,
     parse_pattern,
 )
-from app.skills.frontmatter import read_frontmatter_file, scan_skills
+from app.skills.frontmatter import read_frontmatter_file
 
 #: Stand-in value for unset env references during the audit ONLY.
 CHECK_PLACEHOLDER: Final = "config-check://placeholder-not-a-real-secret"
@@ -202,58 +202,36 @@ def dedupe(issues: Sequence[ConfigIssue]) -> list[ConfigIssue]:
 
 
 # ---------------------------------------------------------------------------
-# Resource scanning (shared with `python -m app.config dump`)
+# Agent scanning (shared with `python -m app.config dump`). Skills are a
+# snapshot field since T9.2 — see `app.skills.index` — so nothing here walks
+# `config/skills` any more.
 # ---------------------------------------------------------------------------
 
 
-def scan_resources(
+def scan_agents(
     config_dir: Path, *, repo_root: Path
 ) -> tuple[list[dict[str, Any]], list[ConfigIssue]]:
-    """Parse skill/agent frontmatter into dump-ready rows + findings.
+    """Parse ``agents/*.md`` frontmatter into dump-ready rows + findings.
 
-    Since T9.1 this function owns no grammar at all: skills come from
-    :func:`app.skills.frontmatter.scan_skills` (fence, field shapes, slug
-    identity, size bounds, one-slug-one-document) and agents read their fence
-    through the same :func:`app.skills.frontmatter.read_frontmatter_file`. The
-    audit surface and the boot surface therefore cannot disagree about whether a
-    resource file parses — which is the whole reason a parser exists separately
-    from the models. Only the *row projection* (dump's wire shape) is decided
-    here, and the agent identity rule stays as T1.6 shipped it until T10.1 owns
-    agents the way T9.1 now owns skills.
+    Owns no grammar of its own since T9.1: the fence comes from
+    :func:`app.skills.frontmatter.read_frontmatter_file` (the same reader skills
+    use, so an agent document cannot be judged by a laxer YAML stage than a skill)
+    and the field rules from the T1.1 ``AgentFrontmatter`` model through the
+    loader's ``validate_model``.
 
-    A skill that fails any rule yields a finding and no row: the slug is what a
-    row would be keyed by, so half-a-skill has no honest place in ``dump`` or in
-    ``GET /capabilities``.
+    The identity rule is still T1.6's — a mismatched ``name`` is reported but the
+    row survives — and that asymmetry with skills is deliberate, not an oversight:
+    agents are not yet a snapshot field (T10.1 gives them ``AgentIndex``), so
+    there is nothing to refuse. When T10.1 lands, this becomes a projection of the
+    index the way skills already are.
     """
-
-    def display(path: Path) -> str:
-        return display_name(path, config_dir, repo_root)
-
-    issues: list[ConfigIssue] = []
     rows: list[dict[str, Any]] = []
-
-    docs, skill_issues = scan_skills([config_dir / "skills"], display=display)
-    issues.extend(skill_issues)
-    for doc in docs:
-        skill = doc.frontmatter
-        rows.append(
-            {
-                "kind": "skill",
-                "slug": doc.slug,
-                "source": doc.source,
-                "name": skill.name,
-                "description": skill.description,
-                "when_to_use": skill.when_to_use,
-                "version": skill.version,
-                "model": skill.model,
-                "allowed_tools": skill.allowed_tools,
-            }
-        )
+    issues: list[ConfigIssue] = []
 
     agents_dir = config_dir / "agents"
     for path in sorted(agents_dir.glob("*.md")) if agents_dir.is_dir() else []:
         stem = path.stem
-        source = display(path)
+        source = display_name(path, config_dir, repo_root)
         data, _body, read_issues = read_frontmatter_file(path, source=source)
         if data is None:
             issues.extend(read_issues)
@@ -375,57 +353,59 @@ def _reference_issues(
     enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(catalog, n).enabled}
     servers = {s.name: s.enabled for s in snapshot.mcp.servers}
 
-    rows, resource_issues = scan_resources(config_dir, repo_root=repo_root)
+    # Skills are read from the snapshot since T9.2 — the same tuple the service
+    # booted with, and the reason this audit can report "your skill references a
+    # tool you disabled" about a deployment that is actually running that skill.
+    # Re-walking config/skills here would be a second, possibly different answer.
+    allowed_models = snapshot.settings.provider.effective_allowed_models
+    for entry in snapshot.skills:
+        skill = entry.doc.frontmatter
+        source = entry.doc.source
+        for ref in skill.allowed_tools or ():
+            _check_tool_reference(
+                ref,
+                where=source,
+                path="allowed_tools",
+                enabled=enabled,
+                servers=servers,
+                must_be_enabled=True,
+                issues=issues,
+            )
+        if skill.model is not None and skill.model not in allowed_models:
+            issues.append(
+                ConfigIssue.error(
+                    source,
+                    "model",
+                    f"skill model {skill.model!r} is not in provider.allowed_models",
+                )
+            )
+
+    rows, resource_issues = scan_agents(config_dir, repo_root=repo_root)
     issues.extend(resource_issues)
 
     allowed_modes = [m.value for m in snapshot.settings.permissions.allowed_modes]
     for row in rows:
         source = row["source"]
-        if row["kind"] == "skill":
-            for ref in row["allowed_tools"] or ():
-                _check_tool_reference(
-                    ref,
-                    where=source,
-                    path="allowed_tools",
-                    enabled=enabled,
-                    servers=servers,
-                    must_be_enabled=True,
-                    issues=issues,
+        refs = [*(row["tools"] or ()), *(row["exclude_tools"] or ())]
+        for ref in refs:
+            _check_tool_reference(
+                ref,
+                where=source,
+                path="toolset",
+                enabled=enabled,
+                servers=servers,
+                must_be_enabled=False,
+                issues=issues,
+            )
+        if row["model"] is not None and row["model"] not in allowed_models:
+            issues.append(
+                ConfigIssue.error(
+                    source,
+                    "model",
+                    f"agent model {row['model']!r} is not in provider."
+                    "allowed_models (T10.1 rule at check time)",
                 )
-            if row["model"] is not None and row["model"] not in (
-                snapshot.settings.provider.effective_allowed_models
-            ):
-                issues.append(
-                    ConfigIssue.error(
-                        source,
-                        "model",
-                        f"skill model {row['model']!r} is not in provider."
-                        "allowed_models",
-                    )
-                )
-        else:
-            refs = [*(row["tools"] or ()), *(row["exclude_tools"] or ())]
-            for ref in refs:
-                _check_tool_reference(
-                    ref,
-                    where=source,
-                    path="toolset",
-                    enabled=enabled,
-                    servers=servers,
-                    must_be_enabled=False,
-                    issues=issues,
-                )
-            if row["model"] is not None and row["model"] not in (
-                snapshot.settings.provider.effective_allowed_models
-            ):
-                issues.append(
-                    ConfigIssue.error(
-                        source,
-                        "model",
-                        f"agent model {row['model']!r} is not in provider."
-                        "allowed_models (T10.1 rule at check time)",
-                    )
-                )
+            )
             if (
                 row["permission_mode"] is not None
                 and row["permission_mode"] not in allowed_modes
