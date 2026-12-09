@@ -863,6 +863,12 @@ WRITE_ROUTES: set[str] = {
     "POST /auth/password",
     "POST /threads",
     "POST /threads/{thread_id}/messages",
+    # T8.6: §7's steering input. It writes a `message` row and nothing else — no grant, no
+    # mode, no rule — which is why joining the write surface here is not the hole this list
+    # exists to watch: the name check below (no route called grant/permission/rule/approve)
+    # still passes, and a route that could widen permissions would have to be a *second*
+    # entry, not this one.
+    "POST /threads/{thread_id}/steer",
     "POST /runs/{run_id}/cancel",
     "POST /interrupts/{interrupt_id}/resolve",
 }

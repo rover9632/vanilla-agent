@@ -38,6 +38,9 @@ PUBLISHED: set[str] = {
     "text.delta",
     "thinking.delta",
     "message.completed",
+    # T8.6: §7's /steer note entering the model's next request. The row is the durable
+    # fact and this frame is the boundary fact; neither substitutes for the other.
+    "message.steered",
     "tool_call.started",
     "tool_call.args_delta",
     "tool_call.completed",

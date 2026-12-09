@@ -84,6 +84,7 @@ from app.agent.events import (
     Event,
     InterruptRaisedPayload,
     InterruptResolvedPayload,
+    MessageSteeredPayload,
     ToolArgsDeltaPayload,
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
@@ -158,6 +159,10 @@ WIRE: tuple[Wire, ...] = (
     # endings (the frozen vocabulary has no expired/cancelled event).
     Wire(InterruptRaisedPayload, "response"),
     Wire(InterruptResolvedPayload, "response"),
+    # The steering frame (T8.6): `message.steered` says these rows are in the model's next
+    # request. Registered because the panel marks a queued note as read from it, and a
+    # renamed field must be a codegen diff rather than a chip that never updates.
+    Wire(MessageSteeredPayload, "response"),
     # The interrupt row as a contract object, and the permission kind's two shapes
     # (T8.2). ``Interrupt`` is what ``GET /interrupts`` pages with and what a resolve
     # answers with — the dialog must be able to attribute an answer, not just render the
@@ -195,6 +200,11 @@ WIRE: tuple[Wire, ...] = (
     Wire(messages.MessagePage, "response"),
     Wire(messages.PostMessageBody, "request"),
     Wire(messages.RunAccepted, "response"),
+    # §7's steering pair (T8.6). The body deliberately has no `attachments` and no `run_id`,
+    # and the answer carries `run_status` — so the client type is where "you cannot name the
+    # run you are steering, and the server tells you what it is waiting on" is recorded.
+    Wire(messages.SteerBody, "request"),
+    Wire(messages.SteerAccepted, "response"),
     # Interrupts (T8.2): the badge page and the resolve pair.
     Wire(interrupts.InterruptPage, "response"),
     Wire(interrupts.ResolveBody, "request"),

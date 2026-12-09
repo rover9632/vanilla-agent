@@ -31,6 +31,7 @@
  * reports the row id the loop wrote, so "already on screen" stays an exact test.
  */
 
+import { isRunOver } from "@/lib/reduce";
 import type { BubbleUi, RunUi } from "@/lib/reduce";
 import type { MessagePartView, MessageView } from "@/types/generated/api";
 
@@ -91,6 +92,12 @@ export interface PlainItem {
   text: string;
   streaming: boolean;
   note: string | null;
+  /** The run this note was steered into, and the row's own run id when the row is a
+   *  steering note (T8.6). `null` for an ordinary turn — the marker is in the row's part
+   *  payload, which is the only place the service records that a user row interrupted a run.
+   *  The renderer needs it because the row's *position* is not the fact: "this arrived while
+   *  the agent was mid-task, and here is whether it was read" is. */
+  steerOfRun: string | null;
 }
 
 /** One card: everything a single user input produced. */
@@ -213,6 +220,18 @@ function readParts(parts: MessagePartView[]): {
   };
 }
 
+/** Is this row a steering note, and of which run? (`app/db/messages.py`'s label.) */
+function steerOf(message: MessageView): boolean {
+  return (
+    message.role === "user" &&
+    message.run_id !== null &&
+    message.parts.some(
+      (part) =>
+        part.type === "text" && stringField(part.payload, "kind") === "steer",
+    )
+  );
+}
+
 function entryFromHistory(message: MessageView): RawEntry | null {
   const groupKey =
     message.run_id === null ? `msg:${message.id}` : `run:${message.run_id}`;
@@ -228,6 +247,7 @@ function entryFromHistory(message: MessageView): RawEntry | null {
         text: parsed.text,
         streaming: false,
         note: null,
+        steerOfRun: steerOf(message) ? message.run_id : null,
       },
     };
   }
@@ -523,11 +543,58 @@ export function buildTranscript(
 
   return items.map((item) =>
     item.kind === "plain"
-      ? item
+      ? annotateSteer(item, runById)
       : finishGroup(
           item,
           runById,
           item.runId !== null && lastCardOfRun.get(item.runId) === item.key,
         ),
   );
+}
+
+// —— steering notes (T8.6) —————————————————————————————————————————————————————————
+
+/**
+ * The sentence under a steering note, from the fold's read-state.
+ *
+ * Three states, and the third is the reason this is not just a badge:
+ *
+ * * `turn` — the loop said it put this row into turn *n*'s request (`message.steered`);
+ * * `queued` — the run is still going, so the note waits for the next boundary;
+ * * `unread` — the run is over and never reached a boundary after this row. That is not an
+ *   error and not a lie to hide: the note is still in the thread, so the *next* run of this
+ *   thread reads it as part of the history, which is what the sentence says it will do.
+ *
+ * `null` for a row that is not a note, so the caller can pass every plain item through here.
+ */
+export function steerNote(
+  turn: number | undefined,
+  runOver: boolean,
+): string | null {
+  if (turn !== undefined) {
+    return turn === 1 ? "read at turn 1" : `read at turn ${turn}`;
+  }
+  return runOver
+    ? "not read this run — it is in the thread for the next one"
+    : "queued — read at the next turn";
+}
+
+/** Fill in the note sentence for steering rows. Content comes from the row (history is the
+ *  one author of what was said); the fold only decides which of the three sentences is true. */
+function annotateSteer(
+  item: PlainItem,
+  runById: Map<string, RunUi>,
+): PlainItem {
+  if (item.steerOfRun === null) return item;
+  const run = runById.get(item.steerOfRun);
+  if (run === undefined) {
+    // A note whose run is not in this fold (an old thread reloaded, so no stream was ever
+    // opened for it): the row is real and its role is legible from its position, so the
+    // honest rendering is the label without a claim about the model having read it.
+    return { ...item, note: "steering note" };
+  }
+  return {
+    ...item,
+    note: steerNote(run.steers[item.key], isRunOver(run)),
+  };
 }

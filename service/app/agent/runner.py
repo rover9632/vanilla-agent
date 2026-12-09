@@ -416,8 +416,15 @@ class RunHandle:
     """A run this process supervises: its identity, its flag, its task.
 
     Returned by :meth:`RunManager.start` and deliberately thin — the handle is
-    how a caller (a test, T5.2's steer path, T8's resolver) reaches *this* run
+    how a caller (a test, T5.2's cancel path, T8's resolver) reaches *this* run
     without going through a registry that may already have forgotten it.
+
+    Not every per-run action belongs here, and T8.6's steering is the case that says so: a
+    note is a `message` row the run reads at its own boundary, so the endpoint needs no handle
+    and no live task — which is exactly why a note survives being queued while the run has no
+    task in this process (a parked row resumed after a restart). An in-process queue reached
+    through the handle would have silently dropped that case, and the drop would have been
+    invisible: the write succeeds either way.
     """
 
     def __init__(self, identity: RunTarget, token: CancelToken) -> None:

@@ -44,6 +44,7 @@ import {
   listMessages,
   newClientMsgId,
   postMessage,
+  steerThread,
 } from "@/lib/api";
 import { describe } from "@/lib/describe";
 import { emptyChat, isRunOver, reduce, runs } from "@/lib/reduce";
@@ -71,6 +72,13 @@ const HISTORY_PAGE = 500;
  *  oldest rows, which is what the banner then says. Anchored/backward history paging stays
  *  out of scope (the panel shows a prefix and says so, same as T5.4). */
 const HISTORY_PAGES = 20;
+
+/**
+ * What one Enter did (T8.6). The panel needs the difference: on `failed` the composer keeps
+ * its text, because the user's sentence was never sent and losing it to a 409 is the one
+ * thing a chat input must not do.
+ */
+export type SendOutcome = "started" | "steered" | "failed" | "dropped";
 
 export type PanelStatus =
   | "loading"
@@ -129,7 +137,7 @@ export interface ChatPanel {
   status: PanelStatus;
   stream: StreamStatus | "idle";
   error: string | null;
-  send: (content: string) => Promise<void>;
+  send: (content: string) => Promise<SendOutcome>;
   stop: () => Promise<void>;
   /** Re-read thread + history and re-attach if a run is still live — the button behind
    *  the "stream stopped before the run finished" strip. Catch-up is an API fact
@@ -227,47 +235,56 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
 
   /** Open (or re-open) the stream for one run. Idempotent by the reducer's dedupe, so
    *  calling this twice for the same run is allowed and costs a replay. */
-  const attach = useCallback((id: string, runId: string): void => {
-    handle.current?.close();
-    const mine = epoch.current;
-    const alive = () => mine === epoch.current;
-    const next = openEventStream({
-      threadId: id,
-      runId,
-      after: 0,
-      onEvent: (event) => {
-        if (!alive()) return;
-        setPanel((current) => ({
-          ...current,
-          chat: reduce(current.chat, event),
-        }));
-        if (
-          event.type === "interrupt.raised" ||
-          event.type === "interrupt.resolved"
-        ) {
-          // A wait opened or closed: the queue *reader* (T8.5's tray and badge) re-reads
-          // it. The fold keeps its own copy of "this run is parked", but the count is a
-          // fetch's business — boot expires pending rows without writing a frame at all
-          // (T8.1), so a number built from events alone can stay wrong forever.
-          notifyInterruptsChanged();
-        }
-      },
-      onStatus: (status) => {
-        if (!alive()) return;
-        setPanel((current) => ({ ...current, stream: status }));
-      },
-      onProtocolIssue: (issue) => {
-        // A frame that is not an envelope is a contract break, and the only place it
-        // can be surfaced is here — the row is durable, so a reconnect will not fix it.
-        if (!alive()) return;
-        setPanel((current) => ({
-          ...current,
-          error: `unrecognised event on the stream (${issue.reason})`,
-        }));
-      },
-    });
-    handle.current = next;
-  }, []);
+  const attach = useCallback(
+    (id: string, runId: string): void => {
+      handle.current?.close();
+      const mine = epoch.current;
+      const alive = () => mine === epoch.current;
+      const next = openEventStream({
+        threadId: id,
+        runId,
+        after: 0,
+        onEvent: (event) => {
+          if (!alive()) return;
+          setPanel((current) => ({
+            ...current,
+            chat: reduce(current.chat, event),
+          }));
+          if (
+            event.type === "interrupt.raised" ||
+            event.type === "interrupt.resolved"
+          ) {
+            // A wait opened or closed: the queue *reader* (T8.5's tray and badge) re-reads
+            // it. The fold keeps its own copy of "this run is parked", but the count is a
+            // fetch's business — boot expires pending rows without writing a frame at all
+            // (T8.1), so a number built from events alone can stay wrong forever.
+            notifyInterruptsChanged();
+          }
+          if (event.type === "message.steered") {
+            // A note crossed into the model's context. Its row was durable from the moment the
+            // POST returned, so this is not how the note *exists* — it is how a tab that did not
+            // type it learns both halves: that the sentence is there, and that it was read.
+            void refreshMessages(id, mine);
+          }
+        },
+        onStatus: (status) => {
+          if (!alive()) return;
+          setPanel((current) => ({ ...current, stream: status }));
+        },
+        onProtocolIssue: (issue) => {
+          // A frame that is not an envelope is a contract break, and the only place it
+          // can be surfaced is here — the row is durable, so a reconnect will not fix it.
+          if (!alive()) return;
+          setPanel((current) => ({
+            ...current,
+            error: `unrecognised event on the stream (${issue.reason})`,
+          }));
+        },
+      });
+      handle.current = next;
+    },
+    [refreshMessages],
+  );
 
   /** The boot read, shared with `retry` (which asks the same question later). */
   const loadThread = useCallback(async (): Promise<void> => {
@@ -333,9 +350,9 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
   );
 
   const send = useCallback(
-    async (content: string): Promise<void> => {
+    async (content: string): Promise<SendOutcome> => {
       const text = content.trim();
-      if (text === "" || sending || view.loading) return;
+      if (text === "" || sending || view.loading) return "dropped";
       const mine = epoch.current;
       setSending(true);
       patch({ error: null });
@@ -346,29 +363,64 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
           // is the panel's reaction to `thread` becoming non-null (see ChatPanel) —
           // nothing here navigates, so this hook stays drivable without a router.
           const created = asDetail(await createThread({}));
-          if (mine !== epoch.current) return;
+          if (mine !== epoch.current) return "dropped";
           setPanel((current) => ({ ...current, thread: created }));
           notifyThreadsChanged();
-          await postAndAttach(created.id, text);
-        } else {
-          await postAndAttach(activeId, text);
+          return await startRun(created.id, text);
         }
+        return await say(activeId, text);
       } catch (cause) {
         if (cause instanceof ApiFailure && cause.unauthenticated) {
           patch({ error: "your session expired — sign in again" });
         } else if (cause instanceof ApiFailure && cause.status === 409) {
-          // One active run per thread (§7): the panel surfaces it rather than queueing,
-          // because "your message was not sent" must never look like "it is being thought
-          // about".
+          // One active run per thread (§7). Since T8.6 this is a *race*, not the normal
+          // path: while a run is open the composer steers it, so a 409 here means the run
+          // changed under the request. The server's own sentence is the useful one.
           patch({ error: cause.message });
         } else {
           patch({ error: describe(cause) });
         }
+        return "failed";
       } finally {
         setSending(false);
       }
 
-      async function postAndAttach(id: string, body: string): Promise<void> {
+      /** Turn or note, decided by whether this thread has a run the panel can see. */
+      async function say(id: string, body: string): Promise<SendOutcome> {
+        const open = runs(view.chat).find((run) => !isRunOver(run));
+        if (open !== undefined) return await steer(id, body);
+        return await startRun(id, body);
+      }
+
+      async function steer(id: string, body: string): Promise<SendOutcome> {
+        try {
+          await steerThread(id, {
+            content: body,
+            client_msg_id: newClientMsgId(),
+          });
+        } catch (cause) {
+          // The race this branch exists for: the run ended between the fold's read and the
+          // POST, and the server refused with `no_active_run`. The user's intent was to say
+          // this to the agent, so it becomes the turn it should have been — the one fallback
+          // that does not invent an action they did not ask for.
+          if (
+            cause instanceof ApiFailure &&
+            cause.status === 409 &&
+            cause.details["reason"] === "no_active_run"
+          ) {
+            return await startRun(id, body);
+          }
+          throw cause;
+        }
+        // The note is a row now, so the read is what puts it on screen: no optimistic bubble
+        // to reconcile, and the transcript's own grouping decides where it belongs.
+        await refreshMessages(id, mine);
+        if (mine !== epoch.current) return "dropped";
+        notifyThreadsChanged();
+        return "steered";
+      }
+
+      async function startRun(id: string, body: string): Promise<SendOutcome> {
         // `client_msg_id` (§7's idempotency): a double submit or a reload mid-request
         // returns the same run_id instead of starting a second run.
         const accepted = await postMessage(id, {
@@ -376,9 +428,10 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
           client_msg_id: newClientMsgId(),
         });
         await refreshMessages(id, mine);
-        if (mine !== epoch.current) return;
+        if (mine !== epoch.current) return "dropped";
         attach(id, accepted.run_id);
         notifyThreadsChanged();
+        return "started";
       }
     },
     [
@@ -387,6 +440,7 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
       refreshMessages,
       sending,
       threadId,
+      view.chat,
       view.loading,
       view.thread,
     ],

@@ -61,6 +61,8 @@ class EventType(StrEnum):
     TEXT_DELTA = "text.delta"
     THINKING_DELTA = "thinking.delta"
     MESSAGE_COMPLETED = "message.completed"
+    # T8.6：运行中引导被注入到下一轮请求的时刻（§7 的 /steer 写行，本帧说「模型已读到」）
+    MESSAGE_STEERED = "message.steered"
 
     # —— 工具调用（T6.8 起载荷类型化；completed/failed 共用一个模型）——
     TOOL_CALL_STARTED = "tool_call.started"
@@ -222,6 +224,33 @@ class ToolCallOutcomePayload(BaseModel):
 # ---------------------------------------------------------------------------
 # Interrupt payloads (T8.1)
 # ---------------------------------------------------------------------------
+
+
+class MessageSteeredPayload(BaseModel):
+    """§7's `/steer` note entering the model's next request (T8.6).
+
+    One frame per **turn boundary**, not per row: several notes can be waiting when the
+    boundary arrives, and a client that has to render "your two notes were read together"
+    should not have to guess that from two frames that look unrelated. It is also the
+    honest granularity — the loop's act is one injection of a queue.
+
+    The fact this carries is *narrow and checkable*: these rows are now in what the model
+    is about to be sent, at this turn. It is not "the model followed the instruction", and
+    it is not the row's existence either — the row exists from the moment `POST /steer`
+    returns, and this frame says the run reached the boundary that reads it. A note whose
+    run ends before its boundary simply never produces this frame, which is the truth
+    rather than a lost update: the row stays in the thread's history and the next run
+    sees it there.
+
+    ``turn`` is the loop's own 1-based turn index (the same number `message.started`
+    reports), so a client can place the note beside the answer it shaped.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    turn: int = Field(ge=1)
+    message_ids: list[str] = Field(min_length=1)
+    chars: int = Field(ge=0)
 
 
 class InterruptRaisedPayload(BaseModel):

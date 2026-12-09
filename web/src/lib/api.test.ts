@@ -22,6 +22,7 @@ import {
   postMessage,
   requestJson,
   resolveInterrupt,
+  steerThread,
   newClientMsgId,
   withQuery,
 } from "@/lib/api";
@@ -29,6 +30,69 @@ import { fakeFetch, fakeHtmlResponse, fakeJsonResponse } from "@/lib/testing";
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("steering a live run (§7's /steer, T8.6)", () => {
+  it("posts the note to the thread, not to a run", async () => {
+    // The path is the contract: the caller names a thread and the server decides which run
+    // was live. A client-side run id would let a stale tab queue instructions into a run
+    // that has already ended.
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({
+        run_id: "r1",
+        thread_id: "t1",
+        message_id: "m1",
+        seq: 7,
+        run_status: "awaiting_input",
+        replayed: false,
+      }),
+    ]);
+    const accepted = await steerThread(
+      "t1",
+      { content: "use v2", client_msg_id: "c1" },
+      { fetchImpl },
+    );
+    expect(urls[0]).toBe(`${API_PREFIX}/threads/t1/steer`);
+    expect(accepted.run_status).toBe("awaiting_input");
+    expect(accepted.message_id).toBe("m1");
+  });
+
+  it("escapes a thread id in the path", async () => {
+    const { fetchImpl, urls } = fakeFetch([fakeJsonResponse({})]);
+    await steerThread("a/b", { content: "x" }, { fetchImpl });
+    expect(urls[0]).toBe(`${API_PREFIX}/threads/a%2Fb/steer`);
+  });
+
+  it("surfaces the refusal reason the panel branches on", async () => {
+    // `no_active_run` is the case the composer turns into a normal send, so the detail has to
+    // survive into ApiFailure rather than be flattened into the message text.
+    vi.stubGlobal("document", { cookie: "vanilla_csrf=tok" });
+    const { fetchImpl } = fakeFetch([
+      fakeJsonResponse(
+        {
+          error: {
+            code: "conflict",
+            message: "this thread has no run in progress to steer",
+            request_id: null,
+            details: {
+              reason: "no_active_run",
+              use_instead: "POST /threads/t1/messages",
+            },
+          },
+        },
+        409,
+      ),
+    ]);
+    const failure = await steerThread(
+      "t1",
+      { content: "x" },
+      { fetchImpl },
+    ).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(ApiFailure);
+    const api = failure as ApiFailure;
+    expect(api.status).toBe(409);
+    expect(api.details["reason"]).toBe("no_active_run");
+  });
 });
 
 describe("csrfTokenFromCookie", () => {

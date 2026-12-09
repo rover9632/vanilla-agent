@@ -522,3 +522,120 @@ describe("the shape a live card arrives as", () => {
     ).toBeNull();
   });
 });
+
+describe("steering notes (T8.6)", () => {
+  /** The row `/threads/{id}/steer` writes: a user row, the live run's id, and the label. */
+  function noteRow(id: string, text: string, runId = "run-1"): MessageView {
+    return makeMessage({
+      role: "user",
+      id,
+      runId,
+      parts: [makePart("text", { text, kind: "steer" })],
+    });
+  }
+
+  function plain(items: TranscriptItem[]) {
+    return items.filter((item) => item.kind === "plain");
+  }
+
+  it("labels a note and says it is queued while the run is open", () => {
+    const run = makeRunUi({ status: "running", terminal: null, steers: {} });
+    const items = buildTranscript([noteRow("n-1", "use v2")], [run]);
+    expect(plain(items)).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "plain",
+      role: "user",
+      text: "use v2",
+      note: "queued — read at the next turn",
+      steerOfRun: "run-1",
+    });
+  });
+
+  it("says which turn read it once the frame has arrived", () => {
+    const run = makeRunUi({
+      status: "running",
+      terminal: null,
+      steers: { "n-1": 3 },
+    });
+    const items = buildTranscript([noteRow("n-1", "hurry")], [run]);
+    expect(items[0]).toMatchObject({ note: "read at turn 3" });
+  });
+
+  it("says so when the run ended without reading it", () => {
+    // The honest third state: the row exists, the run is over, and no boundary read it. A
+    // panel that claimed "sent" here would be describing a delivery the server never made.
+    const run = makeRunUi({
+      status: "completed",
+      steers: {},
+      terminal: {
+        type: "run.finished",
+        status: "completed",
+        turns: 2,
+        messages: 2,
+        totalTokens: null,
+        errorCode: null,
+        notes: [],
+      },
+    });
+    const items = buildTranscript([noteRow("n-1", "too late")], [run]);
+    expect(items[0]).toMatchObject({
+      note: "not read this run — it is in the thread for the next one",
+    });
+  });
+
+  it("says only that it is a note when its run is not on the stream", () => {
+    // After a reload the fold may hold nothing for an old run. The row is still a note (the
+    // label says so) and its position in the transcript says the rest; inventing "queued" for
+    // a run that finished days ago would be a claim with no witness.
+    const items = buildTranscript([noteRow("n-1", "old note", "run-old")], []);
+    expect(items[0]).toMatchObject({ note: "steering note" });
+  });
+
+  it("leaves an ordinary user row unlabelled", () => {
+    const run = makeRunUi({ status: "running", terminal: null });
+    const items = buildTranscript(
+      [makeTextMessage("user", "a question", { runId: "run-1" })],
+      [run],
+    );
+    expect(items[0]).toMatchObject({ note: null, steerOfRun: null });
+  });
+
+  it("does not treat an assistant row carrying the label as a note", () => {
+    // The label is a user-row fact. A model turn whose text part happened to carry
+    // `kind: "steer"` must not gain a delivery sentence it cannot mean.
+    const run = makeRunUi({ status: "running", terminal: null });
+    const items = buildTranscript(
+      [
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [makePart("text", { text: "echo", kind: "steer" })],
+        }),
+      ],
+      [run],
+    );
+    expect(plain(items)).toHaveLength(0);
+  });
+
+  it("still breaks the card at a note, so the answer before it stays its own card", () => {
+    // Rule 3 survives T8.6: a note is the reader speaking, and merging it into the run's card
+    // would hide that the run continued *after* being interrupted.
+    const run = makeRunUi({ status: "running", terminal: null, bubbles: [] });
+    const items = buildTranscript(
+      [
+        makeTextMessage("user", "start"),
+        turnWithCall("run-1", "msg-a"),
+        noteRow("n-1", "left turn"),
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          id: "msg-b",
+          parts: [makePart("text", { text: "and after" })],
+        }),
+      ],
+      [run],
+    );
+    const kinds = items.map((item) => item.kind);
+    expect(kinds).toEqual(["plain", "turns", "plain", "turns"]);
+  });
+});

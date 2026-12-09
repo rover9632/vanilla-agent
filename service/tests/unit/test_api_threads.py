@@ -702,16 +702,28 @@ def test_the_openapi_schema_describes_the_new_surface(
         f"{API}/threads",
         f"{API}/threads/{{thread_id}}",
         f"{API}/threads/{{thread_id}}/messages",
+        # T8.6: the write that does not start a run. Named here because §7's table and the
+        # generated client both come from this schema, and a route FastAPI cannot describe is
+        # exactly the failure this test exists to catch.
+        f"{API}/threads/{{thread_id}}/steer",
         f"{API}/runs/{{run_id}}",
         f"{API}/runs/{{run_id}}/events",
         f"{API}/runs/{{run_id}}/cancel",
     ):
         assert path in paths, path
     assert "post" in paths[f"{API}/threads"] and "get" in paths[f"{API}/threads"]
+    assert set(paths[f"{API}/threads/{{thread_id}}/steer"]["post"]["responses"]) >= {
+        "202"
+    }, "the steering route answers 202 like its sibling"
     components = schema["components"]["schemas"]
-    assert {"ThreadView", "RunView", "RunAccepted", "CancelRunResponse"} <= set(
-        components
-    )
+    assert {
+        "ThreadView",
+        "RunView",
+        "RunAccepted",
+        "CancelRunResponse",
+        "SteerBody",
+        "SteerAccepted",
+    } <= set(components)
     event = components["Event"]["properties"]
     assert set(event) == {
         "v",

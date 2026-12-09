@@ -1,8 +1,15 @@
-"""Thread-scoped message routes (§7, docs/plan.md T5.2b).
+"""Thread-scoped message routes (§7, docs/plan.md T5.2b, widened by T8.6).
 
 ``GET  /threads/{id}/messages`` — the durable conversation.
 ``POST /threads/{id}/messages`` — the one write that starts a run: **202 + a
 ``run_id``**, never the answer itself.
+``POST /threads/{id}/steer`` — the one write that does *not* start a run: a note to the run
+that is already going, **202 + the row**, never an acknowledgement that the model read it.
+
+The third route is here rather than in `threads.py` because it is a message write: it creates
+a `user` row with the live run's ``run_id`` and nothing else. That is also why it answers 202
+and not 200 — the row is the completed act, and reading it is the run's job at its next turn
+boundary.
 
 Two shapes are worth stating because a frontend will otherwise guess them wrong:
 
@@ -88,6 +95,46 @@ class PostMessageBody(BaseModel):
     client_msg_id: str | None = Field(default=None, min_length=1)
 
 
+class SteerBody(BaseModel):
+    """§7's `/threads/{id}/steer` body: one note to the run that is already going.
+
+    No ``attachments`` field, on purpose: `submit` refuses them as
+    :class:`~app.core.errors.UnsupportedFieldError` because the shape of an attachment is
+    still undefined, and a note is the one input that must not inherit an undefined shape
+    just to look symmetric. No ``run_id`` either — the caller names a **thread**, and the
+    server decides which run was live when the row was written; accepting a run id would let
+    a stale client queue instructions into a run it believes is live.
+    """
+
+    content: str
+    client_msg_id: str | None = Field(default=None, min_length=1)
+
+
+class SteerAccepted(BaseModel):
+    """202's body for a steering note: the row, and which run it is waiting on.
+
+    ``run_status`` is the field that makes the wait explainable. ``running`` means the note
+    lands at the next turn boundary; ``awaiting_input`` means it lands *after* the pending
+    approval is answered (the run is parked inside a tool call, and a user row must not be
+    placed between a call and its answer — §4's pairing rule, and
+    :func:`app.agent.loop.repair_history`'s regrouping is what keeps the stored order honest
+    about it later). Neither is an error, and neither is hidden.
+
+    ``injected`` is **not** reported here, because at this moment it is not known: the note
+    is a row, and the loop's boundary is a later event. The `message.steered` frame is the
+    record that says the model received it, with the turn that carried it.
+    """
+
+    run_id: str
+    thread_id: str
+    message_id: str
+    #: The row's position in the thread, so a client can place the note in its transcript
+    #: before the history read returns.
+    seq: int
+    run_status: str
+    replayed: bool
+
+
 class RunAccepted(BaseModel):
     """202's body: everything a client needs to follow the run and nothing about its
     outcome (which arrives on the stream, §7)."""
@@ -123,9 +170,9 @@ def message_view(row: Message) -> MessageView:
 def build_router(
     threads: ThreadRepo, messages: MessageRepo, assembler: RunAssembler
 ) -> APIRouter:
-    """The ``/threads/{id}/messages`` pair. Mounted under ``/api/v1`` by
-    :func:`app.main._build_asgi`; POST is CSRF-gated like every non-safe method
-    (§8.3), GET never is."""
+    """The ``/threads/{id}/messages`` pair plus ``/threads/{id}/steer``. Mounted under
+    ``/api/v1`` by :func:`app.main._build_asgi`; every POST is CSRF-gated like any other
+    non-safe method (§8.3), GET never is."""
     router = APIRouter()
 
     @router.get("/threads/{thread_id}/messages", response_model=MessagePage)
@@ -183,6 +230,40 @@ def build_router(
             replayed=submitted.replayed,
         )
 
+    @router.post(
+        "/threads/{thread_id}/steer",
+        response_model=SteerAccepted,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def post_steer(
+        principal: AuthedPrincipal, thread_id: str, body: SteerBody
+    ) -> SteerAccepted:
+        """Add a note to the thread's live run (§7's steering input, T8.6).
+
+        202 rather than 200 because what finished here is the *write*, not the effect: the
+        note is a row, and the run reads rows at its turn boundaries. A caller that wanted
+        to know the model had it watches `message.steered` on the stream.
+
+        The refusals are the interesting part, and they are `RunAssembler.steer`'s, not this
+        route's: 404 an unknown thread, 409 ``no_active_run`` (the run ended first — the
+        caller's real next move is `POST /messages`), 409 ``steer_queue_full``, 400 empty or
+        over-long content.
+        """
+        steered = await assembler.steer(
+            principal,
+            thread_id,
+            content=body.content,
+            client_msg_id=body.client_msg_id,
+        )
+        return SteerAccepted(
+            run_id=steered.run_id,
+            thread_id=steered.thread_id,
+            message_id=steered.message_id,
+            seq=steered.seq,
+            run_status=steered.run_status,
+            replayed=steered.replayed,
+        )
+
     return router
 
 
@@ -194,6 +275,8 @@ __all__ = [
     "MessageView",
     "PostMessageBody",
     "RunAccepted",
+    "SteerAccepted",
+    "SteerBody",
     "build_router",
     "message_view",
 ]

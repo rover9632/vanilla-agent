@@ -258,6 +258,7 @@ export function makeRunUi(init: Partial<RunUi> = {}): RunUi {
     terminal: null,
     error: null,
     notes: [],
+    steers: {},
     interrupts: {},
     ignored: {},
     ...init,

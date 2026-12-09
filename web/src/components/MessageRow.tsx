@@ -65,15 +65,26 @@ function PlainRow({ item }: { item: PlainItem }) {
   // words, and nothing about its position claims otherwise.
   if (item.role === "user") {
     return (
+      // `justify-end` keeps the row right-aligned (the only "this is yours" cue the row
+      // carries); the note line hangs under the bubble rather than beside it, so a wide note
+      // cannot push the sentence off the edge.
       <div className="flex justify-end">
-        <article className="max-w-[66%] rounded-lg bg-stone-200/70 px-4 py-2.5">
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-            {item.text}
-            {item.streaming ? (
-              <span className="ml-0.5 animate-pulse">▍</span>
-            ) : null}
-          </p>
-        </article>
+        <div className="flex max-w-[66%] flex-col items-end gap-1">
+          <article className="rounded-lg bg-stone-200/70 px-4 py-2.5">
+            <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+              {item.text}
+              {item.streaming ? (
+                <span className="ml-0.5 animate-pulse">▍</span>
+              ) : null}
+            </p>
+          </article>
+          {/* A steering note says what happened to it (T8.6): the row alone cannot tell a
+              reader whether the agent read the interruption or finished before it got there.
+              An ordinary user row has no note, so nothing extra is drawn. */}
+          {item.note !== null ? (
+            <p className="pr-1 text-[11px] text-stone-500">{item.note}</p>
+          ) : null}
+        </div>
       </div>
     );
   }

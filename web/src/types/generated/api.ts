@@ -125,6 +125,7 @@ export type EventType =
   | "text.delta"
   | "thinking.delta"
   | "message.completed"
+  | "message.steered"
   | "tool_call.started"
   | "tool_call.args_delta"
   | "tool_call.completed"
@@ -223,6 +224,15 @@ export interface MessagePartView {
     [k: string]: unknown;
   };
   artifact_id: string | null;
+}
+
+export interface MessageSteeredPayload {
+  turn: number;
+  /**
+   * @minItems 1
+   */
+  message_ids: [string, ...string[]];
+  chars: number;
 }
 
 export interface MessageView {
@@ -409,6 +419,20 @@ export interface RunView {
   finished_at: string | null;
   cost_usd: number;
   tokens: TokenTotals;
+}
+
+export interface SteerAccepted {
+  run_id: string;
+  thread_id: string;
+  message_id: string;
+  seq: number;
+  run_status: string;
+  replayed: boolean;
+}
+
+export interface SteerBody {
+  content: string;
+  client_msg_id?: string | null;
 }
 
 export interface ThreadDetail {

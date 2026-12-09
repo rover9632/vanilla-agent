@@ -40,6 +40,7 @@ import { submitsOnEnter } from "@/lib/keyedit";
 import { isRunOver } from "@/lib/reduce";
 import { buildTranscript } from "@/lib/transcript";
 import { useChat } from "@/lib/useChat";
+import type { SendOutcome } from "@/lib/useChat";
 import { useInterrupts } from "@/lib/useInterrupts";
 import { useSession } from "@/lib/useSession";
 import type { ResolveBody } from "@/types/generated/api";
@@ -269,11 +270,11 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
           disabled={state !== "authenticated" || chat.loading}
           running={running}
           busy={chat.status === "sending" || chat.status === "cancelling"}
-          onSubmit={(text) => {
+          onSubmit={async (text) => {
             // A send is a deliberate act: pin to the bottom so the user's own message
             // (and the answer that follows) is what they see, even if they had scrolled up.
             pinnedRef.current = true;
-            void chat.send(text);
+            return await chat.send(text);
           }}
           onStop={() => void chat.stop()}
         />
@@ -339,7 +340,7 @@ function Composer({
   disabled: boolean;
   running: boolean;
   busy: boolean;
-  onSubmit: (text: string) => void;
+  onSubmit: (text: string) => Promise<SendOutcome>;
   onStop: () => void;
 }) {
   const [text, setText] = useState("");
@@ -352,9 +353,14 @@ function Composer({
   const submit = () => {
     const value = text.trim();
     if (value === "") return;
-    onSubmit(value);
-    setText("");
-    ref.current?.focus();
+    // The draft is cleared only once the service has the sentence. Before T8.6 a refused send
+    // (a 409, a dropped connection) still emptied the box, so the words the user typed were
+    // lost while the error strip described a problem they could not act on any more.
+    void onSubmit(value).then((outcome) => {
+      if (outcome === "failed" || outcome === "dropped") return;
+      setText("");
+      ref.current?.focus();
+    });
   };
 
   return (
@@ -406,7 +412,11 @@ function Composer({
               submit();
             }
           }}
-          placeholder="message the agent"
+          placeholder={
+            running
+              ? "add a note — the agent reads it at its next turn"
+              : "message the agent"
+          }
           className="block h-14 w-full resize-none overflow-y-auto rounded-md bg-transparent px-3 py-2 pr-20 text-sm leading-relaxed outline-none disabled:bg-stone-100"
         />
         <div className="absolute bottom-1.5 right-1.5 flex items-center gap-2">
@@ -426,12 +436,14 @@ function Composer({
             disabled={disabled || busy || text.trim() === ""}
             className="rounded-md bg-stone-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40"
           >
-            {busy ? "…" : "send"}
+            {busy ? "…" : running ? "add note" : "send"}
           </button>
         </div>
       </div>
       <p className="mt-1 text-[11px] text-stone-400">
-        enter sends · shift-enter newline · the run outlives this tab
+        {running
+          ? "enter adds a note to the running turn · stop ends it · the run outlives this tab"
+          : "enter sends · shift-enter newline · the run outlives this tab"}
       </p>
     </div>
   );

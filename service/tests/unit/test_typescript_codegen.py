@@ -299,11 +299,16 @@ def _object_nodes(doc: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def test_event_type_union_is_the_published_vocabulary(inputs: dict[str, Any]) -> None:
-    """§4 freezes the 26 event values, and the client union is what T5.4's reducer
-    matches on; ``StrEnum``'s bare-member mistake (an empty union) dies here."""
+    """§4 publishes the event values, and the client union is what T5.4's reducer
+    matches on; ``StrEnum``'s bare-member mistake (an empty union) dies here.
+
+    The count is the vocabulary's own guard: adding a member has to be a *deliberate*
+    edit here too (T8.6 added ``message.steered``, which is 27 — the first extension since
+    T4.4 froze the list, and the guard's own comment says a new value must arrive with its
+    reducer case and its docs line, both of which exist)."""
     enum_schema = inputs["Event"]["$defs"]["EventType"]
     assert enum_schema["enum"] == [item.value for item in EventType]
-    assert len(enum_schema["enum"]) == 26
+    assert len(enum_schema["enum"]) == 27
     # Named, not inlined per use: one type, so a reducer can annotate with it.
     assert inputs["Event"]["properties"]["type"] == {"$ref": "#/$defs/EventType"}
 

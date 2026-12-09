@@ -140,11 +140,18 @@ from app.agent.loop import (
     ResumePoint,
     RunOutcome,
     RunTarget,
+    SteeredAdoption,
 )
 from app.agent.model import ModelClient, ModelMessage, ModelToolCall
 from app.agent.openai_client import OpenAIModelClient
 from app.agent.runner import RunHandle, RunManager, RunSpec
 from app.agent.sse import EventHub
+from app.agent.steering import (
+    MAX_QUEUED_STEERS,
+    MAX_STEER_CHARS,
+    SteerQueue,
+    steer_content,
+)
 from app.config.schema import PermissionMode, ProviderConfig
 from app.config.snapshot import ConfigSnapshot, ConfigStore
 from app.core import clock as clock_mod
@@ -156,7 +163,13 @@ from app.core.errors import (
 )
 from app.core.logging import get_logger
 from app.core.principal import Principal
-from app.db.messages import Message, MessageRepo, PartInput
+from app.db.messages import (
+    Message,
+    MessageRepo,
+    PartInput,
+    is_steer,
+    steer_text_part_payload,
+)
 from app.db.runs import Run, RunRepo
 from app.db.threads import Thread, ThreadRepo
 from app.db.tool_calls import ToolCallRecord, ToolCallRepo
@@ -524,6 +537,34 @@ class SubmittedRun:
 
 
 @dataclass(frozen=True)
+class SteeredRun:
+    """The answer to one :meth:`RunAssembler.steer` (T8.6).
+
+    Three facts, and none of them is "the model read it":
+
+    * the **row** — ``message_id``/``seq``. The note exists in the thread's history now,
+      which is the only promise this endpoint can keep from outside the run's task;
+    * **which run** it was aimed at, ``run_id``. The client named a thread; this is the run
+      that was live when the row was written, and it is what a UI attaches the note to when
+      the transcript groups by run;
+    * ``run_status``, which is the part a client cannot infer usefully. A note queued while
+      the run is ``awaiting_input`` will not be read until that wait ends — that is the
+      documented order (§7), and saying it here is what lets the panel tell the user *when*
+      their note takes effect instead of implying "now".
+
+    ``replayed`` follows §7's meaning everywhere else: this call matched an earlier row and
+    wrote nothing.
+    """
+
+    run_id: str
+    thread_id: str
+    message_id: str
+    seq: int
+    run_status: str
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
 class ResumedRun:
     """The answer to one :meth:`RunAssembler.resume`.
 
@@ -616,6 +657,34 @@ def _resumable_calls(
         calls.append(call)
         row_ids[call.id] = row.id
     return tuple(calls), row_ids, unattributed
+
+
+def _adopted_steers(rows: Sequence[Message], run_id: str) -> SteeredAdoption | None:
+    """The notes of this run that a rebuilt history already carries (T8.6).
+
+    All of them, not "the ones above some cursor": a resume renders **every** row of the
+    thread, so each note addressed to this run is in front of the model now, including one
+    written after the run's last boundary — which is precisely the case the queue cannot
+    report, because the watermark that prevents a double injection also puts those rows out of
+    its reach.
+
+    ``chars`` counts rendered content, not payload bytes, and a row that renders to nothing is
+    left out entirely: the frame reports what the request contains, and an empty note
+    contributes no text to it (the same rule :meth:`SteerQueue.take` applies).
+    """
+    message_ids: list[str] = []
+    chars = 0
+    for row in rows:
+        if row.run_id != run_id or not is_steer(row):
+            continue
+        content = steer_content(row)
+        if content is None:
+            continue
+        message_ids.append(row.id)
+        chars += len(content)
+    if not message_ids:
+        return None
+    return SteeredAdoption(message_ids=tuple(message_ids), chars=chars)
 
 
 # ---------------------------------------------------------------------------
@@ -974,8 +1043,8 @@ class RunAssembler:
                         # Real ids, not a template: a client (or a generated SDK) that
                         # follows this hint must not have to guess the path.
                         "use_instead": (
-                            f"POST /threads/{thread.id}/cancel, or POST"
-                            f" /threads/{thread.id}/steer once M8 lands"
+                            f"POST /threads/{thread.id}/cancel to stop it, or POST"
+                            f" /threads/{thread.id}/steer to add to it"
                         ),
                     },
                 )
@@ -1078,6 +1147,11 @@ class RunAssembler:
                         events=recorder,
                         tools=tools,
                         clock=self._clock,
+                        # Seeded at the row that opened this run: every note above it is
+                        # unread, and the origin row is not a note to itself.
+                        steers=SteerQueue(
+                            self._messages, principal, run.id, watermark=message.seq
+                        ),
                     ),
                     # The rows render to what is already stored, and the message step 6
                     # wrote is appended rather than re-read: one source of truth for the
@@ -1136,6 +1210,171 @@ class RunAssembler:
                         why="assembly failed",
                     )
                 raise
+
+    # —— the steering entry point (T8.6) ——
+
+    async def steer(
+        self,
+        principal: Principal,
+        thread_id: str,
+        *,
+        content: str,
+        client_msg_id: str | None = None,
+    ) -> SteeredRun:
+        """Add one note to the thread's live run (§7's `/threads/{id}/steer`).
+
+        The whole method is a write of one `message` row, and that is the design: the note
+        becomes part of the thread's history the moment it exists, so a run that dies before
+        reading it loses nothing — the next run of this thread (or a resume of this one)
+        renders the row from the log. There is deliberately **no queue object here**, and no
+        lookup of a live handle: :class:`app.agent.steering.SteerQueue` is per-run, held by
+        the task, and this entry point has no business reaching into it. What the two share is
+        only the constants they name.
+
+        Refusals, each with a reason a client can act on:
+
+        * no active run → 409 naming ``POST /threads/{id}/messages``. This is the case a
+          frontend will hit most (the run finished between keystroke and send), and the answer
+          is not "your note was lost": it is "say it as a turn".
+        * an active run with its queue full → 409 naming :data:`~app.agent.steering.
+          MAX_QUEUED_STEERS`. Bound rather than eviction: a note dropped from the tail of a
+          queue is a note the user believes was sent.
+        * a reused ``client_msg_id`` that belongs to something else → 409 rather than the
+          existing row, because returning *this note* as replayed would be a false report of
+          a write that did not happen.
+        * empty / over-long content → 400, the same value policy `submit` states (a note is
+          shorter than a turn by design, and the bound says so in its details).
+
+        Holding :class:`_ThreadGate` across the guard and the insert is what makes the first
+        refusal meaningful: without it, a note can slip in between a submit's history render
+        and its row append, arriving with a `seq` *below* the run's origin row — where no
+        watermark will ever reach it, and where the transcript shows it as a message the agent
+        ignored.
+        """
+        thread = await self._threads.get(principal, thread_id)
+        if thread is None:
+            raise NotFoundError("thread not found")
+        if thread.status != "open":
+            raise ConflictError("thread is archived")
+        # Whitespace decides *whether* there is anything to say; it is not what gets stored.
+        # `submit` has always stored the text as typed, and a note is no different: stripping
+        # it here would quietly reformat a pasted indented code block, so the trimmed value is
+        # used for the emptiness check and the bound is measured on the raw text (the bound is
+        # about how much the model receives, not about how much of it is spaces).
+        if not content.strip():
+            raise InvalidRequestError(
+                "steering content must not be empty", details={"field": "content"}
+            )
+        if len(content) > MAX_STEER_CHARS:
+            raise InvalidRequestError(
+                "steering content is too long",
+                details={
+                    "field": "content",
+                    "max": MAX_STEER_CHARS,
+                    "given": len(content),
+                    "use_instead": "send it as a message when this run ends",
+                },
+            )
+        client_msg_id = (client_msg_id or "").strip() or None
+        if client_msg_id is not None and len(client_msg_id) > MAX_CLIENT_MSG_ID_CHARS:
+            raise InvalidRequestError(
+                "client_msg_id is too long",
+                details={
+                    "field": "client_msg_id",
+                    "max": MAX_CLIENT_MSG_ID_CHARS,
+                    "given": len(client_msg_id),
+                },
+            )
+        async with self._gate.hold(thread.id):
+            active = await self._runs.active_for(principal, thread.id)
+            if active is None:
+                raise ConflictError(
+                    "this thread has no run in progress to steer",
+                    details={
+                        "reason": "no_active_run",
+                        "thread_id": thread.id,
+                        "use_instead": f"POST /threads/{thread.id}/messages",
+                    },
+                )
+            if client_msg_id is not None:
+                prior = await self._messages.find_by_client_msg_id(
+                    principal, thread.id, client_msg_id
+                )
+                if prior is not None:
+                    # `find_by_client_msg_id` deliberately does not load parts (a message
+                    # replay needs a run id, not a body scan), and *this* answer needs the
+                    # label: "same key, same note" and "same key, the run's own turn" are
+                    # different replies, and the difference lives in the payload. One extra
+                    # read, only on the retry path, buys that distinction.
+                    if prior.run_id == active.id:
+                        loaded = await self._messages.get(
+                            principal, thread.id, prior.id
+                        )
+                        if loaded is not None and is_steer(loaded):
+                            return SteeredRun(
+                                run_id=active.id,
+                                thread_id=thread.id,
+                                message_id=loaded.id,
+                                seq=loaded.seq,
+                                run_status=active.status,
+                                replayed=True,
+                            )
+                    # Reaching here means the key is spent on something that is not this
+                    # run's note — the run's own turn, or a note of an earlier run. Returning
+                    # *that* row as replayed would report a write that did not happen.
+                    raise ConflictError(
+                        "client_msg_id was already used for another message",
+                        details={
+                            "reason": "duplicate_client_msg_id",
+                            "field": "client_msg_id",
+                            "message_id": prior.id,
+                        },
+                    )
+            queued = await self._messages.count_steers_pending(
+                principal, active.id, marked_only=True
+            )
+            if queued >= MAX_QUEUED_STEERS:
+                raise ConflictError(
+                    "this run has too many notes waiting to be read",
+                    details={
+                        "reason": "steer_queue_full",
+                        "run_id": active.id,
+                        "waiting": queued,
+                        "max": MAX_QUEUED_STEERS,
+                    },
+                )
+            message, created = await self._messages.append(
+                principal,
+                thread.id,
+                role="user",
+                parts=[
+                    PartInput(type="text", payload=steer_text_part_payload(content))
+                ],
+                run_id=active.id,
+                client_msg_id=client_msg_id,
+            )
+            if not created:
+                # Lost the race for the key against a concurrent steer that did not take the
+                # gate (a resume of the same run, an older client). The row exists; this call
+                # did not make it, and saying so is the whole difference between an idempotent
+                # answer and a duplicate claim.
+                same_note = message.run_id == active.id and is_steer(message)
+                return SteeredRun(
+                    run_id=active.id,
+                    thread_id=thread.id,
+                    message_id=message.id,
+                    seq=message.seq,
+                    run_status=active.status,
+                    replayed=same_note,
+                )
+            return SteeredRun(
+                run_id=active.id,
+                thread_id=thread.id,
+                message_id=message.id,
+                seq=message.seq,
+                run_status=active.status,
+                replayed=False,
+            )
 
     # —— the resume entry point (T8.2) ——
 
@@ -1232,7 +1471,8 @@ class RunAssembler:
                 principal, thread_id=run.thread_id, run_id=run_id
             )
             try:
-                history = render_history(await self._history(principal, run.thread_id))
+                rows = await self._history(principal, run.thread_id)
+                history = render_history(rows)
                 calls, row_ids, orphaned = _resumable_calls(
                     history.messages,
                     await self._tool_calls.list_by_run(principal, run_id),
@@ -1260,9 +1500,31 @@ class RunAssembler:
                         events=recorder,
                         tools=tools,
                         clock=self._clock,
+                        # The watermark is the last row this history already contains, not 0.
+                        # A note written while no task held this run is a row, so `render_
+                        # history` has just put it in front of the model; starting the queue
+                        # from scratch would inject the same note a second time at the first
+                        # boundary and the model would read it as the user repeating herself
+                        # mid-run. This is the one line where T8.6's "notes are rows" choice
+                        # pays for itself: the rebuild needs no knowledge of which rows were
+                        # notes.
+                        steers=SteerQueue(
+                            self._messages,
+                            principal,
+                            run_id,
+                            watermark=rows[-1].seq if rows else 0,
+                        ),
                     ),
                     history=history.messages,
-                    resume=ResumePoint(calls=calls),
+                    resume=ResumePoint(
+                        calls=calls,
+                        # The notes this rebuild just rendered (their `seq` is at or below the
+                        # queue's watermark, so `take()` will never report them). Naming them is
+                        # what keeps the panel from showing "queued" forever for a sentence the
+                        # model has already been sent — and it is a *report*: nothing here
+                        # appends, the content is in `history.messages` already.
+                        adopted_steers=_adopted_steers(rows, run_id),
+                    ),
                 )
                 try:
                     handle = await self._runner.start(spec)

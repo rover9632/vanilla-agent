@@ -38,6 +38,7 @@ import type {
   Event,
   EventType,
   Interrupt,
+  MessageSteeredPayload,
   RunView,
   ToolArgsDeltaPayload,
   ToolCallOutcomePayload,
@@ -168,6 +169,11 @@ export interface RunUi {
   error: { code: string; message: string } | null;
   /** `run.started.repair`: notes about the history this run was built from (§4). */
   notes: string[];
+  /** Steering notes this run has read: `message_id` → the turn that carried it (T8.6).
+   *  Absent key = queued but not read yet. Content never comes from here: the row holds the
+   *  text and this map only says whether the model has been given it, which is the one fact
+   *  that exists on the stream and nowhere else. */
+  steers: Record<string, number>;
   /** Waits this run announced, by interrupt id. Drives "the run is waiting on you" and the
    *  queue re-read; never the badge count, and never the card's content. */
   interrupts: Record<string, InterruptUi>;
@@ -229,6 +235,22 @@ function startedPayload(payload: Payload): ToolCallStartedPayload {
     index: asNumber(payload, "index") ?? 0,
     call_id: asString(payload, "call_id"),
     name: asString(payload, "name"),
+  };
+}
+
+/** The `message.steered` reader: which rows crossed into the model's context, and at which
+ *  turn. A payload that names no row is treated as no frame at all — a note marked read by
+ *  an empty list would be a lie about the one thing this map exists to state. */
+function steeredPayload(
+  payload: Payload,
+): Pick<MessageSteeredPayload, "turn" | "chars"> & { message_ids: string[] } {
+  // `message_ids` is a non-empty tuple in the generated type; the reader returns the plain
+  // array it actually narrowed and the caller refuses the empty case, so the "at least one"
+  // promise stays the producer's claim rather than an `as` here.
+  return {
+    turn: asNumber(payload, "turn") ?? 0,
+    message_ids: asStringArray(payload, "message_ids"),
+    chars: asNumber(payload, "chars") ?? 0,
   };
 }
 
@@ -368,6 +390,7 @@ function newRun(event: Event): RunUi {
     terminal: null,
     error: null,
     notes: [],
+    steers: {},
     interrupts: {},
     ignored: {},
   };
@@ -458,6 +481,26 @@ function applyToRun(run: RunUi, event: Event): RunUi {
               },
         ),
       };
+    }
+    case "message.steered": {
+      // T8.6: the run read these notes at this boundary. Folded as a map from row id to the
+      // turn that carried it, because the note itself is a *history row* — the fold's job is
+      // only to say which of them the model has seen, and the transcript renders the text.
+      // A frame whose payload cannot be read is counted as ignored rather than dropped: the
+      // alternative is a note that silently stays "queued" forever.
+      const steered = steeredPayload(payload);
+      if (steered.message_ids.length === 0) {
+        return {
+          ...base,
+          ignored: {
+            ...run.ignored,
+            [event.type]: (run.ignored[event.type] ?? 0) + 1,
+          },
+        };
+      }
+      const notes = { ...base.steers };
+      for (const id of steered.message_ids) notes[id] = steered.turn;
+      return { ...base, steers: notes };
     }
     case "tool_call.started": {
       const bubbles = ensureBubble(base.bubbles, event);

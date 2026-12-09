@@ -43,6 +43,8 @@ import type {
   RunAccepted,
   RunEventsPage,
   RunView,
+  SteerAccepted,
+  SteerBody,
   ThreadDetail,
   ThreadListResponse,
   ThreadView,
@@ -480,6 +482,33 @@ export function postMessage(
       method: "POST",
       body,
     },
+  );
+}
+
+/**
+ * 202 + the row, not the reading: §7's `/threads/{id}/steer` (T8.6).
+ *
+ * The note is stored against whichever run the thread has live, which is why the body names a
+ * **thread** and never a run — a stale tab cannot queue instructions into a run that has
+ * already ended, and the response's `run_id` is how the panel learns which run it joined.
+ *
+ * `run_status` is the field the composer needs to be honest about timing. `running` means the
+ * next turn reads the note; `awaiting_input` means an approval is open and the note is read
+ * *after* that answer, because a user row may not be placed between a tool call and its
+ * result. Saying "queued" in both cases would be the polite lie this API exists to avoid.
+ *
+ * The refusals are branchable by `details.reason`: `no_active_run` (the run just ended — send
+ * it as a message instead), `steer_queue_full` (this run has notes waiting), and
+ * `duplicate_client_msg_id` (the key was spent on another row).
+ */
+export function steerThread(
+  threadId: string,
+  body: SteerBody,
+  options?: RequestOptions,
+): Promise<SteerAccepted> {
+  return requestJson<SteerAccepted>(
+    `/threads/${encodeURIComponent(threadId)}/steer`,
+    { ...options, method: "POST", body },
   );
 }
 

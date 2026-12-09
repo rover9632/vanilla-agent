@@ -92,9 +92,12 @@ What is deliberately not here
 * **No retry of a failed turn.** One turn = one request, and the SDK already
   owns transport retries (T4.2); a loop-level retry would double-spend while
   making it unclear which attempt produced the persisted text.
-* **No steering injection.** §7's ``/threads/{id}/steer`` lands a user message
-  at a turn boundary; the loop re-reads history through ``build`` each turn, so
-  the seam is "history grows between turns" — already true.
+* **No steering *storage*.** §7's ``/threads/{id}/steer`` notes are `message` rows, and
+  :mod:`app.agent.steering` owns reading them; the loop only asks its
+  :class:`SteerSource` at each turn boundary (T8.6) and appends what it gets. That seam is
+  the third checkpoint beside the cancel poll and the wall clock, and it is deliberately the
+  loop's *last* act before ``build``: a note is a user message, and a user message must not
+  be placed between an assistant turn and the tool rows that answer it.
 """
 
 from __future__ import annotations
@@ -114,6 +117,7 @@ from app.agent.context import (
 from app.agent.events import (
     TOOL_RESULT_PREVIEW_CHARS,
     EventType,
+    MessageSteeredPayload,
     ToolArgsDeltaPayload,
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
@@ -121,6 +125,7 @@ from app.agent.events import (
 from app.agent.model import (
     ModelClient,
     ModelMessage,
+    ModelRole,
     ModelStreamError,
     ModelToolCall,
     ModelTurn,
@@ -276,6 +281,46 @@ class RunTarget:
 
 
 @dataclass(frozen=True)
+class SteerMessage:
+    """One mid-run note, as the loop needs it: which row it was, and what to send.
+
+    ``content`` is not "the row's payload text" but **what the history renderer makes of
+    that row** — :mod:`app.agent.steering` builds it through
+    :func:`app.agent.context.render_history`, so the note a live run injects and the same
+    note a later run replays from its rows are the same bytes. ``message_id`` exists for the
+    `message.steered` frame: a client that queued two notes needs to know which of them the
+    run has read.
+    """
+
+    message_id: str
+    content: str
+
+
+class SteerSource(Protocol):
+    """§7's `/steer` queue, as the loop asks for it (T8.6).
+
+    A callable seam rather than a repository for the same reason :class:`CancelCheck` is:
+    the authority differs per host. Production passes
+    :class:`app.agent.steering.SteerQueue` (user rows above a watermark); a test that wants
+    "a note arrives between turn 1 and turn 2" hands over a script, without a thread, a run
+    row, or a database.
+
+    ``take`` **consumes**: whatever it returns will not be returned again. The loop cannot
+    express "unread" by itself — it holds its context in memory and never re-reads history —
+    so the queue owns the cursor, and a loop that read without consuming would inject the
+    same note at every remaining boundary.
+
+    The return type is a ``tuple`` rather than a ``Sequence`` because an ``async def``
+    protocol member compares the whole coroutine type, and a coroutine is invariant in what it
+    awaits — a seam declared as ``Sequence`` would reject the production queue's ``tuple``.
+    Immutability is also the honest contract: the batch belongs to the boundary that received
+    it, and a queue whose caller could sort or truncate it in place is a queue with two owners.
+    """
+
+    async def take(self) -> tuple[SteerMessage, ...]: ...
+
+
+@dataclass(frozen=True)
 class LoopDeps:
     """Everything the loop is allowed to touch.
 
@@ -284,6 +329,11 @@ class LoopDeps:
     cannot mix two generations (§3 invariant #6). ``cancel`` defaults to the DB
     flag; ``clock`` defaults to the process clock and is what makes a
     wall-clock test not sleep.
+
+    ``steers`` defaults to ``None`` — **"this run takes no notes"** — which is a real
+    posture, not a missing one: a run built without it is the M4-M7 behavior, and a build
+    that meant to have it will say so in the trace rather than quietly ignoring a user who
+    was told their note was stored.
     """
 
     runs: RunRepo
@@ -295,6 +345,22 @@ class LoopDeps:
     tools: ToolRunner | None = None
     cancel: CancelCheck | None = None
     clock: Clock | None = None
+    steers: SteerSource | None = None
+
+    async def take_steers(self) -> tuple[SteerMessage, ...]:
+        """The turn-boundary steering checkpoint (T8.6).
+
+        Returns nothing rather than raising when unwired: the note is a *nice-to-have at
+        this boundary* compared with the turn the user is waiting for, and a queue that
+        cannot be asked must not be able to end a run. A failure inside a wired queue (a
+        database that refuses the read) is not swallowed here — it propagates to the loop's
+        own classification, which records the run terminal instead of pretending the read
+        was empty.
+        """
+        if self.steers is None:
+            return ()
+        batch = await self.steers.take()
+        return tuple(batch)
 
     async def is_cancelled(self, identity: RunTarget) -> bool:
         """The cancel checkpoint (invariant #3's polling half).
@@ -315,6 +381,27 @@ class LoopDeps:
 
 
 @dataclass(frozen=True)
+class SteeredAdoption:
+    """Notes a **resumed** run's rebuilt history already carries (T8.6).
+
+    The awkward half of "notes are rows": a note written while no task held this run is
+    adopted by ``render_history`` rather than by the queue — the watermark deliberately sits
+    above it so it is not injected twice. Which means the queue, and therefore the loop's
+    injection site, never sees it… and a client that renders "queued — read at the next turn"
+    for a row the model has already been sent is saying something false.
+
+    So the resuming caller, which is the only party that knows both the rows and the fact
+    that it just rendered them, names them here. The loop then reports the adoption (the same
+    `message.steered` frame, the same `steered_in_session` note) **without appending
+    anything** — the content is already in `context`, and this is a statement about it, not a
+    delivery of it.
+    """
+
+    message_ids: tuple[str, ...]
+    chars: int
+
+
+@dataclass(frozen=True)
 class ResumePoint:
     """The calls a **resumed** run must answer before it asks the model anything.
 
@@ -325,12 +412,16 @@ class ResumePoint:
     resume` reads the ``tool_call`` rows and their settled interrupts, then says "these
     ones are live, dispatch them".
 
+    ``adopted_steers`` (T8.6) is the same kind of fact about notes: rows the rebuild rendered
+    and the queue will therefore never report.
+
     Presence rather than emptiness is the signal: a resumed run with nothing pending still
     runs under a different config generation than the one its row names, and that changes
     the consistency check (see :func:`_require_consistent`).
     """
 
     calls: tuple[ModelToolCall, ...] = ()
+    adopted_steers: SteeredAdoption | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +453,75 @@ class LoopResult:
 # ---------------------------------------------------------------------------
 # History repair
 # ---------------------------------------------------------------------------
+
+
+#: The one note :func:`_inject_steers` adds, stable rather than per-boundary: a run that
+#: took notes at five boundaries has one line in `run.params_json`, because the question an
+#: operator asks is "was this run steered", and the frames answer "when".
+STEERED_NOTE: Final = "steered_in_session"
+
+
+def regroup_tool_answers(
+    messages: Sequence[ModelMessage],
+) -> tuple[tuple[ModelMessage, ...], int]:
+    """Put every turn's ``tool`` answers immediately behind the turn that opened them.
+
+    Returns ``(messages, moved)`` where ``moved`` counts rows whose position changed, and
+    leaves the input untouched when nothing is out of place (the ordinary case: the loop
+    writes an assistant row and its tool rows back to back).
+
+    Why this is a **per-turn block** rule rather than a global "pull all tool rows up":
+    a ``tool`` row only answers one call id, and the opener that owns it is the nearest
+    preceding assistant turn that named it. Moving an answer across a *later* assistant turn
+    would invent a pairing that never existed; deferring a steering note past the answers of
+    the turn it interrupted is exactly the order the live context had. So the scan is
+    limited to the block between an assistant-with-calls and the next assistant message,
+    which is the only window a steering row can be in.
+
+    Tool rows for ids this opener never called stay put: :func:`check_tool_call_integrity`
+    reports those as stray, and this function's job is placement, not repair.
+    """
+    out: list[ModelMessage] = []
+    moved = 0
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        out.append(message)
+        calls = {call.id for call in message.tool_calls}
+        if message.role is not ModelRole.ASSISTANT or not calls:
+            index += 1
+            continue
+        # Collect this turn's block: everything up to the next assistant message. Positions
+        # are tracked by index rather than by value because two rows can be equal and still
+        # be different turns' answers.
+        cursor = index + 1
+        block: list[ModelMessage] = []
+        while cursor < total and messages[cursor].role is not ModelRole.ASSISTANT:
+            block.append(messages[cursor])
+            cursor += 1
+        if not block:
+            index = cursor
+            continue
+        answer_at = [
+            at
+            for at, item in enumerate(block)
+            if item.role is ModelRole.TOOL and item.tool_call_id in calls
+        ]
+        if not answer_at:
+            out.extend(block)
+            index = cursor
+            continue
+        rest_at = [at for at in range(len(block)) if at not in answer_at]
+        # Rows that had to cross an answer to get where they went: the steering note in
+        # `[answer, note, answer]` moved, the one in `[note, answer]` also moved, and one
+        # already trailing every answer did not.
+        last_answer = max(answer_at)
+        moved += sum(1 for at in rest_at if at < last_answer)
+        out.extend(block[at] for at in answer_at)
+        out.extend(block[at] for at in rest_at)
+        index = cursor
+    return tuple(out), moved
 
 
 def repair_history(
@@ -396,13 +556,30 @@ def repair_history(
       call. Those are removed: keeping them is a guaranteed 400, and they
       describe nothing the model asked for.
 
+    A third shape arrived with T8.6 and it is the reason this function is not just about
+    *missing* rows: **a steering note is a `user` row written while a turn is in flight**,
+    so by `message.seq` it can land between the assistant row that opened a call and the tool
+    row that answers it. Rendering that order hands a strict gateway
+    ``[assistant(tool_calls), user, tool]`` — a 400, on a thread that is otherwise fine, and
+    permanently: every later run would replay the same interleaving. So pass 0 moves each
+    turn's tool answers up to their opener and lets the note fall after them, which is the
+    order the live loop would have built (§4's "在世轮次与重放历史逐字节相同" applies to a
+    steered history too). Without this, `/steer` would work exactly until the process
+    restarted.
+
     Returns ``(messages, notes)``; notes are counts and codes only, never
     content (§8.6).
     """
+    messages, reordered = regroup_tool_answers(messages)
     _unanswered, stray = check_tool_call_integrity(messages)
     stray_set = set(stray)
     waiting = set(pre_answered)
     notes: list[str] = []
+    if reordered:
+        # A count, not a content excerpt (§8.6), and a distinct code from the two repairs
+        # below: "rows were in the wrong order" and "rows were missing" are different facts
+        # about how the previous process ended.
+        notes.append(f"regrouped_tool_answers:{reordered}")
 
     # Pass 1: drop stray results, and record which call ids *are* answered by a
     # surviving tool message. The ids this run is about to answer itself join that set
@@ -494,6 +671,9 @@ async def run_turns(
     )
 
     resumed_calls = () if resume is None else resume.calls
+    # Notes the rebuild rendered into `history` instead of the queue delivering them; consumed
+    # at the first boundary (see :class:`SteeredAdoption`).
+    adoption = None if resume is None else resume.adopted_steers
     if resume is not None and run.config_version != params.config_version:
         # Recorded before anything else is appended, so the note is in the params
         # snapshot of every exit path — including a run that fails on its first turn.
@@ -607,6 +787,32 @@ async def run_turns(
                     WALL_CLOCK_EXCEEDED,
                     details={"elapsed_s": round(elapsed, 3)},
                 )
+
+            # The steering checkpoint (T8.6), and its position is the whole contract: after
+            # the cancel and budget checks (a run that is over must not spend a read on notes
+            # nobody will act on), and *here* rather than anywhere else because this is the
+            # one point where the previous turn's tool results are already in `context`. A note
+            # is a user message, and a user message wedged between an assistant turn and the
+            # tool answers it opened is the provider-invalid shape §4 exists to prevent.
+            #
+            # A resumed run reaches this line with its parked calls already dispatched, and
+            # that is still safe: those answers are older than any note, and
+            # :func:`_splice_tool_results` puts them behind the assistant turn that opened
+            # them, so appending a note at the tail cannot land between the two.
+            if adoption is not None:
+                # Reported *before* the queue is asked, so the frame's `turn` is the request the
+                # rebuild actually carries them in. One frame, then the local is cleared: a
+                # resumed run that resumes again inside one task cannot re-announce.
+                notes = _merge_notes(
+                    notes,
+                    await _report_steers(
+                        deps, turn_index=turn_index, adoption=adoption
+                    ),
+                )
+                adoption = None
+            notes = _merge_notes(
+                notes, await _inject_steers(deps, context, turn_index=turn_index)
+            )
 
             built = deps.context.build(context)
             last_built = built
@@ -727,6 +933,70 @@ async def run_turns(
         MAX_TURNS_EXCEEDED,
         details={"max_turns": max_turns},
     )
+
+
+async def _report_steers(
+    deps: LoopDeps, *, turn_index: int, adoption: SteeredAdoption
+) -> tuple[str, ...]:
+    """Say "these rows are in the model's request" for notes the rebuild already carried.
+
+    No append, one frame, one note: the content reached `context` through
+    `render_history`, so this is a report about it rather than a delivery of it. Emitted at
+    the first boundary of the resumed run because that is the request the notes are in.
+    """
+    if not adoption.message_ids:
+        return ()
+    await _emit(
+        deps,
+        EventType.MESSAGE_STEERED,
+        MessageSteeredPayload(
+            turn=turn_index,
+            message_ids=list(adoption.message_ids),
+            chars=adoption.chars,
+        ).model_dump(),
+    )
+    return (STEERED_NOTE,)
+
+
+async def _inject_steers(
+    deps: LoopDeps, context: list[ModelMessage], *, turn_index: int
+) -> tuple[str, ...]:
+    """Append this boundary's steering notes to *context*, and report the notes.
+
+    Three things are true because of this function, and each is a different failure if it
+    were done elsewhere:
+
+    * **The row is not written here.** A steering note is already a `message` row — the
+      endpoint wrote it, and §4 makes rows the truth. The loop adopting a note is therefore
+      not an event that creates a record; the record exists even if this run dies before its
+      next boundary, which is why a note survives being addressed to a run that no longer
+      has a task.
+    * **The order is user-last.** `context.append` at the tail is correct precisely because
+      the caller runs this at a turn boundary, where the previous turn's tool results are
+      already in. Any other call site would produce the interleaving that
+      :func:`repair_history` exists to remove.
+    * **The frame is per boundary.** `message.steered` says *these rows are in what the model
+      is about to receive*. A client that queued two notes and sees one frame learns they
+      were read together, which is what actually happened.
+    """
+    batch = await deps.take_steers()
+    if not batch:
+        return ()
+    chars = 0
+    for note in batch:
+        message = ModelMessage.user(note.content)
+        context.append(message)
+        chars += len(message.content or "")
+    await _emit(
+        deps,
+        EventType.MESSAGE_STEERED,
+        MessageSteeredPayload(
+            turn=turn_index,
+            message_ids=[note.message_id for note in batch],
+            chars=chars,
+        ).model_dump(),
+    )
+    return (STEERED_NOTE,)
 
 
 async def _announce_running(

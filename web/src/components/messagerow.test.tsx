@@ -91,6 +91,35 @@ describe("plain rows", () => {
     expect(html).not.toContain("<h1>");
   });
 
+  it("shows a steering note's delivery sentence under the note (T8.6)", () => {
+    // The row alone cannot say whether the agent read the interruption, and the composer
+    // already told the reader it was accepted — so the sentence about *what happened to it*
+    // belongs under it, sourced from the fold rather than from the row.
+    const run = makeRunUi({ status: "running", terminal: null, steers: {} });
+    const items = buildTranscript(
+      [
+        makeMessage({
+          role: "user",
+          runId: "run-1",
+          parts: [makePart("text", { text: "use v2 instead", kind: "steer" })],
+        }),
+      ],
+      [run],
+    );
+    const html = render(items[0]);
+    expect(html).toContain("use v2 instead");
+    expect(html).toContain("queued — read at the next turn");
+    // Still the reader's own row: right-aligned, and its text is not promoted to markup.
+    expect(html).toContain("justify-end");
+    expect(html).not.toMatch(/<h1/i);
+  });
+
+  it("adds no sentence to an ordinary user row", () => {
+    const html = render(cardOf([makeTextMessage("user", "plain words")]));
+    expect(html).not.toContain("queued");
+    expect(html).not.toContain("steering");
+  });
+
   it("keeps the role label on a system row and does not right-align it", () => {
     const html = render(cardOf([makeTextMessage("system", "a system note")]));
     expect(html).toContain("system");

@@ -24,6 +24,7 @@ and still re-raises.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +48,7 @@ from app.agent.loop import (
     MODEL_STREAM_ERROR,
     PROVIDER_ERROR,
     RESPONSE_TRUNCATED,
+    STEERED_NOTE,
     TOOLS_UNWIRED_MESSAGE,
     WALL_CLOCK_EXCEEDED,
     CancelCheck,
@@ -55,9 +57,12 @@ from app.agent.loop import (
     ResumePoint,
     RunOutcome,
     RunTarget,
+    SteeredAdoption,
+    SteerMessage,
     ToolOutcome,
     _preview,
     _splice_tool_results,
+    regroup_tool_answers,
     repair_history,
     run_turns,
 )
@@ -91,7 +96,12 @@ from app.core.errors import NotFoundError, ProviderError
 from app.core.principal import Principal
 from app.db.artifacts import ArtifactStore
 from app.db.event_log import EventInput, EventLogRepo
-from app.db.messages import Message, MessageRepo, PartInput
+from app.db.messages import (
+    Message,
+    MessageRepo,
+    PartInput,
+    steer_text_part_payload,
+)
 from app.db.migrate import migrate_database
 from app.db.runs import RUN_TERMINAL, RunRepo
 from app.db.sqlite import SqliteDatabase, open_connection
@@ -311,6 +321,7 @@ class Harness:
         context: ContextBuilder | None = None,
         model: ModelClient | None = None,
         runs: RunRepo | None = None,
+        steers: Any = None,
     ) -> LoopDeps:
         return LoopDeps(
             runs=runs or self.runs,
@@ -322,6 +333,7 @@ class Harness:
             tools=tools,
             cancel=cancel,
             clock=self.clock,
+            steers=steers,
         )
 
     def identity(self) -> RunTarget:
@@ -1650,3 +1662,484 @@ def test_preview_reports_nothing_as_nothing() -> None:
     result with nothing to show. The helper is the only place that decides."""
     assert _preview("") is None
     assert _preview("x") == "x"
+
+
+# ---------------------------------------------------------------------------
+# T8.6：运行中引导 —— turn 边界注入
+# ---------------------------------------------------------------------------
+
+
+class ScriptedSteers:
+    """A :class:`~app.agent.loop.SteerSource` that replays a script of batches.
+
+    The loop's own tests should not need a thread, a run row, or a database to say "a note
+    arrives between turn 1 and turn 2" — the same reason :class:`FakeTools` exists. What the
+    script does fix is **consumption**: a batch is returned once, so a loop that asked twice
+    for the same note would get nothing back and the test would see one injection. That is
+    the property the seam promises, and it is what this double enforces rather than documents.
+    """
+
+    def __init__(self, *batches: Sequence[SteerMessage]) -> None:
+        self._batches: deque[Sequence[SteerMessage]] = deque(batches)
+        self.calls = 0
+        self.queued: list[SteerMessage] = []
+
+    async def take(self) -> Sequence[SteerMessage]:
+        self.calls += 1
+        if self._batches:
+            return self._batches.popleft()
+        return ()
+
+
+def note(message_id: str, text: str) -> SteerMessage:
+    return SteerMessage(message_id=message_id, content=text)
+
+
+async def test_a_note_is_injected_at_the_next_turn_boundary(
+    db: SqliteDatabase,
+) -> None:
+    """The acceptance criterion, at loop level: a note queued while turn 1 runs is in the
+    request that carries turn 2 — not dropped, and not injected into the turn it arrived
+    during (the model is mid-stream there; nothing reads the queue until the stream closes)."""
+    steers = ScriptedSteers((), (note("m1", "use the v2 endpoint"),), ())
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "noted"])
+    await h.start()
+    result = await drive(h, tools=FakeTools(), steers=steers)
+
+    assert result.status is RunOutcome.COMPLETED
+    first, second = h.model.requests[0], h.model.requests[1]
+    assert [
+        m.content for m in first.messages if m.content == "use the v2 endpoint"
+    ] == []
+    adopted = [m for m in second.messages if m.content == "use the v2 endpoint"]
+    assert len(adopted) == 1, second.messages
+    assert adopted[0].role.value == "user"
+    # Asked twice: the boundary before turn 1 (empty) and the one before turn 2 (the note).
+    assert steers.calls == 2
+
+
+async def test_a_note_lands_after_the_answer_it_waited_behind(
+    db: SqliteDatabase,
+) -> None:
+    """Placement, stated as the rule the provider enforces: a ``user`` row must not sit
+    between an assistant turn and the ``tool`` answer it opened. The note was queued while
+    that call was running, so at the boundary the answer is already in — and the note falls
+    behind it, which is both sendable and the order the reader experienced."""
+    steers = ScriptedSteers((), (note("m1", "hurry it up"),), ())
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "done"])
+    await h.start()
+    await drive(h, tools=FakeTools(), steers=steers)
+
+    roles = [m.role.value for m in h.model.requests[1].messages]
+    assert roles == ["system", "user", "assistant", "tool", "user"], roles
+
+
+async def test_two_notes_at_one_boundary_are_one_frame(db: SqliteDatabase) -> None:
+    """The frame is per boundary, not per row: a person who typed two clarifications while a
+    tool ran made two rows and the model reads them together. A per-row frame would make the
+    client guess whether "adopted" meant one of them or the pair."""
+    steers = ScriptedSteers(
+        (),
+        (
+            note("m1", "first"),
+            note("m2", "second, and drop the first"),
+        ),
+        (),
+    )
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "ok"])
+    await h.start()
+    await drive(h, tools=FakeTools(), steers=steers)
+
+    frame = h.recorder.payload(EventType.MESSAGE_STEERED)
+    assert frame == {
+        "turn": 2,
+        "message_ids": ["m1", "m2"],
+        "chars": len("first") + len("second, and drop the first"),
+    }
+    texts = [m.content for m in h.model.requests[1].messages if m.role.value == "user"]
+    assert texts == ["do the thing", "first", "second, and drop the first"], texts
+
+
+async def test_steering_records_one_stable_note(db: SqliteDatabase) -> None:
+    """Notes are read at every boundary, so a per-boundary note code would put five lines in
+    ``run.params_json`` for one long run (``_merge_notes`` dedupes identical strings only).
+    The stable code answers the operator's question — was this run steered — and the frames
+    answer when."""
+    steers = ScriptedSteers(
+        (), (note("m1", "one"),), (note("m2", "two"),), (note("m3", "three"),)
+    )
+    h = Harness(
+        db,
+        [
+            ScriptedTurn.tool_calls(("bash", {})),
+            ScriptedTurn.tool_calls(("bash", {})),
+            "done",
+        ],
+    )
+    await h.start()
+    result = await drive(h, tools=FakeTools(), steers=steers)
+
+    assert result.notes.count(STEERED_NOTE) == 1
+    run = await h.current_run()
+    assert run.params["notes"].count(STEERED_NOTE) == 1
+    # Boundaries exist only where another turn is about to be asked: three turns, three
+    # checkpoints, and the empty batch at the head of the script consumed the first one.
+    assert [
+        f["turn"] for _, f in h.recorder.events if _ == EventType.MESSAGE_STEERED
+    ] == [
+        2,
+        3,
+    ]
+
+
+async def test_an_unsteerable_run_reads_nothing(db: SqliteDatabase) -> None:
+    """``steers=None`` is a deployment posture, not a missing wire: no frame, no note, and no
+    cost at the boundary. A run that silently invented notes would be the worse bug; a run
+    that silently *refused* them is what the assembly says it built."""
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "done"])
+    await h.start()
+    result = await drive(h, tools=FakeTools())
+
+    assert STEERED_NOTE not in result.notes
+    assert EventType.MESSAGE_STEERED not in h.recorder.types()
+
+
+async def test_a_cancelled_run_does_not_ask_the_queue(db: SqliteDatabase) -> None:
+    """Order at the boundary is cancel → wall clock → steers. A run that is over has no next
+    request to put a note in, so reading the queue there would both cost a read and let the
+    endpoint report a note as queued into a run that will never read it."""
+    steers = ScriptedSteers((note("m1", "too late"),))
+    h = Harness(db, ["never"])
+    await h.start()
+
+    async def cancelled() -> bool:
+        return True
+
+    result = await run_turns(
+        h.deps(cancel=cancelled, steers=steers),
+        identity=h.identity(),
+        history=[h.user_message()],
+    )
+    assert result.status is RunOutcome.CANCELLED
+    assert steers.calls == 0
+
+
+async def test_a_wall_clock_exit_does_not_ask_the_queue(db: SqliteDatabase) -> None:
+    """Same rule as cancellation, reached by the other exit: the budget check precedes the
+    steering read because both are answers to "may this run spend another request", and a run
+    that may not must not be told it has work to do."""
+    clock = FakeClock()
+
+    class SlowTools(FakeTools):
+        """The budget is spent inside a turn, which is the only way it is ever spent."""
+
+        async def run_calls(
+            self, calls: Sequence[ModelToolCall]
+        ) -> Sequence[ToolOutcome]:
+            clock.advance(20.0)
+            return await super().run_calls(calls)
+
+    # The note is queued for the *second* boundary — the one the budget closes the run at.
+    steers = ScriptedSteers((), (note("m1", "still here"),))
+    h = Harness(
+        db,
+        [ScriptedTurn.tool_calls(("bash", {})), "unreached"],
+        wall_clock_s=10.0,
+        clock=clock,
+    )
+    await h.start()
+
+    result = await run_turns(
+        h.deps(tools=SlowTools(), steers=steers),
+        identity=h.identity(),
+        history=[h.user_message()],
+    )
+    assert (result.status, result.error_code) == (
+        RunOutcome.FAILED,
+        WALL_CLOCK_EXCEEDED,
+    )
+    # One read: the boundary before turn 1, which was still inside the budget. The exiting
+    # boundary never asked — and the note it did not ask about was never injected, so no
+    # frame claims a read that did not happen.
+    assert steers.calls == 1
+    assert len(h.model.requests) == 1, "the second turn was never asked"
+    assert EventType.MESSAGE_STEERED not in h.recorder.types()
+
+
+async def test_a_broken_queue_fails_the_run_instead_of_losing_the_note(
+    db: SqliteDatabase,
+) -> None:
+    """A queue that cannot answer is not a queue that is empty. The user was told the note was
+    stored; reporting "no notes" would let the run complete while silently ignoring them, so
+    the read error travels to the loop's own classification instead (and the run row ends
+    terminal either way — invariant #4)."""
+
+    class Broken:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def take(self) -> Sequence[SteerMessage]:
+            self.calls += 1
+            raise RuntimeError("queue read failed")
+
+    broken = Broken()
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "unreached"])
+    await h.start()
+    with pytest.raises(RuntimeError, match="queue read failed"):
+        await drive(h, tools=FakeTools(), steers=broken)
+
+    assert broken.calls == 1
+    run = await h.current_run()
+    assert (run.status, run.error_code) == ("failed", INTERNAL_ERROR)
+
+
+# —— regroup_tool_answers: the pure placement rule ——
+
+
+def test_regroup_moves_the_answer_above_an_interrupting_note() -> None:
+    history = [
+        ModelMessage.user("go"),
+        ModelMessage.assistant(
+            "", (ModelToolCall(id="c1", name="bash", arguments="{}"),)
+        ),
+        ModelMessage.user("actually, hurry"),
+        ModelMessage.tool_result("c1", "done"),
+    ]
+    out, moved = regroup_tool_answers(history)
+    assert moved == 1
+    assert [m.role.value for m in out] == ["user", "assistant", "tool", "user"]
+    assert out[2].tool_call_id == "c1"
+    assert check_tool_call_integrity(out) == ((), ())
+
+
+def test_regroup_is_a_noop_on_well_formed_history() -> None:
+    history = [
+        ModelMessage.user("go"),
+        ModelMessage.assistant(
+            "", (ModelToolCall(id="c1", name="bash", arguments="{}"),)
+        ),
+        ModelMessage.tool_result("c1", "done"),
+        ModelMessage.assistant("finished"),
+    ]
+    out, moved = regroup_tool_answers(history)
+    assert moved == 0
+    assert out == tuple(history)
+
+
+def test_regroup_keeps_relative_order_of_answers_and_notes() -> None:
+    """Two answers and two notes interleaved: the answers keep *their* order (the model's
+    call order), the notes keep theirs (what the user typed first). Sorting either by
+    anything else would re-write the conversation."""
+    history = [
+        ModelMessage.assistant(
+            "",
+            (
+                ModelToolCall(id="c1", name="bash", arguments="{}"),
+                ModelToolCall(id="c2", name="bash", arguments="{}"),
+            ),
+        ),
+        ModelMessage.tool_result("c1", "one"),
+        ModelMessage.user("note A"),
+        ModelMessage.tool_result("c2", "two"),
+        ModelMessage.user("note B"),
+    ]
+    out, moved = regroup_tool_answers(history)
+    assert [m.role.value for m in out] == [
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+        "user",
+    ]
+    assert [m.content for m in out if m.role.value == "user"] == ["note A", "note B"]
+    assert moved == 1  # only note A crossed an answer
+
+
+def test_regroup_leaves_an_answer_for_another_turn_alone() -> None:
+    """The bound of the rule: a tool row this opener did not call is not this turn's business.
+    Pulling it up would invent a pairing that never existed; the integrity check calls it
+    stray, and that is the fact worth keeping visible."""
+    call = (ModelToolCall(id="c1", name="bash", arguments="{}"),)
+    history = [
+        ModelMessage.assistant("", call),
+        ModelMessage.user("note"),
+        ModelMessage.tool_result("other", "not mine"),
+    ]
+    out, moved = regroup_tool_answers(history)
+    assert moved == 0
+    assert [m.role.value for m in out] == ["assistant", "user", "tool"]
+
+
+def test_regroup_stops_at_the_next_assistant_turn() -> None:
+    """The scan window is one turn. A note after the *next* assistant message belongs to
+    that later turn, and an answer cannot be dragged across a turn boundary to meet it."""
+    history = [
+        ModelMessage.assistant(
+            "", (ModelToolCall(id="c1", name="bash", arguments="{}"),)
+        ),
+        ModelMessage.assistant("later"),
+        ModelMessage.tool_result("c1", "late answer"),
+    ]
+    out, moved = regroup_tool_answers(history)
+    assert moved == 0
+    assert [m.role.value for m in out] == ["assistant", "assistant", "tool"]
+
+
+async def test_repair_reports_a_regrouped_history(db: SqliteDatabase) -> None:
+    """The two repairs are counted separately because they describe different accidents:
+    ``regrouped_tool_answers`` means the rows exist and were in the wrong order (a note
+    landed mid-turn), ``repaired_unanswered_calls`` means a row is missing (a run died)."""
+    history = [
+        ModelMessage.user("go"),
+        ModelMessage.assistant(
+            "", (ModelToolCall(id="c1", name="bash", arguments="{}"),)
+        ),
+        ModelMessage.user("hurry"),
+        ModelMessage.tool_result("c1", "done"),
+    ]
+    repaired, notes = repair_history(history)
+    assert "regrouped_tool_answers:1" in notes, notes
+    assert "repaired_unanswered_calls:1" not in notes, notes
+    assert check_tool_call_integrity(repaired) == ((), ())
+
+
+async def test_a_steered_history_replays_in_the_live_order(
+    db: SqliteDatabase,
+) -> None:
+    """The invariant this whole milestone risks, tested end-to-end through one run.
+
+    A note is written **while a tool is executing**, so the rows come out
+    ``[user, assistant, note, tool]`` while the live context is
+    ``[user, assistant, tool, note]``. If replay did not regroup, the thread would become
+    unresumable at exactly the moment steering was used — and the guard
+    "在世轮次与重放历史逐字节相同" would be false for steered runs, which is the only kind of
+    run `/steer` touches.
+
+    Nothing is faked here: a real :class:`app.agent.steering.SteerQueue` reads real rows
+    written by a real repository, and the comparison is between what the model was sent and
+    what a later run rebuilds from the log.
+    """
+    from app.agent.steering import SteerQueue
+
+    h = Harness(db, [ScriptedTurn.tool_calls(("bash", {})), "done"])
+    await h.start()
+    queue = SteerQueue(h.messages, U1, h.run_id, watermark=1)
+
+    class SteerDuringTool(FakeTools):
+        """The endpoint's write, arriving inside the turn — the race, not a script of it."""
+
+        async def run_calls(
+            self, calls: Sequence[ModelToolCall]
+        ) -> Sequence[ToolOutcome]:
+            await h.messages.append(
+                U1,
+                h.thread_id,
+                role="user",
+                parts=[
+                    PartInput(
+                        type="text",
+                        payload=steer_text_part_payload("and use the short form"),
+                    )
+                ],
+                run_id=h.run_id,
+            )
+            return await super().run_calls(calls)
+
+    live = await run_turns(
+        h.deps(tools=SteerDuringTool(), steers=queue),
+        identity=h.identity(),
+        history=render_history(await h.rows()).messages,
+    )
+    assert live.status is RunOutcome.COMPLETED
+
+    injected = [
+        m for m in h.model.requests[1].messages if m.content == "and use the short form"
+    ]
+    assert len(injected) == 1, "the note reached the model exactly once"
+
+    rows = await h.rows()
+    assert [r.role for r in rows] == [
+        "user",
+        "assistant",
+        "user",
+        "tool",
+        "assistant",
+    ], "the note's row really did land between the call and its answer"
+    rebuilt, notes = repair_history(render_history(rows).messages)
+    assert "regrouped_tool_answers:1" in notes
+    assert check_tool_call_integrity(rebuilt) == ((), ())
+    # The request carries the assembled system prompt on top; the comparison is about the
+    # conversation under it (§4's identity claim is about history, not about the prompt).
+    live_turn = [m for m in h.model.requests[1].messages if m.role.value != "system"]
+    # `rebuilt` is one row longer than the request it must match: the answer that turn
+    # produced is in the log by now. The claim is about the prefix — the note sits where the
+    # live context put it, after the answer it waited behind.
+    assert [m.role.value for m in rebuilt] == [m.role.value for m in live_turn] + [
+        "assistant"
+    ], (rebuilt, live_turn)
+    assert [m.content for m in rebuilt][: len(live_turn)] == [
+        m.content for m in live_turn
+    ]
+
+
+async def test_a_resumed_history_reports_the_notes_it_carried(
+    db: SqliteDatabase,
+) -> None:
+    """T8.6's awkward half: when a note is adopted by the rebuild rather than by the queue,
+    the queue never sees it — and a panel left showing "queued" for a sentence the model has
+    already been sent is saying something false.
+
+    So the resuming caller names the rows it rendered (:class:`SteeredAdoption`) and the loop
+    reports them at the first boundary. The two assertions that keep this honest: the frame
+    exists, and the note was **not appended twice** (one user row with that text in the
+    request, not two)."""
+    steers = ScriptedSteers()  # nothing new; the note came in through `history`
+    history = [
+        ModelMessage.user("go"),
+        ModelMessage.assistant(
+            "", (ModelToolCall(id="p1", name="bash", arguments="{}"),)
+        ),
+        ModelMessage.user("keep it brief"),
+    ]
+    h = Harness(db, ["ok"])
+    await h.start()
+    # The row's own counter says one turn was already spent (which is what a resume inherits:
+    # §4's "已花的轮次不许重新领一遍"), so the boundary that reports the notes is turn 2.
+    await h.runs.bump_turn(U1, h.run_id)
+    result = await run_turns(
+        h.deps(tools=FakeTools(), steers=steers),
+        identity=h.identity(),
+        history=history,
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),),
+            adopted_steers=SteeredAdoption(message_ids=("n-9",), chars=13),
+        ),
+    )
+    assert result.status is RunOutcome.COMPLETED
+
+    frame = h.recorder.payload(EventType.MESSAGE_STEERED)
+    assert frame == {"turn": 2, "message_ids": ["n-9"], "chars": 13}
+    assert STEERED_NOTE in result.notes
+    sent = h.model.requests[-1].messages
+    assert [m.content for m in sent if m.content == "keep it brief"] == [
+        "keep it brief"
+    ]
+
+
+async def test_a_resume_with_nothing_adopted_sends_no_frame(
+    db: SqliteDatabase,
+) -> None:
+    """The empty case must stay silent: an adoption of no rows is "nothing was carried", and a
+    frame naming nothing would mark notes as read by inference."""
+    h = Harness(db, ["ok"])
+    await h.start()
+    await run_turns(
+        h.deps(tools=FakeTools(), steers=ScriptedSteers()),
+        identity=h.identity(),
+        history=_parked_history(),
+        resume=ResumePoint(
+            calls=(ModelToolCall(id="p1", name="bash", arguments="{}"),),
+            adopted_steers=SteeredAdoption(message_ids=(), chars=0),
+        ),
+    )
+    assert EventType.MESSAGE_STEERED not in h.recorder.types()

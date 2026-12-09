@@ -719,3 +719,99 @@ describe("folding a HITL wait (T8.5)", () => {
     expect(waitingKind([run])).toBe("permission");
   });
 });
+
+describe("folding a steering note (T8.6)", () => {
+  it("marks the rows the run read, with the turn that carried them", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 3, message_ids: ["n-1", "n-2"], chars: 24 },
+      }),
+    );
+    expect(runs(state)[0].steers).toEqual({ "n-1": 3, "n-2": 3 });
+  });
+
+  it("keeps earlier injections when a later boundary reads more notes", () => {
+    // Two boundaries, two frames: a note is read once and stays read. Overwriting the whole
+    // map with the newest frame would mark the first note unread again, and the row would
+    // claim it is still waiting.
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 2, message_ids: ["n-1"], chars: 5 },
+      }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 4, message_ids: ["n-2"], chars: 5 },
+      }),
+    );
+    expect(runs(state)[0].steers).toEqual({ "n-1": 2, "n-2": 4 });
+  });
+
+  it("is idempotent under a replay of the same frame", () => {
+    const frame = makeEvent({
+      type: "message.steered",
+      payload: { turn: 2, message_ids: ["n-1"], chars: 5 },
+      seq: 7,
+      cursor: 7,
+    });
+    const state = fold(
+      makeEvent({
+        type: "run.started",
+        payload: { model: "gpt-x" },
+        seq: 1,
+        cursor: 1,
+      }),
+      frame,
+      frame,
+    );
+    expect(runs(state)[0].steers).toEqual({ "n-1": 2 });
+  });
+
+  it("counts a frame that names no row instead of claiming a read", () => {
+    // An empty `message_ids` is a wire violation (the producer requires one), and the fold
+    // must not turn it into "these notes were read" — there is nothing to mark, and silently
+    // dropping the frame would hide that the server said something unreadable.
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 2, message_ids: [] },
+      }),
+    );
+    expect(runs(state)[0].steers).toEqual({});
+    expect(runs(state)[0].ignored["message.steered"]).toBe(1);
+  });
+
+  it("survives the terminal frame: a read note stays read after the run ends", () => {
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 2, message_ids: ["n-1"], chars: 5 },
+      }),
+      makeEvent({ type: "run.finished", payload: { status: "completed" } }),
+    );
+    expect(runs(state)[0].terminal?.status).toBe("completed");
+    expect(runs(state)[0].steers["n-1"]).toBe(2);
+  });
+
+  it("does not invent a bubble for a note", () => {
+    // The frame arrives between turns. If it opened or closed a bubble, the streamed answer
+    // would gain a phantom message that never existed — and after the refetch, disappear.
+    const state = fold(
+      makeEvent({ type: "run.started", payload: { model: "gpt-x" } }),
+      makeEvent({ type: "text.delta", payload: { text: "half" } }),
+      makeEvent({
+        type: "message.steered",
+        payload: { turn: 1, message_ids: ["n-1"], chars: 5 },
+      }),
+      makeEvent({ type: "text.delta", payload: { text: " answer" } }),
+    );
+    const run = runs(state)[0];
+    expect(run.bubbles).toHaveLength(1);
+    expect(runText(run)).toBe("half answer");
+  });
+});

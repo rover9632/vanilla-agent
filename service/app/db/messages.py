@@ -37,6 +37,36 @@ MessageRole = str  # closed set enforced below; Literal kept for M4 ergonomics
 PART_TYPES = ("text", "tool_call", "tool_result", "thinking", "image", "file")
 ROLES = ("system", "user", "assistant", "tool")
 
+#: The `text` part payload key (and value) that says *this user row arrived through
+#: §7's `/threads/{id}/steer` rather than as the turn that opened a run*.
+#:
+#: It is not needed to *find* steers — a `user` row whose `run_id` is this run and whose
+#: `seq` is above the run's origin row can only have come from that endpoint — so it is
+#: not a selection predicate but a **label**, and it exists for the readers that have to
+#: tell a user "this is a note you added to a run in flight" instead of "this is your
+#: message". `app.agent.context.render_history` ignores unknown payload keys, so marking a
+#: row this way cannot change what the model is sent: the same text, the same role, the
+#: same byte-for-byte rendering as an ordinary turn.
+STEER_MARKER_KEY = "kind"
+STEER_MARKER_VALUE = "steer"
+
+
+def steer_text_part_payload(text: str) -> dict[str, Any]:
+    """The payload of a steering note's single text part (§7's `/steer`)."""
+    return {"text": text, STEER_MARKER_KEY: STEER_MARKER_VALUE}
+
+
+def is_steer(row: Message) -> bool:
+    """Whether a stored row carries the steering label.
+
+    Checked on any `text` part, because the label's home is the row's text and a row may
+    legitimately hold more than one part: `render_history` joins them.
+    """
+    return any(
+        part.type == "text" and part.payload.get(STEER_MARKER_KEY) == STEER_MARKER_VALUE
+        for part in row.parts
+    )
+
 
 @dataclass(frozen=True)
 class PartInput:
@@ -227,6 +257,108 @@ class MessageRepo:
             for prow in part_rows:
                 grouped.setdefault(str(prow["message_id"]), []).append(_part(prow))
             return [_message(r, grouped.get(str(r["id"]), ())) for r in rows]
+
+        return await self._db.read(op)
+
+    async def list_run_user_messages(
+        self,
+        principal: Principal,
+        run_id: EntityId,
+        *,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> list[Message]:
+        """A run's **user** rows above `after_seq`, by `seq` (the steering queue's read).
+
+        Scoped by `run_id`, so no thread lookup is needed to *find* rows — but the principal
+        predicate is not optional: a run id a caller guessed must read as empty, not as
+        somebody else's transcript (§8.2's missing/foreign agreement).
+
+        `role = 'user'` is in the `WHERE`, not left to the caller, and that is a correctness
+        detail rather than an optimization: the queue reads at most one batch per boundary, so
+        a scan that also returned the run's own assistant and tool rows would spend the batch
+        on rows it immediately skips and deliver the actual note a turn late.
+
+        Rows come back with their parts because the consumer decides what a row *is* from the
+        payload (:func:`is_steer`), and a scan without parts would force a second query per row.
+        """
+        if limit < 1:
+            raise ValueError(f"limit must be >= 1 (got {limit})")
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+
+        def op(conn) -> list[Message]:
+            rows = conn.execute(
+                f"SELECT m.{_MESSAGE_COLUMNS.replace(', ', ', m.')} FROM message m"
+                " JOIN run r ON r.id = m.run_id"
+                " WHERE m.run_id = ? AND r.user_id = ? AND m.role = 'user'"
+                " AND m.seq > ?"
+                " ORDER BY m.seq LIMIT ?",
+                (rid, user_id, after_seq, limit),
+            ).fetchall()
+            if not rows:
+                return []
+            ids = [str(r["id"]) for r in rows]
+            marks = ", ".join("?" for _ in ids)
+            part_rows = conn.execute(
+                "SELECT id, message_id, type, body_json, artifact_id"
+                f" FROM message_part WHERE message_id IN ({marks})"
+                " ORDER BY message_id, id",
+                ids,
+            ).fetchall()
+            grouped: dict[str, list[MessagePart]] = {}
+            for prow in part_rows:
+                grouped.setdefault(str(prow["message_id"]), []).append(_part(prow))
+            return [_message(r, grouped.get(str(r["id"]), ())) for r in rows]
+
+        return await self._db.read(op)
+
+    async def count_steers_pending(
+        self, principal: Principal, run_id: EntityId, *, marked_only: bool = True
+    ) -> int:
+        """How many of this run's notes no turn boundary has read yet (T8.6's bound).
+
+        "Unread" is derived from position, because that is the only form of the fact that
+        survives the process that wrote the note: a user row whose ``seq`` is above the
+        newest ``assistant``/``tool`` row of the same run was written after the run last
+        took a turn, so it is at or below the queue's live watermark or it is waiting for
+        the next boundary. Notes the in-flight turn has already injected but has not yet
+        produced a row for are counted too — the over-count is deliberate and documented at
+        :meth:`app.agent.steering.SteerQueue.count_queued`.
+
+        A run with no assistant row yet (cancelled in turn one, or parked before it) has no
+        such marker, hence the ``COALESCE`` to 0: every note of that run is then unread,
+        which is true.
+
+        ``marked_only`` asks for rows carrying :data:`STEER_MARKER_KEY`. The default is the
+        honest one — the payload marker is what makes a row a note rather than a turn — and
+        the flag exists because the payload test is a scan over parts, so a caller that
+        wants "every user row above the last turn" can have it for one scalar subquery.
+        """
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+        marker = ""
+        if marked_only:
+            marker = (
+                " AND EXISTS (SELECT 1 FROM message_part p"
+                " WHERE p.message_id = m.id"
+                " AND p.type = 'text'"
+                " AND json_extract(p.body_json, '$."
+                f"{STEER_MARKER_KEY}') = '{STEER_MARKER_VALUE}')"
+            )
+
+        def op(conn) -> int:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM message m"
+                " JOIN run r ON r.id = m.run_id"
+                " WHERE m.run_id = ? AND r.user_id = ? AND m.role = 'user'"
+                " AND m.seq > COALESCE(("
+                "   SELECT MAX(seq) FROM message WHERE run_id = ?"
+                "   AND role IN ('assistant','tool')), 0)"
+                f"{marker}",
+                (rid, user_id, rid),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
 
         return await self._db.read(op)
 
