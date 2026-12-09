@@ -85,7 +85,7 @@ v1 明确不做（防范围漂移，完整清单见 plan §1.2）：水平扩展
 | `config/hooks.yaml` | event → matcher → command/python、timeout、`on_timeout` |
 | `config/mcp.yaml` | MCP server 清单（stdio / streamable HTTP）、`requires_approval`、`enabled`、connect 超时 |
 | `config/plugins.yaml` | 插件 name/path/`enabled`/`trusted`（enable 与 trust 分离） |
-| `config/skills/<slug>/SKILL.md` | frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文；附属文件同目录 |
+| `config/skills/<slug>/SKILL.md` | frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文；附属文件同目录。**目录名 = slug = frontmatter 的 `name`**，正文 ≤16 KiB、整文件读界 64 KiB（`app/skills/frontmatter.py`，T9.1） |
 | `config/agents/<name>.md` | subagent 定义（tools/exclude_tools/model/max_turns/permission_mode/timeout_s）+ 系统提示正文 |
 | `config/plugins/<name>/` | manifest `.vanilla-plugin/plugin.json` 声明贡献的 skills/agents/mcp/hooks/tools/pythonEntryPoints |
 | `config/*.local.yaml` | 本地部署覆盖（可含明文 secret），不入库，仅 `CONFIG_ALLOW_LOCAL=1` 生效 |
@@ -201,6 +201,7 @@ class Event(BaseModel):
 - **PermissionResult**：decision(allow|ask|deny) + rule + `rule_source(file:line)` + mode + reason + `suggested_grant(once|session)` + `grant_pattern`（T7.4：这次 ask 该被记住成哪条 pattern；命中即降级依据）。**无 `suggested_rule_yaml`**（原 T7.5 按 §13-D6 取消）。**受众**：`reason` 经 `GateDecision` 进 tool result content（模型可读），其中的规则 `note` 与 pattern 是**故意**给的（解释“拦的是什么、记住的是什么”）；不该给的是**配置身份**——`file:line`/`#index` 标签与文件名，**T7.6 已从 `reason` 去掉**（钉测覆盖全部句式），指针仍住 `tool_call.rule_source` 列与 CLI。用户侧既无 `always`，也没有指向配置的任何替代方案。
 - **Interrupt**：type ∈ {permission, question, plan_approval, elicitation}；prompt 为前端渲染所需结构化内容；timeout_at + status(pending|resolved|expired|cancelled)。
 - **MCP 命名**：工具注册为 `mcp__<server>__<tool>`；只用官方 SDK 的 client 面，不自建 MCP server；elicitation 映射为 interrupt，sampling 明确 unsupported（返回清晰错误而非静默）。
+- **SkillDoc / SKILL.md 语法层**（`app/skills/frontmatter.py`，T9.1 已落地）：**字段形状**仍归 `app/config/schema.py::SkillFrontmatter`（T1.1），本模块只回答"需要文件或目录树才答得出"的四件事，因此 config-check、`GET /capabilities` 与 T9.2 的 `SkillIndex` 共用同一判据而不是各写一份：① **栅栏** `---\n<yaml>\n---\n<body>`，YAML 走 `app.config.loader.parse_yaml_document` 这一个作者（frontmatter 也是 config ⇒ 重复键不再由 PyYAML 静默 last-wins；报的行号按**文件**计而非按块计，靠一个换行的填充）；正文只剥掉栅栏自身的新行，缩进与内部空行是 Markdown 内容（围栏代码块、列表），改写等于篡改别人的规程。② **目录名就是地址**：先判目录名是否是合法 slug（用 schema 的 `SlugStr`，**不另立正则**），再判 `name` 是否等于它——顺序决定报错指不指得到人，`My_Skill/` 是目录写错而不是"名字不匹配"。③ **两个界各管一件事**：`MAX_RESOURCE_FILE_BYTES`=64 KiB 是**读界**（以 `read(N+1)` 实现：大小在 `stat` 与 `read` 之间会变，而 fifo 根本没有大小；界住的是 boot 扫描会不会被一个巨型文件拖死），`MAX_SKILL_BODY_BYTES`=16 KiB 是**正文界**（正文是 T9.3 `skill_load` 的返回内容，16 KiB 保证在出厂 `max_result_bytes`=64 KiB 下永不被截断，还给 `<untrusted>` 包法与附属清单留 ≥4× 余量）。④ **一 slug 一文档跨根判定**（T9.2 会一次传 `config/skills` + 各启用插件的 `skills/`），冲突时报**第二个声明者**并指名第一个；`scan_skills` 返回按 slug 排序的列表——索引是系统提示词的一段（见本节 ContextBuilder 条），顺序若来自 `glob` 则同一份配置两次启动会渲染出不同字节。**不在本层的**：`allowed_tools` ∈ 启用工具、`model` ∈ `allowed_models` 需要装配后的快照，归 `app/config/check.py`（T9.4 把同一判据也放到 boot 路径）。**失败的规则不产出行**：slug 是一行的键，半张 skill 在 `dump` 与 `/capabilities` 里没有诚实位置。
 
 ## 7. HTTP API
 

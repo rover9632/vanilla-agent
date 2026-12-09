@@ -14,9 +14,11 @@ adds the checks that are CHECK-time policy rather than boot-time schema
   hatch: a line carrying ``config-check:ignore`` is skipped — greppable
   and rare by policy.
 - **reference integrity** — declared things must exist and be live:
-  skill/agent frontmatter parses (strict T1.1 models) with name matching
-  the directory/file; skill ``allowed_tools`` must reference ENABLED
-  builtin tools or registered MCP servers (§3's "skill 引用了被关掉的
+  skill resources parse through :mod:`app.skills.frontmatter` (T9.1: the strict
+  T1.1 model, the slug identity rules, the two size bounds, one slug one
+  document) and agents through that module's fence reader; skill
+  ``allowed_tools`` must reference ENABLED builtin tools or registered MCP
+  servers (§3's "skill 引用了被关掉的
   工具" CI example — narrowing, never widening); agent tool/model/
   permission_mode inside the allowed sets (T10.1's rules, at check time);
   permission-rule patterns name known tools/servers on their literal
@@ -63,9 +65,8 @@ from pathlib import Path
 from typing import Any, Final
 
 import yaml
-from pydantic import ValidationError
 
-from app.config.issue import ConfigIssue, loc_to_path
+from app.config.issue import ConfigIssue
 from app.config.loader import (
     CONFIG_FILES,
     LOCAL_SUFFIX,
@@ -74,6 +75,7 @@ from app.config.loader import (
     load_config_files,
     load_local_overlays,
     resolve_repo_relative,
+    validate_model,
 )
 from app.config.schema import (
     BUILTIN_TOOL_NAMES,
@@ -81,7 +83,6 @@ from app.config.schema import (
     HookKind,
     PermissionEffect,
     SandboxConfig,
-    SkillFrontmatter,
     ToolCatalog,
 )
 from app.config.snapshot import ConfigLoadError, ConfigSnapshot, assemble_snapshot
@@ -92,6 +93,7 @@ from app.permissions.rules import (
     PatternSyntaxError,
     parse_pattern,
 )
+from app.skills.frontmatter import read_frontmatter_file, scan_skills
 
 #: Stand-in value for unset env references during the audit ONLY.
 CHECK_PLACEHOLDER: Final = "config-check://placeholder-not-a-real-secret"
@@ -186,33 +188,6 @@ def _is_loopback_host(host: str) -> bool:
     return host in _LOOPBACK_HOSTS or host.startswith(_LOOPBACK_PREFIX)
 
 
-def _frontmatter(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """Split ``---\\n<yaml>\\n---\\n``; returns (data, error-message)."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, f"cannot read resource file ({type(exc).__name__})"
-    if not text.startswith("---\n"):
-        return None, "missing YAML frontmatter (file must start with '---')"
-    end = text.find("\n---\n", 3)
-    if end == -1:
-        return None, "unterminated YAML frontmatter"
-    try:
-        data = yaml.safe_load(text[3:end])
-    except yaml.YAMLError as exc:
-        return None, f"frontmatter YAML is invalid: {exc}"
-    if not isinstance(data, dict):
-        return None, "frontmatter must be a mapping"
-    return data, None
-
-
-def _model_issues(exc: ValidationError, source: str) -> list[ConfigIssue]:
-    return [
-        ConfigIssue.error(source, loc_to_path(tuple(err["loc"])), str(err["msg"]))
-        for err in exc.errors(include_url=False)
-    ]
-
-
 def dedupe(issues: Sequence[ConfigIssue]) -> list[ConfigIssue]:
     """Stable-order uniqueness (stage lists overlap once warnings flow
     through ``snapshot.issues`` as well)."""
@@ -236,40 +211,36 @@ def scan_resources(
 ) -> tuple[list[dict[str, Any]], list[ConfigIssue]]:
     """Parse skill/agent frontmatter into dump-ready rows + findings.
 
-    The full parser lands in T9.1/T10.1; this is the check-time subset:
-    strict model validation + naming rules, sharing the T1.1 frontmatter
-    models so grammar drift is impossible.
-    """
-    rows: list[dict[str, Any]] = []
-    issues: list[ConfigIssue] = []
+    Since T9.1 this function owns no grammar at all: skills come from
+    :func:`app.skills.frontmatter.scan_skills` (fence, field shapes, slug
+    identity, size bounds, one-slug-one-document) and agents read their fence
+    through the same :func:`app.skills.frontmatter.read_frontmatter_file`. The
+    audit surface and the boot surface therefore cannot disagree about whether a
+    resource file parses — which is the whole reason a parser exists separately
+    from the models. Only the *row projection* (dump's wire shape) is decided
+    here, and the agent identity rule stays as T1.6 shipped it until T10.1 owns
+    agents the way T9.1 now owns skills.
 
-    skills_dir = config_dir / "skills"
-    for path in sorted(skills_dir.glob("*/SKILL.md")) if skills_dir.is_dir() else []:
-        slug = path.parent.name
-        display = display_name(path, config_dir, repo_root)
-        data, err = _frontmatter(path)
-        if data is None:
-            issues.append(ConfigIssue.error(display, "", err or "unparsed"))
-            continue
-        try:
-            skill = SkillFrontmatter.model_validate(data)
-        except ValidationError as exc:
-            issues.extend(_model_issues(exc, display))
-            continue
-        if skill.name != slug:
-            issues.append(
-                ConfigIssue.error(
-                    display,
-                    "name",
-                    f"frontmatter name {skill.name!r} does not match the "
-                    f"directory slug {slug!r} (T9.1 rule)",
-                )
-            )
+    A skill that fails any rule yields a finding and no row: the slug is what a
+    row would be keyed by, so half-a-skill has no honest place in ``dump`` or in
+    ``GET /capabilities``.
+    """
+
+    def display(path: Path) -> str:
+        return display_name(path, config_dir, repo_root)
+
+    issues: list[ConfigIssue] = []
+    rows: list[dict[str, Any]] = []
+
+    docs, skill_issues = scan_skills([config_dir / "skills"], display=display)
+    issues.extend(skill_issues)
+    for doc in docs:
+        skill = doc.frontmatter
         rows.append(
             {
                 "kind": "skill",
-                "slug": slug,
-                "source": display,
+                "slug": doc.slug,
+                "source": doc.source,
                 "name": skill.name,
                 "description": skill.description,
                 "when_to_use": skill.when_to_use,
@@ -282,20 +253,19 @@ def scan_resources(
     agents_dir = config_dir / "agents"
     for path in sorted(agents_dir.glob("*.md")) if agents_dir.is_dir() else []:
         stem = path.stem
-        display = display_name(path, config_dir, repo_root)
-        data, err = _frontmatter(path)
+        source = display(path)
+        data, _body, read_issues = read_frontmatter_file(path, source=source)
         if data is None:
-            issues.append(ConfigIssue.error(display, "", err or "unparsed"))
+            issues.extend(read_issues)
             continue
-        try:
-            agent = AgentFrontmatter.model_validate(data)
-        except ValidationError as exc:
-            issues.extend(_model_issues(exc, display))
+        agent, model_issues = validate_model(AgentFrontmatter, data, source)
+        if agent is None:
+            issues.extend(model_issues)
             continue
         if agent.name != stem:
             issues.append(
                 ConfigIssue.error(
-                    display,
+                    source,
                     "name",
                     f"frontmatter name {agent.name!r} does not match the file "
                     f"name {stem!r}",
@@ -305,7 +275,7 @@ def scan_resources(
             {
                 "kind": "agent",
                 "slug": stem,
-                "source": display,
+                "source": source,
                 "name": agent.name,
                 "description": agent.description,
                 "tools": agent.tools,

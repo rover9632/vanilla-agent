@@ -26,6 +26,7 @@ import pytest
 
 from app.config.check import run_config_check
 from app.config.issue import ConfigIssue
+from app.skills.frontmatter import MAX_SKILL_BODY_BYTES
 
 SERVICE_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICE_DIR.parent
@@ -503,8 +504,11 @@ body
     [
         ("no frontmatter at all", "missing YAML frontmatter"),
         ("---\nname: x\n", "unterminated YAML frontmatter"),
-        ("---\n{invalid: [\n---\n", "frontmatter YAML is invalid"),
-        ("---\n- just\n- a\n- list\n---\n", "frontmatter must be a mapping"),
+        # T9.1 moved the fence onto the loader's own YAML stage, so these two
+        # read the way a config-document error reads (same author, same wording)
+        # and the `source` carries the offending line.
+        ("---\n{invalid: [\n---\n", "YAML syntax error"),
+        ("---\n- just\n- a\n- list\n---\n", "must be a mapping"),
     ],
 )
 def test_frontmatter_failure_modes_report_cleanly(tmp_path, body, fragment) -> None:
@@ -512,6 +516,34 @@ def test_frontmatter_failure_modes_report_cleanly(tmp_path, body, fragment) -> N
     write_resource(tree, "config/skills/bad/SKILL.md", body)
     issues = check(tree)
     assert any(fragment in i.message for i in errs(issues))
+
+
+def test_t9_1_grammar_rules_reach_the_audit_surface(tmp_path: Path) -> None:
+    # The four findings only the file/tree rules can produce, asserted through the
+    # check engine: from T9.2 the boot path scans the same roots, so this is where
+    # "an unbuildable skill is a config error, not a surprise at request time"
+    # gets pinned. One finding per mistake — a broken resource must not also
+    # surface as a phantom row or a second complaint.
+    tree = build_tree(tmp_path, {})
+    write_resource(tree, "config/skills/other/SKILL.md", skill_body("not-the-dir"))
+    write_resource(
+        tree,
+        "config/skills/huge/SKILL.md",
+        skill_body("huge") + "a" * (MAX_SKILL_BODY_BYTES + 1),
+    )
+    write_resource(tree, "config/skills/low/skill.md", skill_body("low"))
+    write_resource(tree, "config/skills/notes.md", "stray prose\n")
+    issues = errs(check(tree))
+    joined = " | ".join(i.message for i in issues)
+    for fragment in (
+        "does not match the directory slug",
+        "over the",
+        "has no SKILL.md",
+        "is read by nothing",
+    ):
+        assert fragment in joined, fragment
+    assert len(issues) == 4
+    assert all(i.source.startswith("config/skills/") for i in issues)
 
 
 def test_host_memory_probe_reads_meminfo_shapes(

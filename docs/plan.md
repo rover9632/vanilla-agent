@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**55 / 82 TODO 完成**（r3.68）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**进行中：M9 Skills**，下一项 **T9.1**（`app/skills/frontmatter.py`）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M8）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**56 / 82 TODO 完成**（r3.69）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**进行中：M9 Skills**（T9.1 ✅），下一项 **T9.2**（`SkillIndex` 进 snapshot）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M8）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -942,7 +942,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T9.1 | `skills/frontmatter.py`：解析/校验（name、description、when_to_use、allowed_tools、model、version），slug 规则、正文大小上限 | 单测：缺字段、非法 YAML、slug 冲突报 error | ⬜ |
+| T9.1 | `skills/frontmatter.py`：解析/校验（name、description、when_to_use、allowed_tools、model、version），slug 规则、正文大小上限。**落地**：新 `app/skills/frontmatter.py`（`SkillDoc` + `split_frontmatter` / `read_frontmatter_file` / `parse_skill_file` / `scan_skills` / `is_skill_slug` + 两个界常量）。字段形状仍归 T1.1 的 `SkillFrontmatter`，本层只管"需要文件或目录树才答得出"的四件事：**栅栏**（改用 loader 的 `parse_yaml_document`，它与 `validate_model` 一起由私有转正 ⇒ 全仓只剩一个 YAML 阶段与一个"pydantic 错误→finding"的转换，frontmatter 自此也拒绝重复键，且报错行号按文件计）；**身份**（先判目录名是否为合法 slug——判据是 schema 的 `SlugStr` 而不是第二份正则——再判 `name` 等于它，顺序决定报错指不指得到人）；**两个界**（正文 16 KiB，按出厂 `max_result_bytes` 反推"T9.3 的 `skill_load` 永不截断一个合法 skill"；整文件 64 KiB 是**读界**，以 `read(N+1)` 实现而非 `stat`）；**跨根一 slug 一文档**（`scan_skills` 因此收多根，T9.2 传插件 skills 时冲突已有唯一作者；返回按 slug 排序 ⇒ 索引段的字节确定性）。`app/config/check.py` 的私有 `_frontmatter`/`_model_issues` 删除并改调本层，`agents/*.md` 共用同一个栅栏读取器（守卫钉住"栅栏只有一个作者"）。**失败的规则不产出行**：slug 是一行的键，所以坏 skill 同时从 `dump` 与 `GET /capabilities` 消失 | 单测：缺字段、非法 YAML、slug 冲突报 error。**验证**：见 [progress.md](progress.md) §2 T9.1 | ✅ |
 | T9.2 | `SkillIndex` 进 snapshot：扫 `config/skills/` + `config/plugins/*/skills/`，内容 sha256 变更 → reload 后新 version 生效；thread 启动时读当前快照 | 单测：改文件→reload→index 更新；未 reload 时旧快照不变（不撕裂） | ⬜ |
 | T9.3 | progressive disclosure：system 只带索引（name/description/when_to_use）；`skill_load(name)` 返回正文 + 附属文件清单（只读、限 workspace/skill 目录） | e2e：先 load 再执行；system token 不随 skill 数量线性膨胀 | ⬜ |
 | T9.4 | skill↔permissions 交叉校验：frontmatter 的 `allowed_tools` 必须 ∈ snapshot 启用工具集；越界引用在 `make config-check` 报 error（**运行时不再授权任何权限**） | 故意引用被 `tools.yaml` 关掉的工具 → config-check 非零退出 | ⬜ |

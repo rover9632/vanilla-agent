@@ -37,7 +37,11 @@ findings. Contract highlights (docs/plan.md §4/§5):
   silently different from empty config).
 - YAML is parsed with ``SafeLoader`` only (never a constructor-capable
   loader), duplicate mapping keys are an error instead of yaml's silent
-  last-wins, and a document must be a single top-level mapping.
+  last-wins, and a document must be a single top-level mapping. That rule has
+  one author and it is public since T9.1 (:func:`parse_yaml_document`), because
+  skill frontmatter is config too: it parses through this function rather than
+  a second, laxer one (``yaml.safe_load`` let a duplicated ``description:`` key
+  pick a silent winner).
 - ``*.local.yaml`` deployment overrides (T1.4, plan §5) are discovered by
   :func:`load_local_overlays`: only when the caller explicitly enables them
   (the ``CONFIG_ALLOW_LOCAL`` wiring), and one such file *replaces* its
@@ -274,10 +278,16 @@ def _read_file(path: Path) -> tuple[bytes | _MissingFile | None, ConfigIssue | N
 # ---------------------------------------------------------------------------
 
 
-def _parse_yaml(text: str, source: str) -> tuple[Any, list[ConfigIssue]]:
+def parse_yaml_document(text: str, source: str) -> tuple[Any, list[ConfigIssue]]:
     """Return ``(mapping-or-None, issues)``; issues non-empty means failed.
 
     ``None`` is the empty-document case (folds into model defaults).
+
+    Public since T9.1 because it is the whole repo's one YAML stage: skill
+    frontmatter (:func:`app.skills.frontmatter.split_frontmatter`) runs its
+    fenced mapping through here, so "config files refuse duplicate keys"
+    (``_ConfigLoader``) is a rule that holds for frontmatter too — the fenced
+    block is config just as much as the six documents are (ADR-015).
     """
     if not text.strip():
         return None, []
@@ -486,9 +496,17 @@ def _expand_node(
 # ---------------------------------------------------------------------------
 
 
-def _validate_model(
-    model_cls: type[BaseModel], data: Any, source: str
-) -> tuple[BaseModel | None, list[ConfigIssue]]:
+def validate_model[M: BaseModel](
+    model_cls: type[M], data: Any, source: str
+) -> tuple[M | None, list[ConfigIssue]]:
+    """Schema-validate one document (or one frontmatter mapping, T9.1).
+
+    Public since T9.1 because skill frontmatter is validated by the same stage
+    as the six documents — :mod:`app.skills.frontmatter` calls this rather than
+    restating the "every pydantic error becomes a §4 finding" conversion, which
+    is how two surfaces would otherwise drift in path spelling or in how many
+    errors one bad file reports.
+    """
     try:
         return model_cls.model_validate(data), []
     except ValidationError as exc:
@@ -611,7 +629,7 @@ def _ingest_document(
             source,
             None,
         )
-    data, parse_issues = _parse_yaml(text, display)
+    data, parse_issues = parse_yaml_document(text, display)
     if parse_issues:
         return None, parse_issues, source, None
     expand_issues: list[ConfigIssue] = []
@@ -622,7 +640,7 @@ def _ingest_document(
         # Expansion failed: placeholders remain in `expanded`; validating it
         # would only invent follow-on errors (fault isolation).
         return None, expand_issues, source, None
-    model, validation_issues = _validate_model(model_cls, expanded, display)
+    model, validation_issues = validate_model(model_cls, expanded, display)
     if validation_issues:
         return None, [*expand_issues, *validation_issues], source, None
     assert model is not None  # validate_model's own pairing contract

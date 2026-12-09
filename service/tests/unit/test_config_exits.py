@@ -145,6 +145,19 @@ async def test_capabilities_lists_tools_skills_agents(tmp_path: Path) -> None:
     assert [a["slug"] for a in data["agents"]] == ["reader"]
 
 
+async def test_a_skill_that_fails_the_grammar_is_not_offered(tmp_path: Path) -> None:
+    # T9.1: a resource that fails a file-level rule yields a finding and **no row**.
+    # `/capabilities` advertises what the model can actually load, so a skill whose
+    # slug identity is broken must not appear here even though the directory does.
+    tree = make_tree(tmp_path)
+    ghost = tree / "config" / "skills" / "ghost"
+    ghost.mkdir(parents=True)
+    (ghost / "skill.md").write_text(SKILL, encoding="utf-8")
+    store = await boot(tree)
+    data = client_for(store, tree).get("/capabilities").json()
+    assert [s["slug"] for s in data["skills"]] == ["summarize-file"]
+
+
 async def test_capabilities_response_respects_the_red_line(tmp_path: Path) -> None:
     tree = make_tree(tmp_path)
     store = await boot(tree)
