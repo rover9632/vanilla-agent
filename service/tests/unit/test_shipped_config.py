@@ -8,8 +8,10 @@ a hard gate the day T1.6 lands):
 - the snapshot lists the expected tools/skills/agents;
 - the shipped posture is pinned: ``network_mode == none`` (D8),
   ``registration.open == true`` with the §8.11 consequence documented and
-  enforced by config-check in T1.6, write tools disabled, http_fetch
-  deny-all, disallow_bypass on.
+  enforced by config-check in T1.6, http_fetch deny-all, disallow_bypass on,
+  and the enabled/disabled split of the builtin roster (see ``EXPECTED_ENABLED``
+  for what is off, and for why that set is a config fact rather than a safety
+  argument).
 
 Deliberately tolerant of ONE developer-machine condition: stray
 ``config/*.local.yaml`` files (git-ignored). With the gate closed they only
@@ -39,39 +41,45 @@ CONFIG_DIR = REPO_ROOT / "config"
 TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
 
 #: The thirteen builtin tools this build implements, and which of them the shipped config
-#: leaves on. Two groups are off for two different reasons, and the split is the review:
+#: leaves on. One group is off, for one reason: **no build has a handler for it yet**
+#: (`skill_load` with T9.2, `task` with M10, `todo_write` with M8's later items). Listing one
+#: as enabled makes `config-check` clean and `GET /capabilities` promise a call the model can
+#: never make, so the schema default is disabled too and the capability arrives in the same
+#: change as its code — see ``test_config_schema.py``, which pins "disabled names == names
+#: without a handler" on both sides. `ask_user` (T8.3) and the plan-mode pair (T8.4) joined
+#: the enabled set that way.
 #:
-#: * the four write-class tools exist and work — they are off because T1.5 decided an
-#:   open-registration first release reads, thinks and asks, but does not modify. Opening
-#:   one is an operator action (and, after M7, an approval posture).
-#: * the three remaining meta tools are off because **no build has a handler for them yet**
-#:   (todo_write with M8's later items, skill_load with T9.2, task with M10). Listing them as
-#:   enabled made `config-check` clean and `GET /capabilities` promise a call the model could
-#:   never make. The schema default matches, so the capability arrives in the same change as
-#:   its code — see ``test_config_schema.py``. `ask_user` moved to the enabled side in T8.3
-#:   and the plan-mode pair in T8.4, both following that rule: the pair is what makes the
-#:   shipped `plan` mode escapable at all, so enabling the mode in settings.yaml and leaving
-#:   the tools off would advertise a trap.
+#: The four write-class tools are here because an operator turned them on in
+#: ``config/tools.yaml`` (ADR-015: a capability change is a config edit + reload, never a
+#: runtime role). **That is a config decision, not a safety claim** — what an agent may
+#: actually do with them is decided one layer down, and this set must not be read as
+#: "writes are now unrestricted":
+#:
+#: * ``default`` mode asks on every non-``read_only`` tool (``app/permissions/modes.py``,
+#:   driven by the ``ToolSpec`` attributes, not by a list here);
+#: * ``acceptEdits`` pre-approves editing (``write_file``/``edit_file``) and still asks on
+#:   the destructive pair (``delete_file``/``move_file``) — the ``destructive`` flag is the
+#:   line, same as T6.x;
+#: * ``plan`` mode denies all of them, and ``bypass`` is unavailable (``disallow_bypass``).
+#:
+#: Flipping one of these four back to ``false`` is a one-line config edit; the test failing
+#: here is the intended cost, so a posture change is a diff someone reads.
 EXPECTED_ENABLED = {
     "read_file",
     "list_dir",
     "glob",
     "grep",
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "move_file",
     "ask_user",
     "bash",
     "http_fetch",
     "enter_plan_mode",
     "exit_plan_mode",
 }
-EXPECTED_DISABLED = {
-    "write_file",
-    "edit_file",
-    "delete_file",
-    "move_file",
-    "skill_load",
-    "task",
-    "todo_write",
-}
+EXPECTED_DISABLED = {"skill_load", "task", "todo_write"}
 
 
 def _frontmatter(path: Path) -> dict:
@@ -141,22 +149,37 @@ async def test_tool_surface_is_the_reviewed_default_set() -> None:
 
 
 async def test_permission_examples_cover_three_effects_with_provenance() -> None:
+    """The shipped rule set, pinned as an inventory rather than a count.
+
+    Four rules, three effects — and the pair worth reading is the two command-prefix entries
+    that differ **only** in effect: `bash(git *)` asks while `bash(ls *)` allows. That is the
+    property a reader of this file should take away: the engine decides from the `effect`
+    field, never from what a pattern looks like, so a command that "looks read-only" is
+    allowed only because somebody wrote `allow` over it (and the reverse — a deny that is
+    really a `rm -rf` guard — has to catch chained invocations, T7.1's other point).
+    """
     snap = await snapshot()
     effects = [r.effect.value for r in snap.permissions.rules]
-    assert sorted(effects) == ["allow", "ask", "deny"]
-    assert len(snap.permissions.rules) == 3
+    assert sorted(effects) == ["allow", "allow", "ask", "deny"]
+    assert len(snap.permissions.rules) == 4
     assert all(o.source == "config/permissions.yaml" for o in snap.rule_origins)
-    assert [o.index for o in snap.rule_origins] == [0, 1, 2]
-    # T7.1: every shipped rule is grammar-valid AND exercises a distinct
-    # matcher shape — a builtin bare name, a command-prefix principal, and
-    # the rm-deny that must catch chained invocations. The load path already
-    # guarantees parseability (the schema validator), so this pins the
-    # examples keep their pedagogical variety rather than all being one shape.
+    assert [o.index for o in snap.rule_origins] == [0, 1, 2, 3]
+    # T7.1: every shipped rule is grammar-valid AND the examples keep their shape variety
+    # rather than all being one shape. The load path already guarantees parseability (the
+    # schema validator refuses bad grammar with the whole file).
     from app.permissions.rules import parse_pattern
 
     parsed = [parse_pattern(r.pattern) for r in snap.permissions.rules]
-    assert [p.tool for p in parsed] == ["bash", "bash", "read_file"]
-    assert [p.principal_wildcard for p in parsed] == ["prefix", "prefix", None]
+    assert [p.tool for p in parsed] == ["bash", "bash", "read_file", "bash"]
+    assert [p.principal_wildcard for p in parsed] == [
+        "prefix",
+        "prefix",
+        None,
+        "prefix",
+    ]
+    assert len({r.pattern for r in snap.permissions.rules}) == len(parsed), (
+        "no shipped rule is a duplicate of another — four rules mean four decisions"
+    )
 
 
 async def test_env_references_resolve_to_the_single_global_key() -> None:

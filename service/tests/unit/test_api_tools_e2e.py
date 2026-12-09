@@ -36,6 +36,7 @@ are ``tests/docker/test_tools_sandbox_e2e.py``.
 from __future__ import annotations
 
 import asyncio
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,12 +46,17 @@ import yaml
 from fastapi import FastAPI
 from http_app import (
     API,
+    REPO_ROOT,
     Session,
+    boot,
+    close_live_streams,
     data_of,
     frame_types,
     new_thread,
+    open_client,
     open_stream,
     parse_frames,
+    sign_in,
     wait_status,
 )
 
@@ -62,6 +68,7 @@ from app.agent.model import (
     ToolCallDelta,
 )
 from app.config.loader import compose_permission_rule_lines
+from app.core.env import EnvSettings
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
 from app.workspace.paths import ensure_workspace_root
@@ -361,9 +368,13 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
     client = provider.client
     assert len(client.requests) == 2, [r.summary() for r in client.requests]
     # Turn one had to be *told* the tool exists — the catalog projection T6.8 wired in.
+    # The negative half is `skill_load`, not a write tool: which names are offered is the
+    # `enabled` bit, and the only builtin the shipped config still switches off is the one
+    # with no handler behind it (see `EXPECTED_ENABLED` in test_shipped_config.py). Offering
+    # it would promise the model a call that cannot run.
     names = [tool.name for tool in client.requests[0].tools]
-    assert "read_file" in names and "write_file" not in names, (
-        "the shipped config disables write_file, so it must not be offered"
+    assert "read_file" in names and "skill_load" not in names, (
+        "the shipped config disables skill_load, so it must not be offered"
     )
     second = client.requests[1]
     tool_messages = [m for m in second.messages if m.role == "tool"]
@@ -381,19 +392,60 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
 
 
 async def test_a_disabled_tool_is_classified_not_merely_failed(
-    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+    tmp_path: Path,
 ) -> None:
-    """``write_file`` is ``enabled: false`` in the shipped config (T1.5's posture).
+    """A tool the *deployment* declined says so differently from one that broke.
 
-    The card must not render this as a broken tool: nothing failed, the deployment
-    declined. That distinction is the reason the frame carries ``status``/``code``
-    instead of one ``failed``.
+    The card must not render this as a failure of the tool: nothing went wrong, the operator
+    switched it off. That distinction is why the frame carries ``status``/``code`` rather than
+    one ``failed``.
+
+    It needs its own config tree now, and the reason is worth stating: the shipped
+    ``config/tools.yaml`` no longer disables any tool that has a handler (the four write-class
+    tools were enabled by 947defd, and the only names still off — ``skill_load``/``task``/
+    ``todo_write`` — are off because no build implements them, which the registry answers as
+    ``unimplemented_tool``/``unknown_tool``, a different code for a different fact). So this
+    test copies the shipped tree and switches one implemented tool off. Asserting it against
+    the reviewed config would have made a passing test depend on an operator's mood, and a
+    future enable/disable commit would "break" the classification rather than the config.
     """
-    h = await served(booted, user, provider)
-    outcome, _frames = await one_call(h, "write_file", "{}")
-    assert outcome["status"] == "failed"
-    assert outcome["code"] == "disabled_tool", outcome
-    assert "write_file" in outcome["preview"]
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    document = yaml.safe_load((config / "tools.yaml").read_text(encoding="utf-8"))
+    document["tools"]["write_file"]["enabled"] = False
+    (config / "tools.yaml").write_text(
+        yaml.safe_dump(document, sort_keys=False), encoding="utf-8"
+    )
+    env = EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
+    provider = Scripts()
+    app, runtime = await boot(env, provider)
+    client = open_client(app)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        h = await served((app, runtime), user, provider)
+        outcome, _frames = await one_call(
+            h, "write_file", '{"path": "notes/b.txt", "content": "x"}'
+        )
+        assert outcome["status"] == "failed"
+        assert outcome["code"] == "disabled_tool", outcome
+        assert "write_file" in outcome["preview"]
+    finally:
+        # The stack this test owns rather than borrowed, so it closes what it opened — the
+        # same order the lifespan teardown uses (see http_app's restart-suite sibling).
+        await close_live_streams()
+        await runtime.assembler.settle()
+        await runtime.events.close()
+        await runtime.clients.aclose()
+        await runtime.db.close()
+        await client.aclose()
 
 
 async def test_the_gate_answers_before_the_sandbox_ever_sees_bash(

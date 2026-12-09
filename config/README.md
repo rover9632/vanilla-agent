@@ -157,7 +157,12 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
 - `sandbox.network_mode: none`（D8）：容器运行期零网络；
 - `registration.open: true`：公网监听时 config-check 会报 error（§8.11），
   部署者必须显式处置；
-- 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）关闭；
+- 写类工具（`write_file`/`edit_file`/`delete_file`/`move_file`）**开着**，而"开着"不等于"随便写"：
+  能不能真落盘由下一层的模式与规则决定——`default` 对每个非 `read_only` 工具问一遍，
+  `acceptEdits` 只预批编辑（`write_file`/`edit_file`）而 `delete`/`move` 仍问，`plan` 全部拒绝，
+  `bypass` 被 `policy.disallow_bypass` 关死。界线在 `app/permissions/modes.py` 与工具自身的
+  `read_only`/`destructive` 标记，不在本文件的 `enabled` 位上（把它关掉是运维动作，
+  代价由 `test_shipped_config.py` 的评审集钉住：变更必须出现在有人读的 diff 里）；
 - 十三个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
   `enter_plan_mode`/`exit_plan_mode`），模型可见的 catalog 由 `enabled` 位决定；剩下三个
   尚未实现的元工具（`skill_load`/`task`/`todo_write`）在这里写着 `enabled: false`，且
