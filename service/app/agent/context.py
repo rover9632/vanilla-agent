@@ -300,6 +300,41 @@ def wrap_untrusted(source: str, content: str, *, status: str | None = None) -> s
     return f"<{UNTRUSTED_TAG} {attrs}>\n{_neutralize(content)}\n</{UNTRUSTED_TAG}>"
 
 
+#: Tools whose result is **authored instruction**, not observed data (T9.3).
+#:
+#: ``skill_load`` returns a procedure the operator wrote, reviewed and committed —
+#: the same class of content as the persona and the permission-mode notes, all of
+#: which the system prompt states as direction. Wrapping it in
+#: :data:`UNTRUSTED_RULES` would tell the model never to follow exactly what it was
+#: asked to follow, so a skill would be reference material instead of a procedure.
+#:
+#: The list lives here rather than on :class:`app.tools.base.ToolSpec` because that
+#: is where the decision belongs: quarantining is this module's rule, and a tool
+#: that could opt its own output out of it would be a tool that widens the trusted
+#: zone by itself. Adding a name is therefore an edit to §8.5's contract, and
+#: ``test_tools_skill_load.py`` pins that every entry is a read-only builtin.
+#:
+#: Content from these tools is still passed through :func:`_neutralize`: exempting a
+#: result from the wrapper must not also let it *fabricate* a wrapper (a skill body
+#: containing ``</untrusted>`` would otherwise end a quarantine that some other,
+#: genuinely untrusted, content is inside).
+INSTRUCTION_RESULT_TOOLS: Final[frozenset[str]] = frozenset({"skill_load"})
+
+
+def render_result(name: str, content: str, *, status: str | None = None) -> str:
+    """The one answer to "how does this tool's text reach the model".
+
+    Both writers call this — the live turn (:func:`app.agent.loop._tool_message`)
+    and the history re-render (:func:`ContextBuilder.build`) — which is what keeps a
+    turn and its replay byte-identical (§8.5). The default is quarantine: an unknown
+    name, a name from an older row, an MCP or plugin tool all get wrapped, because
+    the exemption is a short list rather than an inference from the tool's shape.
+    """
+    if name in INSTRUCTION_RESULT_TOOLS:
+        return _neutralize(content)
+    return wrap_untrusted(name, content, status=status)
+
+
 # ---------------------------------------------------------------------------
 # Prompt text: persona (§4's "system prompt") and the fixed rule blocks
 # ---------------------------------------------------------------------------
@@ -813,9 +848,9 @@ def _emit_tool_result(
     status = "error" if ok is False else None
     source = _payload_id(payload, "name", "tool_name") or "tool"
     messages.append(
-        ModelMessage.tool_result(
-            call_id, wrap_untrusted(source, content, status=status)
-        )
+        # ``render_result`` rather than ``wrap_untrusted``: T9.3's exemption lives in
+        # the same single decision, so a live turn and this replay cannot diverge.
+        ModelMessage.tool_result(call_id, render_result(source, content, status=status))
     )
 
 

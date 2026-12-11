@@ -12,11 +12,13 @@ Landing order inside the package:
 * :mod:`app.skills.frontmatter` (T9.1) — the file grammar: the fence, the slug
   rules that tie a document to its directory name, the two size bounds, and the
   one-slug-one-document rule across several scan roots.
-* ``SkillIndex`` (T9.2) — the assembled view: scan the operator's directory and
-  every enabled plugin's, hash content, and hang the result off
+* :mod:`app.skills.index` (T9.2) — the assembled view: scan the operator's
+  directory and every enabled plugin's, hash each file, and hang the result off
   ``ConfigSnapshot`` so an in-flight run keeps the bodies it was born with.
-* ``skill_load`` (T9.3) — the tool that serves a body plus its companion-file
-  listing, read-only and confined to that skill's directory.
+* The tool that answers a load (T9.3) is **not in this package**: it lives with the
+  other builtins (:mod:`app.tools.builtin.skill`), because a tool's declaration
+  belongs to the registry's roster. It reads ``ctx.snapshot.skills`` for the body and
+  touches the disk only for a companion file, confined to that skill's directory.
 
 The import direction mirrors the tool and permission layers: this package reads
 ``app.config`` (models, findings, the shared YAML stage) and knows nothing about

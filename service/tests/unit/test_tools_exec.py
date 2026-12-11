@@ -437,14 +437,15 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         PLAN_TOOL_SPECS,
         SEARCH_TOOL_SPECS,
         SHELL_TOOL_SPECS,
+        SKILL_TOOL_SPECS,
     )
 
     names = [spec.name for spec in BUILTIN_TOOL_SPECS]
-    # Thirteen, after T8.4's plan pair. The count is the assertion that matters, not the
+    # Fourteen, after T9.3's ``skill_load``. The count is the assertion that matters, not the
     # number: a new builtin has to be *stated* here, which is the same "a tool that joins the
     # code must join the matrix" discipline ``test_permissions_modes`` enforces from the other
     # side (and the reason ``_EXPECTED`` gains cells for both names in the same change).
-    assert len(names) == len(set(names)) == 13
+    assert len(names) == len(set(names)) == 14
     assert set(names) <= BUILTIN_TOOL_NAMES
     assert BUILTIN_TOOL_SPECS == (
         *FS_TOOL_SPECS,
@@ -453,6 +454,7 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         *NET_TOOL_SPECS,
         *ASK_TOOL_SPECS,
         *PLAN_TOOL_SPECS,
+        *SKILL_TOOL_SPECS,
     )
 
 
@@ -485,8 +487,8 @@ def test_only_the_hitl_tools_declare_themselves_self_bounded() -> None:
 def test_capabilities_lists_exactly_the_implemented_builtins() -> None:
     """T6.8 deleted ``/capabilities``' tool table, so the row set is now derived from
     the specs: every builtin with a handler appears, and a name declared in
-    ``tools.yaml`` but not implemented anywhere (``skill_load`` until T9.2, ``task`` until
-    M10) does not. The old table showed all sixteen and promised six that could never
+    ``tools.yaml`` but not implemented anywhere (``task`` until M10, ``todo_write``
+    with M8's later items) does not. The old table showed all sixteen and promised six that could never
     run; ``ask_user`` left that list in T8.3."""
     from app.api.capabilities import implemented_tools
     from app.tools.builtin import BUILTIN_TOOL_SPECS
@@ -529,6 +531,7 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
         "http_fetch",
         "list_dir",
         "read_file",
+        "skill_load",
     )
     assert registry.unimplemented == ()
     # Zero findings, because since T6.8 the not-yet-implemented names default to
@@ -547,7 +550,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
 
     An ``enabled: true`` for a name with no handler must produce a finding rather than a
     tool that quietly never appears: the operator's mental model is "I turned this on",
-    and the only wrong answer is silence. It also must not name any of the ten tools that
+    and the only wrong answer is silence. It also must not name any of the tools that
     *are* implemented, which is what makes the finding actionable instead of noise.
     """
     snapshot = make_snapshot(
@@ -563,7 +566,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
                             "move_file",
                         )
                     },
-                    "skill_load": {"enabled": True},  # T9.2 has not landed it
+                    "task": {"enabled": True},  # M10 has not landed it
                 }
             }
         )
@@ -575,7 +578,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
     assert len(registry.issues) == 1, registry.issues
     message = registry.issues[0].message
     assert "no implementation registered" in message
-    assert "skill_load" in message
+    assert "task" in message
     for name in (spec.name for spec in BUILTIN_TOOL_SPECS):
         assert name not in message, name
 

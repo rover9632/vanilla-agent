@@ -14,8 +14,8 @@ Provisional, flagged honestly:
   authority for a builtin's blurb and its approval posture, so the sidebar cannot
   advertise a tool the runtime does not have or a posture the dispatcher contradicts.
   The consequence is deliberate and worth stating: a name that ``tools.yaml`` enables
-  but this build has not implemented (``skill_load`` until T9.2,
-  ``task`` until M10) is **absent** here rather than listed-as-unavailable. This view
+  but this build has not implemented (``task`` until M10, ``todo_write`` with M8's
+  later items) is **absent** here rather than listed-as-unavailable. This view
   answers "what can I invoke", and six cards that all fail with "not wired in this
   build" answer a different question badly.
 * the blurb is the spec's first sentence, which was written for a model rather than

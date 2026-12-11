@@ -133,7 +133,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from app.agent.context import ContextBuilder, ContextError, ThreadParams, render_history
+from app.agent.context import (
+    ContextBuilder,
+    ContextError,
+    SkillBrief,
+    ThreadParams,
+    render_history,
+)
 from app.agent.loop import (
     INTERNAL_ERROR,
     LoopDeps,
@@ -740,6 +746,29 @@ class _ThreadGate:
         return len(self._locks)
 
 
+def skill_briefs(snapshot: ConfigSnapshot) -> tuple[SkillBrief, ...]:
+    """Project the snapshot's skill index into what the prompt may see (T9.3).
+
+    Here rather than in :mod:`app.skills` because the direction of the dependency is
+    the point: :class:`app.agent.context.ContextBuilder` must stay free of I/O and of
+    any import of the skills package (guards pin both), so a generation's index is
+    turned into briefs by the layer that already holds the generation.
+
+    Exactly the three fields an index line carries cross over. The body deliberately
+    does not — arriving in the prompt is ``skill_load``'s decision, made per call,
+    which is what keeps the section's cost at one bounded line per skill instead of
+    every procedure on every turn (ADR-008).
+    """
+    return tuple(
+        SkillBrief(
+            slug=entry.doc.slug,
+            description=entry.doc.frontmatter.description,
+            when_to_use=entry.doc.frontmatter.when_to_use,
+        )
+        for entry in snapshot.skills
+    )
+
+
 def build_context(
     snapshot: ConfigSnapshot,
     *,
@@ -820,7 +849,6 @@ class RunAssembler:
         artifacts: ArtifactWriter | None = None,
         sandbox: object | None = None,
         data_dir: Path | None = None,
-        skills: Sequence[Any] = (),
         clock: clock_mod.Clock | None = None,
         #: T7.3 seam: ``(snapshot, mode) -> gate``. ``None`` — every real run —
         #: builds the :class:`PermissionEngine` (rules enforced; ``ask`` terminally
@@ -891,7 +919,6 @@ class RunAssembler:
         #: fallback.
         self._sandbox = sandbox
         self._data_dir = data_dir
-        self._skills = tuple(skills)
         self._clock = clock
         self._gate_factory = gate_factory
         self._grants = grants if grants is not None else SessionGrantStore()
@@ -1693,7 +1720,7 @@ class RunAssembler:
                 thread.permission_mode if override is None else override.value
             ),
             tools=tools,
-            skills=self._skills,
+            skills=skill_briefs(snapshot),
             clock=self._clock,
             mode_source=self._mode_source(snapshot, thread),
         )

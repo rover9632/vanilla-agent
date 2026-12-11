@@ -112,6 +112,7 @@ from app.agent.context import (
     BuiltContext,
     ContextBuilder,
     ContextError,
+    render_result,
     wrap_untrusted,
 )
 from app.agent.events import (
@@ -1264,7 +1265,7 @@ def _tool_message(outcome: ToolOutcome) -> ModelMessage:
     live turn and a re-rendered history are byte-identical (§8.5)."""
     return ModelMessage.tool_result(
         outcome.call.id,
-        wrap_untrusted(
+        render_result(
             outcome.call.name,
             outcome.content,
             status=None if outcome.ok else "error",

@@ -21,6 +21,9 @@ What each case proves, in the order they appear:
   agree with the stream — :func:`test_a_read_file_call_streams_a_card_and_returns_its_result`;
 * the model is *given back* what the tool returned, wrapped as data (§8.5), or the loop
   is a conversation with amnesia — :func:`test_the_tool_result_goes_back_to_the_model_wrapped_as_data`;
+* a skill can be loaded and then followed, with the procedure reaching the model as
+  instruction rather than as evidence, and a companion file reachable from the listing —
+  :func:`test_a_skill_is_loaded_then_followed` (T9.3's acceptance half);
 * a call that did not run says *why* in a code rather than only in prose —
   :func:`test_a_disabled_tool_is_classified_not_merely_failed` and the three after it;
 * a deployment without a container runtime degrades in its *answers*, not in its
@@ -368,13 +371,13 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
     client = provider.client
     assert len(client.requests) == 2, [r.summary() for r in client.requests]
     # Turn one had to be *told* the tool exists — the catalog projection T6.8 wired in.
-    # The negative half is `skill_load`, not a write tool: which names are offered is the
-    # `enabled` bit, and the only builtin the shipped config still switches off is the one
-    # with no handler behind it (see `EXPECTED_ENABLED` in test_shipped_config.py). Offering
-    # it would promise the model a call that cannot run.
+    # The negative half is `task`, not a write tool: which names are offered is the
+    # `enabled` bit, and the only builtins the shipped config still switches off are the
+    # ones with no handler behind them (`task`, `todo_write` — see `EXPECTED_DISABLED` in
+    # test_shipped_config.py). Offering one would promise the model a call that cannot run.
     names = [tool.name for tool in client.requests[0].tools]
-    assert "read_file" in names and "skill_load" not in names, (
-        "the shipped config disables skill_load, so it must not be offered"
+    assert "read_file" in names and "task" not in names, (
+        "the shipped config disables task, so it must not be offered"
     )
     second = client.requests[1]
     tool_messages = [m for m in second.messages if m.role == "tool"]
@@ -384,6 +387,116 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
     assert 'source="read_file"' in content, content
     assert "hello from the workspace" in content
     assert content.rstrip().endswith("</untrusted>")
+
+
+async def test_a_skill_is_loaded_then_followed(tmp_path: Path) -> None:
+    """T9.3's acceptance, end to end: 先 load 再执行.
+
+    Four turns: load a skill, read one of its companion files, do the task, answer. The
+    case owns its config tree (copying the shipped one and adding a skill) because the
+    assertions are about text this test wrote — not about prose an operator may reword in
+    a commit that has nothing to do with skills.
+
+    What has to be true, in order:
+    * request 1 carries the *index* line and none of the procedure (ADR-008's cost claim);
+    * request 2 hands back the body, **unwrapped** — §8.5's exemption, since these bytes
+      are the operator's own reviewed instructions rather than observed data;
+    * request 3 hands back a companion file, which is what makes the listing actionable,
+      and does so with the skill's own directory as its only reach;
+    * request 4 shows the workspace read still *is* quarantined — the exemption did not
+      loosen the rule for everything else in the same conversation;
+    * and no approval was raised for any of it (``read_only`` answers before the ask path),
+      so three rows completed.
+    """
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    skill = config / "skills" / "point-form"
+    (skill / "references").mkdir(parents=True)
+    (skill / "SKILL.md").write_text(
+        "---\nname: point-form\ndescription: answer in bullets\n"
+        "when_to_use: when the user asks for bullets\nallowed_tools: [read_file]\n---\n\n"
+        "STEP-ONE: read the file.\nSTEP-TWO: answer in bullets.\n",
+        encoding="utf-8",
+    )
+    (skill / "references" / "style.md").write_text("BULLET-STYLE\n", encoding="utf-8")
+    env = EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
+    provider = Scripts()
+    app, runtime = await boot(env, provider)
+    client = open_client(app)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        h = await served((app, runtime), user, provider)
+        run_id, _thread, frames = await h.run(
+            call_turn("skill_load", '{"slug": "point-form"}', call_id="c0"),
+            call_turn(
+                "skill_load",
+                '{"slug": "point-form", "resource": "references/style.md"}',
+                call_id="c1",
+            ),
+            call_turn("read_file", '{"path": "notes/a.txt"}', call_id="c2"),
+            ScriptedTurn.text("done"),
+        )
+        requests = provider.client.requests
+        assert len(requests) == 4, [r.summary() for r in requests]
+
+        def tool_contents(request: Any) -> list[str]:
+            return [m.content or "" for m in request.messages if m.role == "tool"]
+
+        system = requests[0].messages[0].content or ""
+        assert "- point-form: answer in bullets" in system, system[:400]
+        assert "use when: when the user asks for bullets" in system
+        assert "STEP-ONE" not in system  # the index is all the prompt carries
+        assert any(t.name == "skill_load" for t in requests[0].tools)
+
+        loaded = tool_contents(requests[1])
+        assert len(loaded) == 1
+        assert loaded[0].startswith("# skill: point-form")
+        assert "STEP-ONE: read the file." in loaded[0]
+        assert "<untrusted" not in loaded[0]
+        assert "- references/style.md (" in loaded[0]  # the listing came along
+
+        resource = tool_contents(requests[2])
+        assert len(resource) == 2
+        assert resource[1].startswith(
+            "# skill resource: point-form/references/style.md"
+        )
+        assert "BULLET-STYLE" in resource[1]
+        assert "<untrusted" not in resource[1]
+
+        after_task = tool_contents(requests[3])
+        assert len(after_task) == 3
+        assert after_task[2].startswith("<untrusted ")
+        assert 'source="read_file"' in after_task[2]
+
+        rows = await h.tool_rows(run_id)
+        assert [row.tool_name for row in rows] == [
+            "skill_load",
+            "skill_load",
+            "read_file",
+        ]
+        assert all(row.status == "completed" for row in rows), [
+            (row.tool_name, row.status) for row in rows
+        ]
+        # read_only ⇒ the engine answered, so nothing parked and no card was raised
+        assert all(row.permission_effect == "allow" for row in rows[:2]), [
+            (row.tool_name, row.permission_effect) for row in rows
+        ]
+        assert "interrupt.requested" not in frame_types(frames)
+    finally:
+        await close_live_streams()
+        await runtime.assembler.settle()
+        await runtime.events.close()
+        await runtime.clients.aclose()
+        await runtime.db.close()
+        await client.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -402,8 +515,9 @@ async def test_a_disabled_tool_is_classified_not_merely_failed(
 
     It needs its own config tree now, and the reason is worth stating: the shipped
     ``config/tools.yaml`` no longer disables any tool that has a handler (the four write-class
-    tools were enabled by 947defd, and the only names still off — ``skill_load``/``task``/
-    ``todo_write`` — are off because no build implements them, which the registry answers as
+    tools were enabled by 947defd, and the only names still off — ``task``/``todo_write``
+    (``skill_load`` joined the live set in T9.3) — are off because no build implements
+    them, which the registry answers as
     ``unimplemented_tool``/``unknown_tool``, a different code for a different fact). So this
     test copies the shipped tree and switches one implemented tool off. Asserting it against
     the reviewed config would have made a passing test depend on an operator's mood, and a

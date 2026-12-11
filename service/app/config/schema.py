@@ -499,14 +499,17 @@ class ToolCatalog(BaseModel):
     # the code for it exists: `ask_user` left this list in T8.3 and the plan-mode pair in
     # T8.4, which is that rule being exercised rather than described, and
     # `test_config_schema.py` is what proves it was never done ahead of a handler. Remaining:
-    # `todo_write` (M8), `skill_load` (T9.2), `task` (M10).
+    # `todo_write` (M8), `task` (M10).
     ask_user: ToolEntry = Field(default_factory=ToolEntry)
     # …and the plan-mode pair left with T8.4's handlers (``app/tools/builtin/plan.py``): the
-    # runtime switch needs an entry, not just a mode. Three names remain, for
-    # ``skill_load``/``task``/``todo_write``.
+    # runtime switch needs an entry, not just a mode.
     enter_plan_mode: ToolEntry = Field(default_factory=ToolEntry)
     exit_plan_mode: ToolEntry = Field(default_factory=ToolEntry)
-    skill_load: ToolEntry = Field(default_factory=_unimplemented_entry)
+    # ``skill_load`` left with T9.3's handler (``app/tools/builtin/skill.py``). It is
+    # only meaningful next to an index: the prompt section is rendered when the
+    # catalog for the request actually carries the name, so flipping this is what
+    # makes skills loadable rather than merely listed.
+    skill_load: ToolEntry = Field(default_factory=ToolEntry)
     task: ToolEntry = Field(default_factory=_unimplemented_entry)
     todo_write: ToolEntry = Field(default_factory=_unimplemented_entry)
 

@@ -46,8 +46,8 @@ tools:
   # —— 交互 / 元工具 ——
   # 这些名字在 schema 里有 enabled 位。T6.8 之前它们写着 true，于是 `config-check`
   # 干净、`/capabilities` 列出来、模型却调不到 ——三处各说一套。规则：**handler 落地的
-  # 同一个改动里**才把它们改回 true（ask_user 随 T8.3 开启、enter/exit_plan_mode 随 T8.4 开启；
-  # todo_write 随 M8 其余项、skill_load 随 T9.2、task 随 M10 —— 那三个仍是 false，因为还没实现），
+  # 同一个改动里**才把它们改回 true（ask_user 随 T8.3 开启、enter/exit_plan_mode 随 T8.4 开启、
+  # skill_load 随 T9.3 开启；todo_write 随 M8 其余项、task 随 M10 —— 那两个仍是 false，因为还没实现），
   # 那时"开启一个能力"才是一次成立的运维动作（docs/plan.md §9 T6.1 的预算与实现位）。
   ask_user:
     enabled: true
@@ -56,7 +56,12 @@ tools:
     # timeout_at 决定（缺省 1800s，`app/hitl/interrupts.py`）。在这里写 timeout_s 不会
     # 界住那次等待，registry 会为此报一条 warning。为什么不用外层的执行超时去套人：
     # 两个钟赛跑时，外层先到期会把 run 行留在 awaiting_input 直到下次开机回收。
-  skill_load: { enabled: false }
+  skill_load:
+    enabled: true
+    # 只读元工具（T9.3，`app/tools/builtin/skill.py`）：正文取自 run 出生那代的快照
+    # （`snapshot.skills`），附属文件才读盘且限在该技能目录内 ⇒ 不需要审批，也不受
+    # sandbox.network_mode 影响。关掉它等于关掉整个 skills 面：system prompt 里的索引段
+    # 会随 catalog 里没有这个名字而被丢弃（并留一条 note），而不是留下一个调不到的承诺。
   task: { enabled: false } # subagent 派生（M10）
   todo_write: { enabled: false }
   # plan 模式（T7.2 的地板）与这两个工具是一套东西：只有地板则 plan 会话不可出口。

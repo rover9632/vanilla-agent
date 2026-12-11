@@ -41,7 +41,6 @@ BIG_RAM = 128 * 1024**3
 #: rule in ``app/config/schema.py`` being enforced from the other side.
 _UNIMPLEMENTED_NAMES = frozenset(
     {
-        "skill_load",
         "task",
         "todo_write",
     }
@@ -772,10 +771,10 @@ def test_cli_dump_masks_secrets_and_lists_resources(tmp_path: Path) -> None:
     assert skill["body_bytes"] == len("body")
     assert skill["source"] == "config/skills/demo/SKILL.md"
     assert "body" not in skill
-    # The default catalog is not "nothing off" any more (T6.8): the five names with no
+    # The default catalog is not "nothing off" any more (T6.8): the names with no
     # handler in any build are disabled *by default*, so a tree that never mentions
-    # tools.yaml reports the truth — eleven live tools (T8.3 added ask_user), five
-    # waiting for their milestone.
+    # tools.yaml reports the truth — twelve live tools (T8.3 added ask_user, T9.3
+    # skill_load), two waiting for their milestone.
     assert set(report["tools"]["disabled"]) == _UNIMPLEMENTED_NAMES
     assert "read_file" not in report["tools"]["disabled"]
     assert report["version"] == 1

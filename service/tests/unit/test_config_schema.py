@@ -1003,7 +1003,7 @@ def test_default_disabled_names_are_exactly_the_unimplemented_ones() -> None:
     * a name enabled by default with no handler is the bug this rule exists to prevent:
       ``config-check`` clean, ``GET /capabilities`` promising, the model unable to call.
 
-    The flip when M8/T9.2/M10 land is a one-line change *in the same commit as the
+    The flip when M8/M10 land is a one-line change *in the same commit as the
     handler*, which is the point: the capability cannot turn itself on before it exists,
     and it cannot sit implemented-but-hidden either.
     """
@@ -1018,7 +1018,8 @@ def test_default_disabled_names_are_exactly_the_unimplemented_ones() -> None:
     }
     assert disabled_default == set(BUILTIN_TOOL_NAMES) - implemented
     assert implemented.isdisjoint(disabled_default)
-    # Three, not five: `ask_user` left this set in T8.3 and the plan-mode pair in T8.4, each
-    # in the same change that gave it a handler — the rule above being exercised rather than
-    # described. What remains is exactly M8's todo_write plus T9.2/M10.
-    assert len(disabled_default) == 3, "M8–M10's remaining set, no more and no fewer"
+    # Two, not five: `ask_user` left this set in T8.3, the plan-mode pair in T8.4 and
+    # `skill_load` in T9.3 — each in the same change that gave it a handler, which is
+    # the rule above being exercised rather than described. What remains is exactly
+    # M8's todo_write plus M10's task.
+    assert len(disabled_default) == 2, "M8/M10's remaining set, no more and no fewer"

@@ -80,8 +80,11 @@ EXPECTED_ENABLED = {
     "http_fetch",
     "enter_plan_mode",
     "exit_plan_mode",
+    # T9.3: the handler and the enabled bit landed in the same change, which is the
+    # rule ``test_config_schema.py`` guards from the other side.
+    "skill_load",
 }
-EXPECTED_DISABLED = {"skill_load", "task", "todo_write"}
+EXPECTED_DISABLED = {"task", "todo_write"}
 
 
 def _frontmatter(path: Path) -> dict:

@@ -30,6 +30,7 @@ from app.tools.builtin.net import NET_TOOL_SPECS
 from app.tools.builtin.plan import PLAN_TOOL_SPECS
 from app.tools.builtin.search import SEARCH_TOOL_SPECS
 from app.tools.builtin.shell import SHELL_TOOL_SPECS
+from app.tools.builtin.skill import SKILL_TOOL_SPECS
 
 __all__ = [
     "ASK_TOOL_SPECS",
@@ -39,6 +40,7 @@ __all__ = [
     "PLAN_TOOL_SPECS",
     "SEARCH_TOOL_SPECS",
     "SHELL_TOOL_SPECS",
+    "SKILL_TOOL_SPECS",
 ]
 
 #: Every builtin tool this build can serve, for the assembly that builds a registry
@@ -50,7 +52,9 @@ __all__ = [
 #: (ADR-006) and needs nothing but a directory, ``search``/``shell`` run inside the
 #: container and answer with a refusal when no sandbox was wired, ``net`` reaches out of
 #: the machine from the service process under its own allowlist/SSRF rules
-#: (docs/sandbox.md §7), and ``ask`` reaches neither the workspace nor the network — it
+#: (docs/sandbox.md §7), ``skill`` reads the configuration the run was born with
+#: (T9.3: the body from the snapshot, companion files from the host under that skill's
+#: own directory), and ``ask`` reaches neither the workspace nor the network — it
 #: reaches a person, through the HITL channel on ``ctx.questions`` and on the human's
 #: clock rather than the run's (T8.3). ``plan`` reaches the same person for a different
 #: effect: not an answer into this call's history, but a change to which rules the *next*
@@ -62,4 +66,5 @@ BUILTIN_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     *NET_TOOL_SPECS,
     *ASK_TOOL_SPECS,
     *PLAN_TOOL_SPECS,
+    *SKILL_TOOL_SPECS,
 )

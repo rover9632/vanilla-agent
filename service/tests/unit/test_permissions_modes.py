@@ -62,6 +62,11 @@ SHAPES: tuple[tuple[str, str, bool, bool, str | None], ...] = (
     # an ``ask`` on top of ``exit_plan_mode`` would be one decision interrupted twice.
     ("enter_plan_mode", "meta", True, False, None),
     ("exit_plan_mode", "meta", True, False, None),
+    # T9.3: loading a skill moves nothing — the body is already in the snapshot the run
+    # was born with, and companion reads are confined to that skill's own directory.
+    # ``read_only`` is what makes it legal from inside plan mode too (planning with a
+    # skill's procedure in view is the point of planning).
+    ("skill_load", "read", True, False, "pdf-notes"),
 )
 
 ALLOW_POLICY = PermissionsPolicy(disallow_bypass=False)
@@ -107,6 +112,7 @@ def rule(effect: str, pattern: str, note: str | None = None) -> PermissionRule:
 _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
     PermissionMode.DEFAULT: {
         "read_file": ("allow", "attribute-default"),
+        "skill_load": ("allow", "attribute-default"),
         "list_dir": ("allow", "attribute-default"),
         "glob": ("allow", "attribute-default"),
         "grep": ("allow", "attribute-default"),
@@ -126,6 +132,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
     },
     PermissionMode.PLAN: {
         "read_file": ("allow", "attribute-default"),
+        "skill_load": ("allow", "attribute-default"),
         "list_dir": ("allow", "attribute-default"),
         "glob": ("allow", "attribute-default"),
         "grep": ("allow", "attribute-default"),
@@ -151,6 +158,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
     },
     PermissionMode.ACCEPT_EDITS: {
         "read_file": ("allow", "attribute-default"),
+        "skill_load": ("allow", "attribute-default"),
         "list_dir": ("allow", "attribute-default"),
         "glob": ("allow", "attribute-default"),
         "grep": ("allow", "attribute-default"),
@@ -166,6 +174,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
     },
     PermissionMode.BYPASS: {
         "read_file": ("allow", "bypass"),
+        "skill_load": ("allow", "bypass"),
         "list_dir": ("allow", "bypass"),
         "glob": ("allow", "bypass"),
         "grep": ("allow", "bypass"),

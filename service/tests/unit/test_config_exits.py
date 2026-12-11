@@ -262,8 +262,9 @@ def test_capability_tools_are_a_subset_of_the_catalog_names() -> None:
 
 _NOT_YET_IMPLEMENTED = frozenset(
     {
-        "skill_load",  # T9.2's SkillIndex
         "task",  # M10's subagents
+        # M8's later item; `skill_load` left this set in T9.3 with its handler, which is
+        # the "enabled flips in the same change as the code" rule being exercised.
         "todo_write",
     }
 )
