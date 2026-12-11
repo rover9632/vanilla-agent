@@ -7,11 +7,16 @@ turns a snapshot + a mode + a call into a ``PermissionResult`` and then a
 reads, the ``file:line`` label T7.3's loader marks produce, the raises that
 must propagate into the dispatcher's fail-closed branch, and the isolation
 claim (no identity in, so none can leak).
+
+Since T9.4 it also owns the other half of that isolation claim: a skill's
+``allowed_tools`` declaration is not an input to authorization, so widening one
+changes no decision.
 """
 
 from __future__ import annotations
 
 import ast
+import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +33,7 @@ from app.config.schema import (
     PermissionsConfig,
     PluginsConfig,
     Settings,
+    SkillFrontmatter,
     ToolConfig,
 )
 from app.config.snapshot import ConfigSnapshot
@@ -36,6 +42,8 @@ from app.core.principal import Principal
 from app.permissions.engine import PermissionEngine, project
 from app.permissions.modes import ModePolicyError
 from app.permissions.types import PermissionResult
+from app.skills.frontmatter import SkillDoc
+from app.skills.index import OPERATOR_ORIGIN, SkillEntry, SkillIndex
 from app.tools.base import ToolKind, ToolSpec
 from app.tools.dispatcher import GateDecision, PermissionAsk
 
@@ -44,6 +52,29 @@ ENGINE_PATH = Path(__file__).resolve().parents[2] / "app/permissions/engine.py"
 
 class _Args(BaseModel):
     path: str | None = None
+
+
+def skill_index(allowed_tools: list[str] | None) -> Any:
+    """A one-skill index whose frontmatter declares ``allowed_tools`` (T9.4).
+
+    Built by hand rather than by scanning a tree because the facts a skill carries are
+    exactly the ones this test needs to vary; the paths exist only to satisfy
+    :class:`~app.skills.frontmatter.SkillDoc`'s shape, and the engine's inability to
+    reach them is the claim under test.
+    """
+    frontmatter = SkillFrontmatter(
+        name="worker", description="a fixture skill", allowed_tools=allowed_tools
+    )
+    doc = SkillDoc(
+        slug="worker",
+        source="config/skills/worker/SKILL.md",
+        directory=Path("config/skills/worker"),
+        root=Path("config/skills"),
+        frontmatter=frontmatter,
+        body="step one\n",
+        content_sha256="0" * 64,
+    )
+    return SkillIndex(entries=(SkillEntry(doc=doc, origin=OPERATOR_ORIGIN),))
 
 
 def snapshot(
@@ -645,10 +676,57 @@ def test_project_covers_the_whole_effect_vocabulary() -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# T9.4: a skill declaration is not an input to authorization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        None,  # inherit
+        [],  # "asks for nothing"
+        ["read_file"],  # narrower than the run
+        ["bash", "write_file", "delete_file"],  # WIDER than the run — the attack shape
+        ["task"],  # enabled: false in the default catalog
+        ["no_such_tool"],  # nonsense the boot path now refuses (§8.5)
+    ],
+)
+async def test_a_skill_declaration_moves_no_permission_decision(
+    declaration: list[str] | None,
+) -> None:
+    """The behavioural half of "不允许声明式绕过权限引擎" (§8.5, T9.4).
+
+    ``allowed_tools`` is a sentence in the prompt (``skill_load`` renders it as "it asks
+    for these tools", and the wording is deliberate); the engine is the only authorizer.
+    Feeding it a skill that claims write access must change nothing at all — not the
+    effect, not the reason, not which rule answered — because a declaration that could
+    widen a permission would be a config file granting permission, which is the one thing
+    §8.5 forbids. The static twin of this case lives in ``test_skills_index.py`` (no
+    import, no ``.skills`` read, no ``allowed_tools`` string anywhere in
+    :mod:`app.permissions`); this one survives someone wiring the field through a dict.
+    """
+    plain = snapshot(rules=[{"effect": "ask", "pattern": "bash"}], lines=[3])
+    declared = dataclasses.replace(plain, skills=skill_index(declaration))
+
+    for mode in (PermissionMode.DEFAULT, PermissionMode.PLAN):
+        quiet = PermissionEngine(snapshot=plain, mode=mode)
+        loud = PermissionEngine(snapshot=declared, mode=mode)
+        for tool, args in (
+            (READER, {"path": "a.txt"}),
+            (BASH, {"path": "rm -rf /"}),
+            (WRITER, {"path": "out.txt"}),
+        ):
+            first = quiet.evaluate(ctx(), tool, args)
+            second = loud.evaluate(ctx(), tool, args)
+            assert first == second, (mode.value, tool.name, declaration)
+
+
 def test_engine_does_not_reach_into_the_loop_or_api_layers() -> None:
     """engine.py implements a seam defined by app.tools — importing upward
     (app.agent/app.api/app.db) would let the gate start summoning the world it
-    is supposed to answer with data only."""
+    is supposed to answer with data only. ``app.skills`` is in that list for the
+    reason T9.4 states: the authorizer must not be able to read a declaration."""
     tree = ast.parse(ENGINE_PATH.read_text(encoding="utf-8"))
     imported: set[str] = set()
     for node in ast.walk(tree):
@@ -659,6 +737,6 @@ def test_engine_does_not_reach_into_the_loop_or_api_layers() -> None:
     offenders = {
         m
         for m in imported
-        if m.startswith(("app.agent", "app.api", "app.db", "app.sandbox"))
+        if m.startswith(("app.agent", "app.api", "app.db", "app.sandbox", "app.skills"))
     }
     assert not offenders, f"engine reached upward: {offenders}"

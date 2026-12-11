@@ -155,6 +155,14 @@ def test_unset_reference_gets_placeholder_and_warning(tmp_path: Path) -> None:
 
 
 def test_skill_referencing_disabled_tool_is_error(tmp_path: Path) -> None:
+    """T9.4 moved this judgement onto the boot path, and the audit followed it rather
+    than duplicating it: the finding now arrives through the pipeline's refusal, which
+    is why the tree also gets the "deeper audits skipped" warning it used to not need.
+
+    Same message, same source, same path as before the move — what an operator reads did
+    not change, only who produced it (``app.config.refs`` via
+    :meth:`app.config.snapshot.ConfigSnapshot.validate`).
+    """
     tree = build_tree(
         tmp_path,
         {
@@ -173,6 +181,40 @@ tools:
     assert len(errs(issues)) == 1
     assert "disables" in errs(issues)[0].message
     assert errs(issues)[0].source.endswith("SKILL.md")
+    assert errs(issues)[0].path == "allowed_tools"
+    # One author: the reference stage did not ALSO report it. Without the dedupe in
+    # run_config_check this is where a doubled line would show up.
+    assert sum("config/tools.yaml disables" in i.message for i in issues) == 1
+    assert any("refused assembly" in i.message for i in issues if i.level == "warning")
+
+
+def test_a_skill_denied_by_the_rules_reaches_the_audit_as_a_warning(
+    tmp_path: Path,
+) -> None:
+    """The warning-shaped half of T9.4 rides into the report through
+    ``snapshot.issues`` — proof that assembly carries cross-file warnings instead of
+    computing them into a discarded local.
+    """
+    tree = build_tree(
+        tmp_path,
+        {
+            "permissions.yaml": """
+rules:
+  - effect: deny
+    pattern: grep
+""",
+        },
+    )
+    write_resource(
+        tree,
+        "config/skills/hunter/SKILL.md",
+        skill_body("hunter", allowed="[grep]"),
+    )
+    issues = check(tree)
+    hits = [i for i in issues if i.path == "allowed_tools"]
+    assert len(hits) == 1
+    assert hits[0].level == "warning"
+    assert not errs(issues)  # the tree still boots
 
 
 def test_skill_referencing_unknown_tool_is_error(tmp_path: Path) -> None:
@@ -724,6 +766,33 @@ def test_cli_check_exit_codes(tmp_path: Path) -> None:
     assert broken.returncode == 1  # plan column: 非零退出
     assert "[ERROR" in broken.stdout
     assert "config-check: 1 error(s)" in broken.stdout
+
+
+def test_cli_check_refuses_a_skill_naming_a_tool_the_roster_disables(
+    tmp_path: Path,
+) -> None:
+    """T9.4's verification column, verbatim: "故意引用被 ``tools.yaml`` 关掉的工具 →
+    config-check 非零退出".
+
+    The distinction from the case above is the point: ``no_such_tool`` never existed,
+    while ``write_file`` is a real tool this deployment turned off — a claim about
+    capabilities, not a typo. Since T9.4 both also refuse the BOOT, and this subprocess
+    run is the operator's copy of that answer (`write_file` is enabled by the schema
+    default here, so the tree has to disable it explicitly).
+    """
+    tree = build_tree(
+        tmp_path,
+        {"tools.yaml": "tools:\n  write_file: {enabled: false}\n"},
+    )
+    write_resource(
+        tree,
+        "config/skills/writer/SKILL.md",
+        skill_body("writer", allowed="[write_file]"),
+    )
+    result = _run_cli(tree, "check")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "config/tools.yaml disables" in result.stdout
+    assert "config-check: 1 error(s)" in result.stdout
 
 
 def test_cli_check_listens_to_env_listen_addr(tmp_path: Path) -> None:

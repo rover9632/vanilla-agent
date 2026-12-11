@@ -30,9 +30,12 @@ stating:
   duplicated here: :attr:`SkillDoc.source` already carries the §4 display path.
 
 Not here: **what a skill may reference**. ``allowed_tools`` membership and
-``model ∈ allowed_models`` need the rest of the snapshot (T9.4 moves that check
-onto the boot path), and the prompt-shaped index section is T9.3's — this object
-only answers "which skills exist, with what bytes".
+``model ∈ allowed_models`` are facts about the whole generation, not about this field,
+so they are :mod:`app.config.refs`' business, run by
+:meth:`app.config.snapshot.ConfigSnapshot.validate` on the boot path (T9.4) — an index
+that also judged them would be a second author of "is this skill runnable here", with a
+different answer available to whoever forgot to call the validator. The prompt-shaped
+index section is T9.3's; this object only answers "which skills exist, with what bytes".
 """
 
 from __future__ import annotations

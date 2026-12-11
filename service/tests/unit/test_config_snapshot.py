@@ -14,6 +14,11 @@ Plus the §4 contract details: ``load_config`` refuses with the full
 diagnosis, ``validate()`` collects the two cross-file mode conflicts without
 raising, ``sources`` sha256 rides into the snapshot, ``loaded_at`` comes from
 the injectable clock, and everything is deep-immutable.
+
+Since T9.4 ``validate()`` also owns skill reference integrity, so this file is where
+"a skill describes a capability this generation does not have" gets pinned: both doors
+(boot and reload), the warning-shaped disagreement with ``permissions.yaml``, and the
+fact that a candidate which skipped assembly meets the same rule.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import hashlib
+from collections.abc import Sequence
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +35,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config.issue import ConfigIssue as SharedConfigIssue
+from app.config.merge import Origin
 from app.config.schema import (
     HookConfig,
     MCPConfig,
@@ -49,6 +56,7 @@ from app.config.snapshot import (
     load_config,
 )
 from app.core.clock import FakeClock
+from app.skills.index import scan_skill_index
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "configs"
 
@@ -392,6 +400,367 @@ async def test_load_config_carries_no_skill_index_when_there_are_none(
     repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
     snap = await load_config(repo_root=repo, environ={})
     assert len(snap.skills) == 0 and snap.skills.entries == ()
+
+
+# ---------------------------------------------------------------------------
+# T9.4 — skill reference integrity moved onto the boot path (`app.config.refs`)
+# ---------------------------------------------------------------------------
+
+
+def write_skill(repo: Path, slug: str, frontmatter: str) -> Path:
+    """One ``config/skills/<slug>/SKILL.md`` whose frontmatter is ``slug`` + ``frontmatter``."""
+    directory = repo / "config" / "skills" / slug
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "SKILL.md"
+    path.write_text(
+        f"---\nname: {slug}\ndescription: d\n{frontmatter}\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+async def test_a_skill_naming_a_disabled_tool_refuses_the_boot(tmp_path: Path) -> None:
+    """§8.5's "必须通过 snapshot 校验", read literally: the generation does not exist.
+
+    Before T9.4 this same judgement ran only inside ``config-check``, so a tree could
+    boot with a skill whose own header line promises a tool the operator switched off —
+    the model would read the promise, call it, and be refused by the engine. Refusing
+    the boot is the honest version of the same fact.
+
+    The wording, ``source`` and ``path`` are the ones the audit already used (T9.2's
+    handover note: move the door, not the diagnosis).
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  bash: {enabled: false}\n",
+        },
+    )
+    write_skill(repo, "runner", "allowed_tools: [read_file, bash]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+
+    errors = [i for i in raised.value.issues if i.level == "error"]
+    assert len(errors) == 1  # read_file is a legal narrowing; only bash is not
+    (hit,) = errors
+    assert "config/tools.yaml disables" in hit.message
+    assert hit.source == "config/skills/runner/SKILL.md"
+    assert hit.path == "allowed_tools"
+
+
+async def test_a_malformed_mcp_reference_refuses_the_boot(tmp_path: Path) -> None:
+    """The third way a skill can name nothing: ``mcp__…``-shaped text that is not
+    ``mcp__<server>__<tool>``. Same door, same file, and the message says which spelling
+    was expected — an operator guessing at the grammar must not be sent to edit
+    ``mcp.yaml``.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    write_skill(repo, "mcpfan", "allowed_tools: [mcp__broken, fs__tool__extra__more]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    errors = [i for i in raised.value.issues if i.level == "error"]
+    assert len(errors) == 2
+    assert {i.path for i in errors} == {"allowed_tools"}
+    assert all("malformed MCP tool reference" in i.message for i in errors)
+
+
+async def test_a_skill_model_outside_the_allowlist_refuses_the_boot(
+    tmp_path: Path,
+) -> None:
+    """The other field of the same loop goes through the same door: one frontmatter,
+    one severity. Splitting the two would leave two answers to "is this skill runnable
+    here", and operators read the roster documents, not our module boundaries.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body("vanilla-mini")
+            + "  allowed_models: [vanilla-mini]\n"
+        },
+    )
+    write_skill(repo, "planner", "allowed_tools: [read_file]\nmodel: ghost-model")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    hits = [i for i in raised.value.issues if i.path == "model"]
+    assert len(hits) == 1
+    assert hits[0].level == "error"
+    assert "ghost-model" in hits[0].message
+    assert hits[0].source == "config/skills/planner/SKILL.md"
+
+
+async def test_a_narrowing_declaration_boots_clean(tmp_path: Path) -> None:
+    """The half the rule exists to ALLOW: narrowing is legal, so it must not complain.
+
+    Two skills, one naming a subset of the enabled set and one naming nothing
+    (``allowed_tools`` absent = inherit). Neither is a finding at any level — the
+    difference between a guard rail and a tax.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    write_skill(repo, "narrow", "allowed_tools: [read_file, glob]")
+    write_skill(repo, "plain", 'version: "2"')  # no allowed_tools at all = inherit
+
+    snap = await load_config(repo_root=repo, environ={})
+    assert snap.skills.slugs == ("narrow", "plain")
+    # Nothing at all about the declarations. (The tree has no tools.yaml, so the roster
+    # documents each contribute their own "file absent" warnings — unrelated, and the
+    # reason the assertion is by `path` rather than by emptiness.)
+    assert [i for i in snap.issues if i.path in ("allowed_tools", "model")] == []
+    assert not any(i.level == "error" for i in snap.issues)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "ref", "warns"),
+    [
+        ("glob", "glob", True),  # exact name: the whole tool is blocked
+        ("bash(rm -rf *)", "bash", False),  # one command blocked, not the tool
+        ("glob", "bash", False),  # a deny somewhere else says nothing about this one
+        ("mcp__*", "glob", False),  # a namespace wildcard is not this builtin
+        ("mcp__fs__*", "glob", False),  # a server's own wildcard deny is not a builtin
+    ],
+)
+async def test_a_blanket_denied_declaration_warns_without_refusing(
+    tmp_path: Path, pattern: str, ref: str, warns: bool
+) -> None:
+    """The skill↔permissions half of T9.4, and the answer to "who says the last word".
+
+    The rules do. A declaration the deployment has blocked outright is a skill that
+    cannot be followed as written — worth one warning line, because two reviewed files
+    are disagreeing and either of them may be the one the operator meant. It is NOT an
+    error: the declaration authorizes nothing, so nothing illegal can happen; the run
+    simply hits a denial the engine would have given anyway.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "permissions.yaml": f'rules:\n  - effect: deny\n    pattern: "{pattern}"\n',
+        },
+    )
+    write_skill(repo, "worker", f"allowed_tools: [{ref}]")
+
+    snap = await load_config(repo_root=repo, environ={})  # assembles either way
+    hits = [i for i in snap.issues if i.path == "allowed_tools"]
+    if not warns:
+        assert hits == []
+        return
+    assert len(hits) == 1
+    (hit,) = hits
+    assert hit.level == "warning"
+    assert hit.source == "config/skills/worker/SKILL.md"
+    assert f"{pattern!r}" in hit.message
+    assert "never a grant" in hit.message
+
+
+async def test_a_reference_can_break_a_reload_and_is_fixed_forward(
+    tmp_path: Path,
+) -> None:
+    """The failure shape an operator actually meets: they enabled a tool for the
+    runtime and later switched it off, or edited a skill past the roster.
+
+    The live generation keeps serving the skill it was assembled with (so a running
+    service does not lose a procedure mid-conversation because of an unrelated edit),
+    the rejected candidate burns no version, and fixing either file is the whole
+    recovery.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  write_file: {enabled: false}\n",
+        },
+    )
+    path = write_skill(repo, "summarize", "allowed_tools: [read_file]")
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    original = store.current
+
+    path.write_text(
+        "---\nname: summarize\ndescription: d\nallowed_tools: [write_file]\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert not report.ok
+    assert report.version is None and report.previous_version == 1
+    assert any("config/tools.yaml disables" in i.message for i in report.issues)
+    # the running service still has the generation it booted with…
+    assert store.current is original
+    held = original.skills.get("summarize")
+    assert held is not None
+    assert held.doc.frontmatter.allowed_tools == ["read_file"]
+
+    # …and relaxing the roster (the other file that can be wrong) is enough.
+    (repo / "config" / "tools.yaml").write_text(
+        "tools:\n  write_file: {enabled: true}\n", encoding="utf-8"
+    )
+    again = await store.reload(repo_root=repo, environ={})
+    assert again.ok and again.version == 2
+
+
+async def test_a_wildcard_deny_warns_about_a_declared_mcp_tool(tmp_path: Path) -> None:
+    """The one legal wildcard (``mcp__<server>__*``) is a blanket deny for that server,
+    so a skill naming one of its tools is describing a call that always dies.
+
+    Checked against the MERGED rule list, which is what makes a plugin's deny count
+    here exactly like the operator's — §4's union, not a per-file view.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "mcp.yaml": """servers:
+  - {name: fs, transport: stdio, command: fs-server}
+""",
+            "permissions.yaml": 'rules:\n  - effect: deny\n    pattern: "mcp__fs__*"\n',
+        },
+    )
+    write_skill(repo, "fetcher", "allowed_tools: [mcp__fs__read]")
+
+    snap = await load_config(repo_root=repo, environ={})
+    hits = [i for i in snap.issues if i.path == "allowed_tools"]
+    assert len(hits) == 1 and hits[0].level == "warning"
+    assert "mcp__fs__read" in hits[0].message
+
+
+async def test_a_rule_that_does_not_parse_cannot_crash_validation(
+    tmp_path: Path,
+) -> None:
+    """The one belt in :func:`app.config.refs._blanket_deny_patterns`, paid off.
+
+    A snapshot loaded through the schema can never hold an unparsable pattern (T7.1
+    refuses the document), so this shape only arrives with a candidate built by hand —
+    which is exactly what T12.5's plugin registrar will do. The claim is narrow and
+    worth pinning: an unreadable rule is SKIPPED. It must not crash validation (a
+    finding about a declaration cannot be the reason validation raises), and it must not
+    quietly match everything either — ``*`` would deny every tool if it parsed.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    write_skill(repo, "worker", "allowed_tools: [glob]")
+    snap = await load_config(repo_root=repo, environ={})
+    assert [i for i in snap.issues if i.path == "allowed_tools"] == []
+
+    candidate = dataclasses.replace(
+        snap,
+        permissions=snap.permissions.model_copy(
+            update={
+                "rules": (
+                    *snap.permissions.rules,
+                    PermissionRule.model_construct(
+                        effect=PermissionEffect.DENY, pattern="*", note=None
+                    ),
+                )
+            }
+        ),
+        rule_origins=(*snap.rule_origins, Origin("config/permissions.yaml", 0, None)),
+    )
+    problems = candidate.validate()
+    assert [i for i in problems if i.path == "allowed_tools"] == []
+    assert not any(i.level == "error" for i in problems)
+
+
+async def test_a_plugin_skill_is_judged_by_the_same_rule(tmp_path: Path) -> None:
+    """The availability question T9.4 had to answer: a third-party ``SKILL.md`` can now
+    refuse this service's boot.
+
+    Chosen deliberately over "warn and drop the skill": dropping it silently shrinks
+    the capability surface (§4's "absent must not be silently different from empty"),
+    and the exit is a reviewed file change either way — ``plugins.yaml``'s ``enabled``,
+    which is exactly what ADR-011 made an operator's lever for. The finding still
+    points at the plugin's own file, so the operator sees whose text it is.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "plugins.yaml": "plugins:\n  - {name: pdf, path: config/plugins/pdf}\n",
+        },
+    )
+    vendor = repo / "config" / "plugins" / "pdf"
+    (vendor / "skills" / "pdf-notes").mkdir(parents=True)
+    (vendor / "skills" / "pdf-notes" / "SKILL.md").write_text(
+        "---\nname: pdf-notes\ndescription: d\nallowed_tools: [task]\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    write_skill(repo, "mine", "allowed_tools: [read_file]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    errors = [i for i in raised.value.issues if i.level == "error"]
+    assert len(errors) == 1  # the operator's own skill is fine and says nothing
+    (hit,) = errors
+    assert hit.source == "config/plugins/pdf/skills/pdf-notes/SKILL.md"
+    # `task` is enabled: false in the default catalog (no handler in this build), so
+    # the same message that covers a roster-off tool covers a never-on one.
+    assert "config/tools.yaml disables" in hit.message
+
+
+async def test_swap_revalidates_a_candidate_that_skipped_assembly(
+    tmp_path: Path,
+) -> None:
+    """One author, both doors: :meth:`ConfigSnapshot.validate` is what refuses, so a
+    candidate assembled by hand (the seam T12.5's plugin registrar will use) meets the
+    same rule as a file on disk."""
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  bash: {enabled: false}\n",
+        },
+    )
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    original = store.current
+
+    other = tmp_path / "vendor"
+    write_skill(other, "loose", "allowed_tools: [bash]")
+    index, scan_issues = scan_skill_index(
+        config_dir=other / "config",
+        repo_root=other,
+        plugins=PluginsConfig(),
+    )
+    assert scan_issues == []
+    candidate = dataclasses.replace(original, version=2, skills=index)
+
+    report = store.swap(candidate)
+    assert not report.ok
+    assert store.current is original
+    assert any(
+        i.level == "error" and "config/tools.yaml disables" in i.message
+        for i in report.issues
+    )
+
+
+async def test_a_reload_report_states_each_warning_once(tmp_path: Path) -> None:
+    """T9.4 made assembly put ``validate``'s warnings INTO ``snapshot.issues``, and
+    ``swap`` re-runs ``validate`` on every candidate — so the same line is now available
+    twice, and a reload report an operator reads would say it twice.
+
+    Deduplication moved to :mod:`app.config.issue` for exactly this reason (the store
+    cannot import the audit module that used to own it).
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "permissions.yaml": 'rules:\n  - effect: deny\n    pattern: "glob"\n',
+        },
+    )
+    write_skill(repo, "worker", "allowed_tools: [glob]")
+
+    def denials(issues: Sequence[ConfigIssue]) -> list[str]:
+        return [i.message for i in issues if i.path == "allowed_tools"]
+
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    assert len(denials(store.current.issues)) == 1
+
+    (repo / "config" / "settings.yaml").write_text(
+        settings_body("other-model"), encoding="utf-8"
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert report.ok
+    assert len(denials(report.issues)) == 1, denials(report.issues)
+    assert "never a grant" in denials(report.issues)[0]
 
 
 async def test_failed_reload_keeps_old_and_consumes_no_version(tmp_path: Path) -> None:

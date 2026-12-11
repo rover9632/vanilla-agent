@@ -17,9 +17,12 @@ adds the checks that are CHECK-time policy rather than boot-time schema
   skill resources parse through :mod:`app.skills.frontmatter` (T9.1: the strict
   T1.1 model, the slug identity rules, the two size bounds, one slug one
   document) and agents through that module's fence reader; skill
-  ``allowed_tools`` must reference ENABLED builtin tools or registered MCP
-  servers (§3's "skill 引用了被关掉的
-  工具" CI example — narrowing, never widening); agent tool/model/
+  ``allowed_tools``/``model`` membership against the ENABLED tool set and
+  ``provider.allowed_models`` (§3's "skill 引用了被关掉的
+  工具" CI example — narrowing, never widening) is judged on the BOOT path by
+  :mod:`app.config.refs` inside :meth:`ConfigSnapshot.validate` since T9.4, so this
+  audit reports those findings through the pipeline's refusal rather than re-deriving
+  them; agent tool/model/
   permission_mode inside the allowed sets (T10.1's rules, at check time);
   permission-rule patterns name known tools/servers on their literal
   segments; plugin directories exist (manifest depth stays T12.4);
@@ -66,7 +69,7 @@ from typing import Any, Final
 
 import yaml
 
-from app.config.issue import ConfigIssue
+from app.config.issue import ConfigIssue, dedupe
 from app.config.loader import (
     CONFIG_FILES,
     LOCAL_SUFFIX,
@@ -77,13 +80,16 @@ from app.config.loader import (
     resolve_repo_relative,
     validate_model,
 )
+from app.config.refs import (
+    check_tool_reference,
+    enabled_tool_names,
+    mcp_server_state,
+)
 from app.config.schema import (
-    BUILTIN_TOOL_NAMES,
     AgentFrontmatter,
     HookKind,
     PermissionEffect,
     SandboxConfig,
-    ToolCatalog,
 )
 from app.config.snapshot import ConfigLoadError, ConfigSnapshot, assemble_snapshot
 from app.config.trust import check_config_trust
@@ -188,19 +194,6 @@ def _is_loopback_host(host: str) -> bool:
     return host in _LOOPBACK_HOSTS or host.startswith(_LOOPBACK_PREFIX)
 
 
-def dedupe(issues: Sequence[ConfigIssue]) -> list[ConfigIssue]:
-    """Stable-order uniqueness (stage lists overlap once warnings flow
-    through ``snapshot.issues`` as well)."""
-    seen: set[tuple[str, str, str, str]] = set()
-    out: list[ConfigIssue] = []
-    for issue in issues:
-        key = (issue.level, issue.source, issue.path, issue.message)
-        if key not in seen:
-            seen.add(key)
-            out.append(issue)
-    return out
-
-
 # ---------------------------------------------------------------------------
 # Agent scanning (shared with `python -m app.config dump`). Skills are a
 # snapshot field since T9.2 — see `app.skills.index` — so nothing here walks
@@ -272,123 +265,38 @@ def scan_agents(
 # ---------------------------------------------------------------------------
 
 
-def _check_tool_reference(
-    ref: str,
-    *,
-    where: str,
-    path: str,
-    enabled: set[str],
-    servers: Mapping[str, bool],
-    must_be_enabled: bool,
-    issues: list[ConfigIssue],
-) -> None:
-    if "__" in ref:
-        parts = ref.split("__")
-        server = parts[1] if parts[0] == "mcp" and len(parts) >= 3 else None
-        if server is None:
-            issues.append(
-                ConfigIssue.error(
-                    where,
-                    path,
-                    f"malformed MCP tool reference {ref!r} "
-                    "(expected mcp__<server>__<tool>)",
-                )
-            )
-        elif server == "*":
-            if not servers:
-                issues.append(
-                    ConfigIssue.error(
-                        where,
-                        path,
-                        f"{ref!r} opens the MCP namespace but no server is "
-                        "registered (config/mcp.yaml)",
-                    )
-                )
-        elif server not in servers:
-            issues.append(
-                ConfigIssue.error(
-                    where,
-                    path,
-                    f"{ref!r} references MCP server {server!r} that "
-                    "config/mcp.yaml does not register",
-                )
-            )
-        elif must_be_enabled and not servers[server]:
-            issues.append(
-                ConfigIssue.warning(
-                    where,
-                    path,
-                    f"{ref!r} references MCP server {server!r} that is disabled "
-                    "— the tool cannot exist at runtime",
-                )
-            )
-        return
-    if ref not in BUILTIN_TOOL_NAMES:
-        issues.append(
-            ConfigIssue.error(
-                where,
-                path,
-                f"{ref!r} is neither a builtin tool nor mcp-namespaced — "
-                "unknown tool reference (plugin-contributed tools land with "
-                "T12.5 and will extend this namespace)",
-            )
-        )
-    elif must_be_enabled and ref not in enabled:
-        issues.append(
-            ConfigIssue.error(
-                where,
-                path,
-                f"{ref!r} references a tool that config/tools.yaml disables — "
-                "skills may narrow the surface, never widen it (§3 CI example, "
-                "T9.4)",
-            )
-        )
-
-
 def _reference_issues(
     snapshot: ConfigSnapshot, *, config_dir: Path, repo_root: Path
 ) -> list[ConfigIssue]:
-    issues: list[ConfigIssue] = []
-    catalog: ToolCatalog = snapshot.tools.tools
-    enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(catalog, n).enabled}
-    servers = {s.name: s.enabled for s in snapshot.mcp.servers}
+    """Check-time reference integrity: the names the not-yet-assembled things use.
 
-    # Skills are read from the snapshot since T9.2 — the same tuple the service
-    # booted with, and the reason this audit can report "your skill references a
-    # tool you disabled" about a deployment that is actually running that skill.
-    # Re-walking config/skills here would be a second, possibly different answer.
-    allowed_models = snapshot.settings.provider.effective_allowed_models
-    for entry in snapshot.skills:
-        skill = entry.doc.frontmatter
-        source = entry.doc.source
-        for ref in skill.allowed_tools or ():
-            _check_tool_reference(
-                ref,
-                where=source,
-                path="allowed_tools",
-                enabled=enabled,
-                servers=servers,
-                must_be_enabled=True,
-                issues=issues,
-            )
-        if skill.model is not None and skill.model not in allowed_models:
-            issues.append(
-                ConfigIssue.error(
-                    source,
-                    "model",
-                    f"skill model {skill.model!r} is not in provider.allowed_models",
-                )
-            )
+    Skills are absent from here on purpose (T9.4). Their references are judged by
+    :func:`app.config.refs.skill_reference_issues` inside
+    :meth:`app.config.snapshot.ConfigSnapshot.validate`, so a snapshot that assembled at
+    all has already been found clean — and when it did NOT assemble, this stage is
+    skipped entirely while ``run_config_check`` still reports the same findings through
+    the :class:`app.config.snapshot.ConfigLoadError` it caught. Duplicating the loop here
+    would be a second author of one judgement, and the only thing it could add is a
+    disagreement.
+
+    What is left is exactly what the snapshot cannot answer yet: agents (no
+    ``AgentIndex`` until T10.1, so they are still read off disk here), permission-rule
+    patterns, plugin directories and hook scripts.
+    """
+    issues: list[ConfigIssue] = []
+    enabled = enabled_tool_names(snapshot.tools)
+    servers = mcp_server_state(snapshot.mcp)
 
     rows, resource_issues = scan_agents(config_dir, repo_root=repo_root)
     issues.extend(resource_issues)
 
     allowed_modes = [m.value for m in snapshot.settings.permissions.allowed_modes]
+    allowed_models = snapshot.settings.provider.effective_allowed_models
     for row in rows:
         source = row["source"]
         refs = [*(row["tools"] or ()), *(row["exclude_tools"] or ())]
         for ref in refs:
-            _check_tool_reference(
+            check_tool_reference(
                 ref,
                 where=source,
                 path="toolset",
@@ -450,7 +358,7 @@ def _reference_issues(
             # (whose trailing "" segment the ref checker ignores) all go
             # through the shared reference integrity; rules are guards, not
             # grants, so a disabled target stays `must_be_enabled=False`.
-            _check_tool_reference(
+            check_tool_reference(
                 parsed.tool,
                 where=source,
                 path=f"rules[{index}].pattern",

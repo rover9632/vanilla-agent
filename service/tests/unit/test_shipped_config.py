@@ -258,7 +258,11 @@ async def test_example_skill_and_agent_exist_and_stay_in_bounds() -> None:
     assert skill.allowed_tools is not None
     snap = await snapshot()
     enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(snap.tools.tools, n).enabled}
-    # T9.4's rule ahead of T9: a skill may narrow, never widen.
+    # T9.4's rule, asserted from the outside: this tree assembles (and therefore has
+    # already passed `validate`, which refuses a widening skill since T9.4 — a skill that
+    # named a tool the roster disables would make the shipped config unbootable, and this
+    # file is the one place that would report it as a load error rather than as a
+    # capability claim). Stated here anyway so the failure names the skill, not the door.
     assert set(skill.allowed_tools) <= enabled
 
     agent = AgentFrontmatter.model_validate(_frontmatter(agent_files[0]))

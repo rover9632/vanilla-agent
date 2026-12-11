@@ -25,9 +25,13 @@ returns issues, never throws). Since T1.4 the assembled view is the *merged*
 view: operator documents (with active ``*.local.yaml`` replacements applied)
 unioned with enabled-plugin contributions, provenance recorded per entry
 (:mod:`app.config.merge`); same-name conflicts across sources are merge
-errors. Reference integrity (skills→tools etc.) lands on ``validate`` in
-T1.6. Since T9.2 the snapshot is also where the ``config/`` **resource trees**
-live: :func:`app.skills.index.scan_skill_index` runs inside assembly, so
+errors. Since T9.4 ``validate`` also owns **skill reference integrity**
+(:mod:`app.config.refs`), which moves that judgement from "config-check complains"
+to "this generation does not exist": a skill whose frontmatter names a tool
+``tools.yaml`` disables now refuses the boot exactly like a skill whose YAML will not
+parse (T9.2), because both are the same statement — the config tree describes a
+capability this build cannot honour. Since T9.2 the snapshot is also where the
+``config/`` **resource trees** live: :func:`app.skills.index.scan_skill_index` runs inside assembly, so
 ``snapshot.skills`` is one answer per assembly — with its bodies, its display
 paths and its content hashes — and a bad skill refuses the snapshot exactly like
 a bad document does. The startup-only ``CONFIG_PERMISSIVE=1``
@@ -48,7 +52,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Final
 
-from app.config.issue import ConfigIssue
+from app.config.issue import ConfigIssue, dedupe
 from app.config.loader import (
     LoadedConfig,
     OverlayBundle,
@@ -61,6 +65,7 @@ from app.config.merge import (
     merge_contributions,
     operator_displays,
 )
+from app.config.refs import skill_reference_issues
 from app.config.schema import (
     HookConfig,
     MCPConfig,
@@ -179,10 +184,20 @@ class ConfigSnapshot:
     def validate(self) -> list[ConfigIssue]:
         """Cross-file consistency findings for the assembled view.
 
-        Collects everything, raises nothing (§4). Today the pairs that only
-        make sense *together* are the permission-mode ones; T1.4 adds
-        same-name conflict detection and T1.6 reference integrity to this
-        same method so config-check stays one call.
+        Collects everything, raises nothing (§4). Three families live here because
+        only the assembled view can answer them: the permission-mode pairs (T1.3),
+        same-name conflicts, which the merge layer already refused on the way in
+        (T1.4), and — since T9.4 — **skill reference integrity**
+        (:func:`app.config.refs.skill_reference_issues`): a ``SKILL.md`` that names a
+        tool this generation disables, or a model it does not offer, describes a
+        capability the runtime will not have, and plan §8.5's "must pass snapshot
+        validation" means the boot path refuses rather than logs. Agents are not a
+        snapshot field yet, so their references stay check-time until T10.1 gives
+        them an index; the same helper judges both.
+
+        Errors here are what :func:`assemble_snapshot` turns into a
+        :class:`ConfigLoadError`, and what :meth:`ConfigStore.swap` rejects a reload
+        candidate with — one author for both doors.
         """
         issues: list[ConfigIssue] = []
         allowed = self.settings.permissions.allowed_modes
@@ -209,6 +224,7 @@ class ConfigSnapshot:
                     "remove it from the list or lift the policy",
                 )
             )
+        issues.extend(skill_reference_issues(self))
         return issues
 
 
@@ -293,9 +309,21 @@ def assemble_snapshot(
         hook_origins=outcome.hook_origins,
         mcp_origins=outcome.mcp_origins,
     )
-    findings = (*all_issues, *snapshot.validate())
+    cross = snapshot.validate()
+    findings = (*all_issues, *cross)
     if any(i.level == "error" for i in findings):
         raise ConfigLoadError(findings)
+    # A cross-file WARNING (T9.4's "this skill declares a tool the rules deny") is a
+    # finding about this config, not about the caller, so it joins the snapshot's own
+    # load-time list: ``python -m app.config``, ``GET /capabilities`` and the reload
+    # report all read that field, and a diagnosis left in a discarded local variable is
+    # a finding nobody ever sees. ``swap`` deduplicates, because it re-runs this same
+    # ``validate`` on every candidate.
+    if cross:
+        snapshot = dataclasses.replace(
+            snapshot,
+            issues=tuple(i for i in (*snapshot.issues, *cross) if i.level == "warning"),
+        )
     return snapshot
 
 
@@ -433,8 +461,12 @@ class ConfigStore:
         previous = self._current
         problems = candidate.validate()
         # A report carries the *whole* diagnosis: the candidate's surviving
-        # load-time warnings plus whatever this decision produced.
-        findings = (*candidate.issues, *problems)
+        # load-time warnings plus whatever this decision produced. Since T9.4 the two
+        # lists OVERLAP by design for anything assembled through
+        # :func:`assemble_snapshot` (whose warnings came from this same ``validate``),
+        # so one mistake stays one line — while a hand-built candidate, which never
+        # passed assembly, still gets its findings from here alone.
+        findings = tuple(dedupe([*candidate.issues, *problems]))
         if any(p.level == "error" for p in problems):
             return ReloadReport(
                 ok=False,

@@ -50,8 +50,9 @@ rules are what lives here:
 
 Not here, on purpose: **reference integrity**. ``allowed_tools`` naming a tool
 that ``tools.yaml`` disables, or ``model`` outside ``allowed_models``, needs the
-assembled snapshot — so those findings stay with :mod:`app.config.check` (T9.4
-puts them on the boot path too). Everything in this module is answerable from
+assembled snapshot — so that judgement belongs to :mod:`app.config.refs`, which
+:meth:`app.config.snapshot.ConfigSnapshot.validate` calls on the boot path since T9.4
+(one grammar for both audiences, no re-derivation here). Everything in this module is answerable from
 the file tree alone, which is what lets the same functions serve config-check,
 ``/capabilities`` and T9.2's index without any of them owning a rule the others
 merely restate.

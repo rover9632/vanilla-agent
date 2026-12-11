@@ -109,8 +109,12 @@ def _entry_note(entry: SkillEntry) -> str:
     if skill.model:
         facts.append(f"declared model {skill.model}")
     if skill.allowed_tools is not None:
-        # Stated, not enforced: the permission engine is the only authorizer (§8.5,
-        # T9.4), and a header that implied a grant would be a second one.
+        # Stated, not enforced — the word is "asks" on purpose. T9.4 settled who answers
+        # it: the permission engine is the only authorizer (§8.5), a declaration reaches
+        # it nowhere (guard in test_skills_index.py, behaviour in
+        # test_permissions_engine.py), and config-check/validate report the disagreement
+        # instead of the runtime honouring it. A header that implied a grant would make
+        # this tool the second authorizer.
         facts.append("it asks for these tools: " + ", ".join(skill.allowed_tools))
     if len(facts) == 1:
         return facts[0]

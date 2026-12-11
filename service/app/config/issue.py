@@ -22,6 +22,7 @@ the leak-free property end to end.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -69,4 +70,30 @@ def loc_to_path(loc: tuple[Any, ...]) -> str:
             out += f"[{piece}]"
         else:
             out += f".{piece}" if out else piece
+    return out
+
+
+def dedupe(issues: Sequence[ConfigIssue]) -> list[ConfigIssue]:
+    """Stable-order uniqueness over the finding identity (§4's four fields).
+
+    Two stages legitimately report the same fact about the same line, and since
+    T9.4 that is the NORMAL case on the reload path:
+    :meth:`app.config.snapshot.ConfigSnapshot.validate` runs once inside
+    :func:`app.config.snapshot.assemble_snapshot` (its warnings then ride in
+    ``snapshot.issues``) and again in :meth:`app.config.snapshot.ConfigStore.swap`,
+    which re-validates candidates that never went through assembly. Deduplicating
+    here rather than in either caller is what keeps "one mistake, one line" true for
+    every audience — the CLI audit, the reload report, and whatever reads them next.
+
+    Identity is ``(level, source, path, message)`` — deliberately not object
+    identity, because the same finding authored twice by two stages is two objects
+    saying one thing.
+    """
+    seen: set[tuple[str, str, str, str]] = set()
+    out: list[ConfigIssue] = []
+    for issue in issues:
+        key = (issue.level, issue.source, issue.path, issue.message)
+        if key not in seen:
+            seen.add(key)
+            out.append(issue)
     return out

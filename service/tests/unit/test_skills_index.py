@@ -261,6 +261,50 @@ def _imported(path: Path) -> set[str]:
     return names
 
 
+def _names(path: Path) -> tuple[set[str], set[str]]:
+    """(attribute names read, string constants) of one module — the cheap version of
+    "does this file talk about skills", for a guard that must not depend on imports."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    strings = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    return attrs, strings
+
+
+def test_the_authorizer_never_sees_a_skill() -> None:
+    """§8.5's second clause, as a compile-time fact: *skill declarations cannot authorize*.
+
+    A ``SKILL.md`` says what it wants (``allowed_tools``), and T9.4's answer to "who says
+    the last word" is: the rules do. That holds only if nothing downstream reads the
+    declaration as a grant, so :mod:`app.permissions` — the package that turns a snapshot
+    into an allow/ask/deny — must not be able to see a skill at all. The behavioural
+    twin of this guard lives in ``test_permissions_engine.py`` (same conclusion, reached
+    by feeding a widening declaration through a real engine); this one is what keeps the
+    conclusion from rotting when someone adds the next layer.
+
+    Three ways to look at a skill, all banned here: importing the package, reading a
+    ``.skills`` attribute (``snapshot.skills``), and naming the frontmatter key
+    ``allowed_tools`` (the string is what a ``getattr``-shaped or dict-keyed reach would
+    leave behind). ``app/config/refs.py`` is the one place allowed to pair the two, and it
+    produces findings, never decisions.
+    """
+    offenders: list[str] = []
+    for path in sorted((SERVICE_DIR / "app" / "permissions").rglob("*.py")):
+        imports = sorted(n for n in _imported(path) if n.startswith("app.skills"))
+        if imports:
+            offenders.append(f"{path.name}: imports {imports}")
+            continue
+        attrs, strings = _names(path)
+        if "skills" in attrs:
+            offenders.append(f"{path.name}: reads a .skills attribute")
+        if "allowed_tools" in strings:
+            offenders.append(f"{path.name}: names allowed_tools")
+    assert offenders == []
+
+
 @pytest.mark.parametrize("package", ["api", "agent"])
 def test_runtime_layers_do_not_parse_skill_files_themselves(package: str) -> None:
     """``app/api`` and ``app/agent`` may only read ``snapshot.skills``.

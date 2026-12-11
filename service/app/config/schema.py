@@ -767,8 +767,11 @@ class SkillFrontmatter(BaseModel):
         | None
     ) = None
     #: ``None`` = inherits the snapshot's enabled set; a list narrows it.
-    #: Membership is checked against enabled tools at validate-time (T9.4) —
-    #: frontmatter can only *reduce* permissions, never grant (§8.5).
+    #: Membership IS checked at validate-time since T9.4
+    #: (:func:`app.config.refs.skill_reference_issues`, reached from
+    #: :meth:`app.config.snapshot.ConfigSnapshot.validate`), so a skill naming a tool the
+    #: roster disables refuses the boot rather than meeting the model with a denial — and
+    #: nothing more: frontmatter can only *describe* a surface, never grant one (§8.5).
     allowed_tools: list[NonEmptyStr] | None = None
     model: NonEmptyStr | None = None
     version: NonEmptyStr | None = None
