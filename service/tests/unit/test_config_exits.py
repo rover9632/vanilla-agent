@@ -114,11 +114,11 @@ async def boot(tmp_path: Path) -> ConfigStore:
     )
 
 
-def client_for(store: ConfigStore, tmp_path: Path) -> TestClient:
+def client_for(store: ConfigStore) -> TestClient:
+    # T10.1: the capabilities router takes the store and nothing else — every row is a
+    # read of ``store.current``, so there is no path argument left to pass.
     app = FastAPI()
-    app.include_router(
-        build_router(store, config_dir=tmp_path / "config", repo_root=tmp_path)
-    )
+    app.include_router(build_router(store))
     return TestClient(app)
 
 
@@ -130,7 +130,7 @@ def client_for(store: ConfigStore, tmp_path: Path) -> TestClient:
 async def test_capabilities_lists_tools_skills_agents(tmp_path: Path) -> None:
     tree = make_tree(tmp_path)
     store = await boot(tree)
-    body = client_for(store, tree).get("/capabilities")
+    body = client_for(store).get("/capabilities")
     assert body.status_code == 200
     data = body.json()
     names = [t["name"] for t in data["tools"]]
@@ -157,12 +157,54 @@ async def test_capabilities_reports_the_snapshot_not_the_disk(tmp_path: Path) ->
         SKILL.replace("when asked for a digest", "edited on disk, unreloaded"),
         encoding="utf-8",
     )
-    data = client_for(store, tree).get("/capabilities").json()
+    data = client_for(store).get("/capabilities").json()
     assert data["skills"][0]["when_to_use"] == "when asked for a digest"
     report = await store.reload(repo_root=tree, environ={})
     assert report.ok
-    data = client_for(store, tree).get("/capabilities").json()
+    data = client_for(store).get("/capabilities").json()
     assert data["skills"][0]["when_to_use"] == "edited on disk, unreloaded"
+
+
+async def test_capabilities_agent_rows_report_the_snapshot_not_the_disk(
+    tmp_path: Path,
+) -> None:
+    """T10.1's read-side consequence — the second half of the same promise.
+
+    Before this slice `scan_agents` walked `config/agents/` on every request, so a
+    sidebar could advertise a subagent the running generation had never assembled (and
+    one a broken file had never made it into the snapshot). The response shape is
+    unchanged: `slug`/`name`/`description` only, and now they come from
+    `store.current.agents`.
+    """
+    tree = make_tree(tmp_path)
+    store = await boot(tree)
+    path = tree / "config" / "agents" / "reader.md"
+    path.write_text(
+        AGENT.replace("read-only searcher subagent", "edited on disk, unreloaded"),
+        encoding="utf-8",
+    )
+    data = client_for(store).get("/capabilities").json()
+    assert [a["slug"] for a in data["agents"]] == ["reader"]
+    assert data["agents"][0]["description"] == "read-only searcher subagent"
+
+    report = await store.reload(repo_root=tree, environ={})
+    assert report.ok
+    data = client_for(store).get("/capabilities").json()
+    assert data["agents"][0]["description"] == "edited on disk, unreloaded"
+
+
+async def test_an_agent_that_fails_the_grammar_refuses_boot(tmp_path: Path) -> None:
+    """The agent twin of the skill case below it: `/capabilities` cannot be reached
+    while the tree holds a definition that does not parse."""
+    tree = make_tree(tmp_path)
+    (tree / "config" / "agents" / "reader.md").write_text(
+        "---\nname: someone-else\ndescription: d\n---\n\nbody\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigLoadError) as excinfo:
+        await boot(tree)
+    assert any(
+        "does not match the file name" in i.message for i in excinfo.value.issues
+    )
 
 
 async def test_a_skill_that_fails_the_grammar_refuses_boot(tmp_path: Path) -> None:
@@ -183,7 +225,7 @@ async def test_a_skill_that_fails_the_grammar_refuses_boot(tmp_path: Path) -> No
 async def test_capabilities_response_respects_the_red_line(tmp_path: Path) -> None:
     tree = make_tree(tmp_path)
     store = await boot(tree)
-    client = client_for(store, tree)
+    client = client_for(store)
     for path in ("/capabilities", "/mcp/status"):
         raw = client.get(path).text
         # §7's exact column: no config-shaped facts in the body. Since T6.8 the tool
@@ -216,7 +258,7 @@ async def test_capabilities_response_respects_the_red_line(tmp_path: Path) -> No
 async def test_capabilities_follows_reload_generation(tmp_path: Path) -> None:
     tree = make_tree(tmp_path)
     store = await boot(tree)
-    client = client_for(store, tree)
+    client = client_for(store)
     assert "bash" in [t["name"] for t in client.get("/capabilities").json()["tools"]]
     (tree / "config" / "tools.yaml").write_text(
         "tools:\n  write_file: {enabled: false}\n  bash: {enabled: false}\n",
@@ -232,7 +274,7 @@ async def test_capabilities_follows_reload_generation(tmp_path: Path) -> None:
 async def test_mcp_status_reports_roster_truth_only(tmp_path: Path) -> None:
     tree = make_tree(tmp_path)
     store = await boot(tree)
-    data = client_for(store, tree).get("/mcp/status").json()
+    data = client_for(store).get("/mcp/status").json()
     assert [s["name"] for s in data] == ["fs-demo", "remote-demo"]
     assert data[0]["transport"] == "stdio"
     assert data[0]["requires_approval"] is True

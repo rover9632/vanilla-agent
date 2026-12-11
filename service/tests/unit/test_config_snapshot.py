@@ -939,3 +939,386 @@ def test_snapshot_origins_alignment_is_structural() -> None:
                 }
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# T10.1 — agents become a snapshot field, and their references move onto the
+# boot path with them (`app.subagents.index` + `agent_reference_issues`)
+# ---------------------------------------------------------------------------
+
+AGENT_V1 = """---
+name: reader
+description: first wording
+exclude_tools: [bash]
+max_turns: 3
+---
+
+prompt v1
+"""
+
+
+def write_agent(repo: Path, name: str, frontmatter: str) -> Path:
+    """One ``config/agents/<name>.md`` whose frontmatter is ``name`` + ``frontmatter``."""
+    directory = repo / "config" / "agents"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.md"
+    path.write_text(
+        f"---\nname: {name}\ndescription: d\n{frontmatter}\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+async def test_reload_updates_the_agent_index(tmp_path: Path) -> None:
+    """T10.1's acceptance pair, same shape as T9.2's: 改文件→reload→index 更新, and
+    the held generation does not move.
+
+    This is the property T10.2's ``task`` tool depends on. A child run is built from an
+    index entry, and it outlives any reload its parent survives — so if the definition
+    were read at spawn time, a commit landing mid-run could change what an in-flight
+    parent's child *is*.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    path = repo / "config" / "agents" / "reader.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(AGENT_V1, encoding="utf-8")
+
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    held = store.current
+    first = held.agents.get("reader")
+    assert first is not None and first.doc.body.endswith("prompt v1")
+    assert first.doc.frontmatter.max_turns == 3
+
+    path.write_text(
+        AGENT_V1.replace("first wording", "second wording").replace(
+            "prompt v1", "prompt v2"
+        ),
+        encoding="utf-8",
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert report.ok and report.version == 2
+
+    live = store.current.agents.get("reader")
+    assert live is not None
+    assert live.doc.frontmatter.description == "second wording"
+    assert live.doc.body.endswith("prompt v2")
+    assert live.doc.content_sha256 != first.doc.content_sha256
+    assert held is not store.current and held.version == 1
+    stale = held.agents.get("reader")
+    assert stale is not None
+    assert stale.doc.content_sha256 == first.doc.content_sha256
+    assert stale.doc.body.endswith("prompt v1")
+
+
+async def test_a_broken_agent_refuses_boot_and_a_failed_reload_keeps_the_index(
+    tmp_path: Path,
+) -> None:
+    """A bad ``agents/*.md`` is a config error, not a smaller list — the T9.2 posture,
+    now covering the second resource kind.
+    """
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    path = write_agent(repo, "reader", "exclude_tools: [bash]")
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    original = store.current
+
+    path.write_text(
+        "---\nname: helper\ndescription: d\n---\n\nbody\n", encoding="utf-8"
+    )
+    report = await store.reload(repo_root=repo, environ={})
+    assert not report.ok
+    (hit,) = [i for i in report.issues if "does not match the file name" in i.message]
+    assert hit.level == "error"
+    assert hit.source == "config/agents/reader.md"
+    assert hit.path == "name"
+    assert store.current is original
+    assert original.agents.get("reader") is not None
+
+    path.write_text(
+        "---\nname: reader\ndescription: d\n---\n\nbody\n", encoding="utf-8"
+    )
+    again = await store.reload(repo_root=repo, environ={})
+    assert again.ok and again.version == 2
+
+
+async def test_an_agent_naming_a_disabled_tool_refuses_the_boot(tmp_path: Path) -> None:
+    """验收列的第一条：非法 tools 报错.
+
+    An allowlist is claim-shaped: "this agent uses bash" under a roster that disables
+    bash describes a subagent that can never do the thing it was written for, so it
+    meets the same door as a skill's ``allowed_tools``. ``read_file`` is a legal
+    narrowing in the same declaration and says nothing.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  bash: {enabled: false}\n",
+        },
+    )
+    write_agent(repo, "runner", "tools: [read_file, bash]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    errors = [i for i in raised.value.issues if i.level == "error"]
+    assert len(errors) == 1
+    (hit,) = errors
+    assert "config/tools.yaml disables" in hit.message
+    # the message speaks about the kind that authored it, not about skills
+    assert "an agent may narrow the surface, never widen it" in hit.message
+    assert hit.source == "config/agents/runner.md"
+    assert hit.path == "tools"
+
+
+async def test_an_agent_naming_an_unknown_tool_refuses_the_boot(tmp_path: Path) -> None:
+    """The other half of "非法": a name that resolves to nothing at all."""
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    write_agent(repo, "typer", "exclude_tools: [read_fiile]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    (hit,) = [i for i in raised.value.issues if i.path == "exclude_tools"]
+    assert hit.level == "error"
+    assert "neither a builtin tool nor mcp-namespaced" in hit.message
+
+
+async def test_excluding_a_disabled_tool_boots_clean(tmp_path: Path) -> None:
+    """The asymmetry between the two lists is the point of having two.
+
+    ``exclude_tools: [bash]`` under a roster that already disables bash is a claim that
+    already holds — the guard-shaped reading (``must_be_enabled=False``) keeps it out of
+    the way of a deploy that is switching tools off.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  bash: {enabled: false}\n",
+        },
+    )
+    write_agent(repo, "quiet", "exclude_tools: [bash]")
+    snap = await load_config(repo_root=repo, environ={})
+    assert snap.agents.names == ("quiet",)
+    assert [i for i in snap.issues if i.path == "exclude_tools"] == []
+
+
+async def test_an_agent_model_outside_the_allowlist_refuses_the_boot(
+    tmp_path: Path,
+) -> None:
+    """验收列的"越界 model"：same field name, same door, same wording family as skills."""
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body("vanilla-mini")
+            + "  allowed_models: [vanilla-mini]\n"
+        },
+    )
+    write_agent(repo, "brainy", "model: ghost-model")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    (hit,) = [i for i in raised.value.issues if i.path == "model"]
+    assert hit.level == "error"
+    assert "agent model 'ghost-model' is not in provider.allowed_models" in hit.message
+    assert hit.source == "config/agents/brainy.md"
+
+
+async def test_a_bypass_agent_is_refused_by_the_policy(tmp_path: Path) -> None:
+    """验收列的第三条：bypass mode 被 policy 拒.
+
+    The finding names ``policy.disallow_bypass`` rather than ``allowed_modes``, because
+    the operator's next action is different: the vocabulary list is fine, the policy is
+    what this definition is crossing. A subagent's mode is chosen by whoever committed
+    the file, so it cannot be the hole in a no-bypass deployment.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body()
+            + "permissions:\n  allowed_modes: [default, plan, acceptEdits, bypass]\n",
+            "permissions.yaml": "policy:\n  disallow_bypass: true\n",
+        },
+    )
+    write_agent(repo, "loose", "permission_mode: bypass")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    (hit,) = [i for i in raised.value.issues if i.path == "permission_mode"]
+    assert hit.level == "error"
+    assert "policy.disallow_bypass" in hit.message
+    assert hit.source == "config/agents/loose.md"
+
+
+async def test_an_agent_mode_outside_the_vocabulary_is_refused(tmp_path: Path) -> None:
+    """The other way a mode fails: the list does not offer it, and no policy is involved.
+
+    Before T10.1 this branch was nested inside the ``model`` check in
+    ``config/check.py``, so an agent with a legal model and an illegal mode reported
+    nothing at all; the two are independent fields now and are tested independently.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body()
+            + "permissions:\n  allowed_modes: [default, plan]\n",
+        },
+    )
+    write_agent(repo, "editing", "permission_mode: acceptEdits")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    (hit,) = [i for i in raised.value.issues if i.path == "permission_mode"]
+    assert hit.level == "error"
+    assert "not in settings.permissions.allowed_modes" in hit.message
+
+
+async def test_a_bypass_agent_boots_when_the_policy_allows_it(tmp_path: Path) -> None:
+    """The rule is a gate, not a ban: with bypass in the vocabulary and no
+    ``disallow_bypass``, the definition is a reviewed operator decision and says
+    nothing."""
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body()
+            + "permissions:\n  allowed_modes: [default, bypass]\n",
+            "permissions.yaml": "policy:\n  disallow_bypass: false\n",
+        },
+    )
+    write_agent(repo, "escape", "permission_mode: bypass")
+    snap = await load_config(repo_root=repo, environ={})
+    assert snap.agents.names == ("escape",)
+    assert [i for i in snap.issues if i.path == "permission_mode"] == []
+
+
+async def test_agent_budgets_past_settings_limits_refuse_the_boot(
+    tmp_path: Path,
+) -> None:
+    """A sub run IS a run, so ``settings.limits`` is its ceiling.
+
+    Nothing in the pipeline clamps a child past the operator's budget, which makes an
+    over-large declaration a limit nobody applied — the same reasoning the tool registry
+    uses for a knob past a hard cap, applied one layer up and refused instead of clamped
+    because a config file, unlike a tool argument, was reviewed.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body()
+            + "limits:\n  max_turns: 5\n  wall_clock_s: 60\n"
+        },
+    )
+    write_agent(repo, "greedy", "max_turns: 50\ntimeout_s: 3600")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    hits = {
+        i.path: i for i in raised.value.issues if i.path in ("max_turns", "timeout_s")
+    }
+    assert set(hits) == {"max_turns", "timeout_s"}
+    assert hits["max_turns"].level == "error"
+    assert "exceeds settings.limits.max_turns (5)" in hits["max_turns"].message
+    assert "exceeds settings.limits.wall_clock_s (60.0)" in hits["timeout_s"].message
+
+
+async def test_agent_budgets_at_the_limit_boot(tmp_path: Path) -> None:
+    """The boundary is inclusive: equal is not over, and complaining at equality would
+    make the ceiling unusable."""
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body()
+            + "limits:\n  max_turns: 5\n  wall_clock_s: 60\n"
+        },
+    )
+    write_agent(repo, "exact", "max_turns: 5\ntimeout_s: 60")
+    snap = await load_config(repo_root=repo, environ={})
+    assert [i for i in snap.issues if i.path in ("max_turns", "timeout_s")] == []
+
+
+async def test_an_agent_denied_by_a_blanket_rule_warns(tmp_path: Path) -> None:
+    """The permissions-side overlap, held to the same reading as skills: a deny rule that
+    blocks the whole tool makes the definition unfollowable, but nothing illegal
+    happened — two reviewed files disagree, so it is a warning, not a refusal.
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "permissions.yaml": 'default_mode: plan\nrules:\n  - effect: deny\n    pattern: "glob"\n',
+        },
+    )
+    write_agent(repo, "walker", "tools: [glob, read_file]")
+    snap = await load_config(repo_root=repo, environ={})
+    warnings = [i for i in snap.issues if i.path == "tools"]
+    assert len(warnings) == 1
+    assert warnings[0].level == "warning"
+    assert "denied outright by the rule" in warnings[0].message
+
+
+async def test_a_plugin_agent_is_judged_by_the_same_rule(tmp_path: Path) -> None:
+    """A third-party ``agents/<name>.md`` can refuse this service's boot, exactly as a
+    plugin skill can since T9.4; the exit is ``plugins.yaml``'s ``enabled`` (ADR-011).
+    """
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "plugins.yaml": "plugins:\n  - {name: pdf, path: config/plugins/pdf}\n",
+        },
+    )
+    vendor = repo / "config" / "plugins" / "pdf"
+    (vendor / "agents").mkdir(parents=True)
+    (vendor / "agents" / "pdf-reader.md").write_text(
+        "---\nname: pdf-reader\ndescription: d\ntools: [task]\n---\n\nbody\n",
+        encoding="utf-8",
+    )
+    write_agent(repo, "mine", "exclude_tools: [bash]")
+
+    with pytest.raises(ConfigLoadError) as raised:
+        await load_config(repo_root=repo, environ={})
+    errors = [i for i in raised.value.issues if i.level == "error"]
+    assert len(errors) == 1  # the operator's own agent is fine and says nothing
+    (hit,) = errors
+    assert hit.source == "config/plugins/pdf/agents/pdf-reader.md"
+    assert "config/tools.yaml disables" in hit.message
+
+
+async def test_swap_revalidates_a_hand_built_agent_candidate(tmp_path: Path) -> None:
+    """One author, both doors: an agent that never passed assembly still meets
+    ``validate`` — the seam T10.2's tests and T12.5's registrar will use.
+    """
+    from app.subagents.index import AgentIndex, scan_agent_index
+
+    repo = make_tree(
+        tmp_path,
+        {
+            "settings.yaml": settings_body(),
+            "tools.yaml": "tools:\n  bash: {enabled: false}\n",
+        },
+    )
+    store = await ConfigStore.bootstrap(repo_root=repo, environ={})
+    original = store.current
+
+    other = tmp_path / "vendor"
+    write_agent(other, "loose", "tools: [bash]")
+    index, scan_issues = scan_agent_index(
+        config_dir=other / "config", repo_root=other, plugins=PluginsConfig()
+    )
+    assert scan_issues == []
+    assert isinstance(index, AgentIndex) and index.names == ("loose",)
+    candidate = dataclasses.replace(original, version=2, agents=index)
+
+    report = store.swap(candidate)
+    assert not report.ok
+    assert store.current is original
+    assert any(
+        i.level == "error" and "config/tools.yaml disables" in i.message
+        for i in report.issues
+    )
+
+
+async def test_an_empty_agents_tree_boots_with_an_empty_index(tmp_path: Path) -> None:
+    """No subagents is a legal deployment (§5 never requires the directory), and it must
+    read as empty rather than as broken — §4's absent ≠ silently different."""
+    repo = make_tree(tmp_path, {"settings.yaml": settings_body()})
+    snap = await load_config(repo_root=repo, environ={})
+    assert len(snap.agents) == 0 and snap.agents.entries == ()

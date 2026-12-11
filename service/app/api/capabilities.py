@@ -23,15 +23,17 @@ Provisional, flagged honestly:
   old_string with new_string…"). Rewriting twelve blurbs is a copy task, not a second
   source of truth; the alternative (a table of user prose beside the specs) is exactly
   the drift this milestone removed.
-* **skills come from the snapshot, not from disk** (T9.2): `store.current.skills`
-  is the same generation-pinned index the service assembled, so this list cannot
-  describe a skill the running snapshot does not have — and a request no longer
-  re-walks `config/skills/` to answer it. Before T9.2 these rows were a preview
-  of whatever was on disk at request time.
-* agent rows are still the one disk-reading half (`app.config.check.scan_agents`
-  shares T9.1's fence reader, so it is judged by the same grammar); they become
-  an index the same way with T10.1, which is the only reason the
-  `config_dir`/`repo_root` parameters survive here at all.
+* **skills and agents come from the snapshot, not from disk** (T9.2, T10.1):
+  `store.current.skills` / `store.current.agents` are the same generation-pinned indexes
+  the service assembled, so this list cannot describe a resource the running snapshot
+  does not have — and a request no longer re-walks `config/`. Before those two slices
+  both lists were a preview of whatever was on disk at request time.
+
+The consequence for the router's shape: it needs no filesystem arguments any more.
+`config_dir`/`repo_root` survived on `build_router` only because `scan_agents` read the
+`agents/` directory per request; with `AgentIndex` in the snapshot the last reader is
+gone, so `GET /capabilities` is now a pure read of `store.current`.
+
 * `/mcp/status` carries roster truth only (name/transport/enabled/
   approval); live connection state, tool counts and last-error arrive
   with the client lifecycle (T11.2).
@@ -43,13 +45,11 @@ theirs (invariant #6).
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Final, Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from app.config.check import scan_agents
 from app.config.snapshot import ConfigStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
@@ -146,9 +146,7 @@ class MCPServerStatus(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def capabilities_view(
-    store: ConfigStore, *, config_dir: Path, repo_root: Path
-) -> CapabilitiesResponse:
+def capabilities_view(store: ConfigStore) -> CapabilitiesResponse:
     snapshot = store.current
     catalog = snapshot.tools.tools
     specs = implemented_tools()
@@ -174,10 +172,13 @@ def capabilities_view(
         )
         for entry in snapshot.skills
     ]
-    rows, _scan_issues = scan_agents(config_dir, repo_root=repo_root)
     agents = [
-        CapabilityAgent(slug=r["slug"], name=r["name"], description=r["description"])
-        for r in rows
+        CapabilityAgent(
+            slug=entry.doc.name,
+            name=entry.doc.frontmatter.name,
+            description=entry.doc.frontmatter.description,
+        )
+        for entry in snapshot.agents
     ]
     return CapabilitiesResponse(tools=tools, skills=skills, agents=agents)
 
@@ -194,17 +195,21 @@ def mcp_status_view(store: ConfigStore) -> list[MCPServerStatus]:
     ]
 
 
-def build_router(store: ConfigStore, *, config_dir: Path, repo_root: Path) -> APIRouter:
+def build_router(store: ConfigStore) -> APIRouter:
     """Read-only routers. Mount them FIRST when assembling `app.main`
     (T5.2) and let the session/CSRF middleware (T3) wrap them — §7's
     exemption whitelist is only `login/register/healthz`; these endpoints
     REQUIRE a session, they just don't distinguish between users because
-    capabilities are shared (ADR-015)."""
+    capabilities are shared (ADR-015).
+
+    Takes the store and nothing else since T10.1: every row is a read of
+    ``store.current``, so this router cannot describe a file the running generation
+    never assembled (and no request touches the filesystem)."""
     router = APIRouter()
 
     @router.get("/capabilities", response_model=CapabilitiesResponse)
     async def capabilities() -> CapabilitiesResponse:
-        return capabilities_view(store, config_dir=config_dir, repo_root=repo_root)
+        return capabilities_view(store)
 
     @router.get("/mcp/status", response_model=list[MCPServerStatus])
     async def mcp_status() -> list[MCPServerStatus]:

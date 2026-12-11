@@ -28,7 +28,7 @@ from app.skills.frontmatter import (
     SkillDoc,
     is_skill_slug,
     parse_skill_file,
-    read_frontmatter_file,
+    read_resource_file,
     scan_skills,
     split_frontmatter,
 )
@@ -139,12 +139,12 @@ def test_split_allows_a_blank_line_after_the_opening_fence() -> None:
 
 
 # ---------------------------------------------------------------------------
-# read_frontmatter_file: the file-level rules
+# read_resource_file: the file-level rules (shared with agents/, T10.1)
 # ---------------------------------------------------------------------------
 
 
 def test_missing_file_is_a_named_read_failure(tmp_path: Path) -> None:
-    data, body, issues = read_frontmatter_file(
+    _raw, data, body, issues = read_resource_file(
         tmp_path / "gone.md", source="config/skills/gone/SKILL.md"
     )
     assert data is None and body == ""
@@ -153,7 +153,9 @@ def test_missing_file_is_a_named_read_failure(tmp_path: Path) -> None:
 
 def test_directory_instead_of_file_is_a_read_failure(tmp_path: Path) -> None:
     (tmp_path / SKILL_FILENAME).mkdir()
-    _data, _body, issues = read_frontmatter_file(tmp_path / SKILL_FILENAME, source="s")
+    _raw, _data, _body, issues = read_resource_file(
+        tmp_path / SKILL_FILENAME, source="s"
+    )
     assert any("cannot read file" in i.message for i in issues)
 
 
@@ -162,7 +164,7 @@ def test_non_utf8_is_reported_with_its_byte_offset(tmp_path: Path) -> None:
     # Byte 10 is the first undecodable one: `---` + newline + `name:` + space.
     # The offset is what makes "this file is not text" a fixable report.
     path.write_bytes(b"---\nname: \xff\xfe\n---\nbody\n")
-    _data, _body, issues = read_frontmatter_file(path, source="config/x/SKILL.md")
+    _raw, _data, _body, issues = read_resource_file(path, source="config/x/SKILL.md")
     assert any("not valid UTF-8 at byte 10" in i.message for i in issues)
 
 
@@ -190,7 +192,7 @@ def test_read_bound_is_enforced_while_reading(
     # from a stat the file could have outgrown.
     path = tmp_path / SKILL_FILENAME
     path.write_text(padded_skill(MAX_RESOURCE_FILE_BYTES + delta), encoding="utf-8")
-    data, _body, issues = read_frontmatter_file(path, source="config/x/SKILL.md")
+    _raw, data, _body, issues = read_resource_file(path, source="config/x/SKILL.md")
     assert (data is None) is refused
     assert any("read bound" in i.message for i in issues) is refused
 
@@ -502,8 +504,8 @@ def test_no_second_frontmatter_splitter_exists() -> None:
     models lived in ``app.config.schema`` and the loader had its own YAML stage —
     three places that each had an opinion about what ``---`` means. The audit
     surface and T9.2's boot surface must report *the same* verdict about the same
-    file, which only holds while one function splits it. When T10.1 parses
-    ``agents/*.md`` it imports :func:`read_frontmatter_file`; this case is what
+    file, which only holds while one function splits it. When T10.1 parsed
+    ``agents/*.md`` it imports :func:`read_resource_file`; this case is what
     makes "and also copy the splitting code" fail a test instead of a review.
     """
     app_dir = Path(frontmatter_module.__file__).parent.parent

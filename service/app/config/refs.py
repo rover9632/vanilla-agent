@@ -11,13 +11,15 @@ engine is the only authorizer and never sees a skill at all — pinned by a guar
 
 Why the judgement lives here instead of inside
 :meth:`app.config.snapshot.ConfigSnapshot.validate` itself: the same "is this a legal
-tool reference" grammar is needed by two audiences. Skills need it on the BOOT path
-(their whole existence is a snapshot fact since T9.2), while agents and permission
-rules still need it at CHECK time (agents arrive in a snapshot with T10.1's
-``AgentIndex``; a rule pattern is a guard, not a grant, so its target only has to be
-*nameable*). One grammar, two callers, one set of finding wordings — the shape that
-lets a check layer and a snapshot layer drift apart is exactly two local copies of
-``if ref not in enabled``.
+tool reference" grammar is needed by two audiences. Since T10.1 **both resource kinds**
+need it on the BOOT path (their whole existence is a snapshot fact — skills since T9.2,
+agents since T10.1), while permission rules still need it at CHECK time (a rule pattern
+is a guard, not a grant, so its target only has to be *nameable*). One grammar, two
+callers, one set of finding wordings — the shape that lets a check layer and a snapshot
+layer drift apart is exactly two local copies of ``if ref not in enabled``. The two
+resource loops share even more than the reference check:
+:func:`_tool_declaration_issues` is the whole membership-plus-deny-rules pass, so a new
+resource kind that declares a tool list joins it rather than paraphrasing it.
 
 Three deliberate properties of the findings produced here:
 
@@ -44,6 +46,7 @@ from app.config.schema import (
     BUILTIN_TOOL_NAMES,
     MCPConfig,
     PermissionEffect,
+    PermissionMode,
     PermissionRule,
     ToolConfig,
 )
@@ -53,6 +56,7 @@ if TYPE_CHECKING:
     from app.config.snapshot import ConfigSnapshot
 
 __all__ = [
+    "agent_reference_issues",
     "check_tool_reference",
     "enabled_tool_names",
     "mcp_server_state",
@@ -93,20 +97,28 @@ def check_tool_reference(
     enabled: set[str],
     servers: Mapping[str, bool],
     must_be_enabled: bool,
+    subject: str,
     issues: list[ConfigIssue],
 ) -> None:
     """Judge one authored tool reference against this snapshot, appending findings.
 
-    ``must_be_enabled`` is the difference between a *grant-shaped* reference (a skill's
-    ``allowed_tools``: naming a tool the operator switched off is a claim the runtime
-    will not honour) and a *guard-shaped* one (a permission rule pattern, an agent's
-    ``exclude_tools``: those must name something that exists, and whether it is enabled
-    is beside the point — a deny rule for a disabled tool is harmless, and a rule for a
-    tool this build has not written yet is the T7 roster's normal state).
+    ``must_be_enabled`` is the difference between a *claim-shaped* reference (a skill's
+    ``allowed_tools``, an agent's ``tools``: naming a tool the operator switched off is
+    a description of a capability this generation does not have) and a *guard-shaped*
+    one (a permission rule pattern, an agent's ``exclude_tools``: those must name
+    something that exists, and whether it is enabled is beside the point — a deny rule
+    or an exclusion for a disabled tool is harmless, and a rule for a tool this build
+    has not written yet is the T7 roster's normal state).
+
+    ``subject`` names the authoring thing in the one message that speaks to an
+    operator rather than to a grammar ("a *skill* may narrow the surface, never widen
+    it" is wrong advice under an ``agents/*.md`` finding). Required rather than
+    defaulted, because a mislabelled diagnosis is exactly the drift this module exists
+    to prevent, and the guard-shaped callers can pass anything — they never reach it.
 
     Appends into a caller-owned list rather than returning one so the finding order
-    follows the config text (a snapshot's skills are already slug-ordered, and a report
-    row per mistake is the promise).
+    follows the config text (a snapshot's skills and agents are both index-ordered,
+    and a report row per mistake is the promise).
     """
     if "__" in ref:
         parts = ref.split("__")
@@ -165,7 +177,7 @@ def check_tool_reference(
                 where,
                 path,
                 f"{ref!r} references a tool that config/tools.yaml disables — "
-                "skills may narrow the surface, never widen it (§3 CI example, "
+                f"a {subject} may narrow the surface, never widen it (§3 CI example, "
                 "T9.4)",
             )
         )
@@ -195,6 +207,63 @@ def _blanket_deny_patterns(rules: Sequence[PermissionRule]) -> list[ParsedPatter
     return parsed
 
 
+def _tool_declaration_issues(
+    refs: Sequence[str],
+    *,
+    where: str,
+    path: str,
+    subject: str,
+    noun: str,
+    enabled: set[str],
+    servers: Mapping[str, bool],
+    denied: Sequence[ParsedPattern],
+    must_be_enabled: bool,
+    issues: list[ConfigIssue],
+) -> None:
+    """Judge one frontmatter tool list: membership first, then the rules' last word.
+
+    Shared by the two resource kinds because the *shape* of the diagnosis is the same
+    even though their fields differ: ``{subject}`` is an article-bearing noun phrase
+    ("a skill", "an agent") and ``{noun}`` the thing that cannot be carried out
+    ("procedure", "definition"). Both reach the operator as the field name they will
+    go edit (``path``), which is also why the message quotes it.
+
+    Two findings about one reference would be two complaints about one line, so a
+    reference that failed to resolve is not re-judged against the deny rules.
+    """
+    for ref in refs:
+        before = len(issues)
+        check_tool_reference(
+            ref,
+            where=where,
+            path=path,
+            enabled=enabled,
+            servers=servers,
+            must_be_enabled=must_be_enabled,
+            subject=subject,
+            issues=issues,
+        )
+        if len(issues) != before:
+            # The name does not resolve in this generation — a second finding about
+            # what the rules would do with it would be complaining twice about one
+            # line the operator has to fix anyway.
+            continue
+        for pattern in denied:
+            if pattern.matches_tool(ref):
+                issues.append(
+                    ConfigIssue.warning(
+                        where,
+                        path,
+                        f"{ref!r} is declared by {subject} but denied outright by "
+                        f"the rule {pattern.raw!r} — {subject}'s `{path}` is a "
+                        "statement in the prompt, never a grant (the permission "
+                        "engine has the last word, §8.5), so this "
+                        f"{noun} cannot be followed as written",
+                    )
+                )
+                break
+
+
 def skill_reference_issues(snapshot: ConfigSnapshot) -> list[ConfigIssue]:
     """Every cross-file finding one generation's skills can produce.
 
@@ -219,43 +288,156 @@ def skill_reference_issues(snapshot: ConfigSnapshot) -> list[ConfigIssue]:
 
     for entry in snapshot.skills:
         skill = entry.doc.frontmatter
-        source = entry.doc.source
-        for ref in skill.allowed_tools or ():
-            before = len(issues)
-            check_tool_reference(
-                ref,
-                where=source,
-                path="allowed_tools",
-                enabled=enabled,
-                servers=servers,
-                must_be_enabled=True,
-                issues=issues,
-            )
-            if len(issues) != before:
-                # The name does not resolve in this generation — a second finding about
-                # what the rules would do with it would be complaining twice about one
-                # line the operator has to fix anyway.
-                continue
-            for pattern in denied:
-                if pattern.matches_tool(ref):
-                    issues.append(
-                        ConfigIssue.warning(
-                            source,
-                            "allowed_tools",
-                            f"{ref!r} is declared by this skill but denied outright by "
-                            f"the rule {pattern.raw!r} — a skill's `allowed_tools` is a "
-                            "statement in the prompt, never a grant (the permission "
-                            "engine has the last word, §8.5), so this procedure cannot "
-                            "be followed as written",
-                        )
-                    )
-                    break
+        _tool_declaration_issues(
+            skill.allowed_tools or (),
+            where=entry.doc.source,
+            path="allowed_tools",
+            subject="a skill",
+            noun="procedure",
+            enabled=enabled,
+            servers=servers,
+            denied=denied,
+            must_be_enabled=True,
+            issues=issues,
+        )
         if skill.model is not None and skill.model not in allowed_models:
+            issues.append(
+                ConfigIssue.error(
+                    entry.doc.source,
+                    "model",
+                    f"skill model {skill.model!r} is not in provider.allowed_models",
+                )
+            )
+    return issues
+
+
+def agent_reference_issues(snapshot: ConfigSnapshot) -> list[ConfigIssue]:
+    """Every cross-file finding one generation's subagent definitions can produce.
+
+    T10.1's half of the same door as :func:`skill_reference_issues` — reached from
+    :meth:`app.config.snapshot.ConfigSnapshot.validate`, so a bad definition refuses
+    the boot and a failed reload keeps the previous generation, and
+    :mod:`app.config.check` reports the identical findings through the assembly
+    refusal rather than re-deriving them.
+
+    Four judgements, and the asymmetry between the first two is the point:
+
+    * ``tools`` is claim-shaped (``must_be_enabled=True``): "this agent uses bash"
+      under a roster that disables bash describes a subagent that can never do the
+      thing it was written for.
+    * ``exclude_tools`` is guard-shaped (``must_be_enabled=False``): excluding a
+      disabled tool already holds, so only the NAME has to resolve.
+    * ``model`` ∈ ``provider.allowed_models``, worded as the skill rule is so one
+      operator sees one grammar for "this resource names a model we do not offer".
+    * ``permission_mode`` ∈ ``settings.permissions.allowed_modes``, **or** — when the
+      mode is ``bypass`` and ``policy.disallow_bypass`` is set — a finding that names
+      the policy instead. The second one is not redundant with the first:
+      ``ConfigSnapshot.validate`` already refuses ``bypass`` *in the vocabulary list*
+      under that policy, so a hand-built or re-ordered snapshot can be holding a list
+      that its own policy forbids, and an agent pointing at it needs to be told the
+      reason it cannot use it ("an operator's ``bypass`` is not a hole in a
+      no-bypass deployment" — a subagent's mode is chosen by whoever wrote the file,
+      not by the user who started the thread).
+    * ``max_turns`` / ``timeout_s`` ≤ ``settings.limits``: a sub run *is* a run, and
+      nothing in the pipeline clamps a child past the budget the operator set — so an
+      over-budget definition is a limit nobody applied rather than a limit nobody set.
+
+    An absent field is never a finding here: every one of them means "inherit this
+    generation's value", which :func:`app.subagents.index.resolve_agent` spells out and
+    which is true by construction.
+    """
+    issues: list[ConfigIssue] = []
+    enabled = enabled_tool_names(snapshot.tools)
+    servers = mcp_server_state(snapshot.mcp)
+    denied = _blanket_deny_patterns(snapshot.permissions.rules)
+    allowed_models = snapshot.settings.provider.effective_allowed_models
+    allowed_modes = [mode.value for mode in snapshot.settings.permissions.allowed_modes]
+    disallow_bypass = snapshot.permissions.policy.disallow_bypass
+    limits = snapshot.settings.limits
+
+    for entry in snapshot.agents:
+        agent = entry.doc.frontmatter
+        source = entry.doc.source
+        _tool_declaration_issues(
+            agent.tools or (),
+            where=source,
+            path="tools",
+            subject="an agent",
+            noun="definition",
+            enabled=enabled,
+            servers=servers,
+            denied=denied,
+            must_be_enabled=True,
+            issues=issues,
+        )
+        _tool_declaration_issues(
+            agent.exclude_tools or (),
+            where=source,
+            path="exclude_tools",
+            subject="an agent",
+            noun="definition",
+            enabled=enabled,
+            servers=servers,
+            denied=denied,
+            must_be_enabled=False,
+            issues=issues,
+        )
+        if agent.model is not None and agent.model not in allowed_models:
             issues.append(
                 ConfigIssue.error(
                     source,
                     "model",
-                    f"skill model {skill.model!r} is not in provider.allowed_models",
+                    f"agent model {agent.model!r} is not in provider.allowed_models",
+                )
+            )
+        if agent.permission_mode is not None:
+            mode = agent.permission_mode.value
+            if disallow_bypass and agent.permission_mode is PermissionMode.BYPASS:
+                issues.append(
+                    ConfigIssue.error(
+                        source,
+                        "permission_mode",
+                        f"agent permission_mode {mode!r} is refused by "
+                        "permissions.yaml policy.disallow_bypass — that policy is an "
+                        "operator's hard constraint (§5, ADR-009), and a subagent's "
+                        "mode is chosen by whoever committed the file, not by the user "
+                        "who started the thread",
+                    )
+                )
+            elif mode not in allowed_modes:
+                note = (
+                    ", which permissions.yaml policy.disallow_bypass forbids"
+                    if mode == PermissionMode.BYPASS.value
+                    else ""
+                )
+                issues.append(
+                    ConfigIssue.error(
+                        source,
+                        "permission_mode",
+                        f"agent permission_mode {mode!r} is not in settings."
+                        f"permissions.allowed_modes [{', '.join(repr(m) for m in allowed_modes) or '(empty)'}]{note}",
+                    )
+                )
+        if agent.max_turns is not None and agent.max_turns > limits.max_turns:
+            issues.append(
+                ConfigIssue.error(
+                    source,
+                    "max_turns",
+                    f"agent max_turns {agent.max_turns} exceeds settings.limits."
+                    f"max_turns ({limits.max_turns}) — a sub run is a run, so the "
+                    "deployment's per-run turn budget caps it; raise the limit in "
+                    "settings.yaml if this agent genuinely needs more turns",
+                )
+            )
+        if agent.timeout_s is not None and agent.timeout_s > limits.wall_clock_s:
+            issues.append(
+                ConfigIssue.error(
+                    source,
+                    "timeout_s",
+                    f"agent timeout_s {agent.timeout_s} exceeds settings.limits."
+                    f"wall_clock_s ({limits.wall_clock_s}) — same reason as max_turns: "
+                    "the limits block is the budget one run may spend, and a child is "
+                    "no exception to it",
                 )
             )
     return issues

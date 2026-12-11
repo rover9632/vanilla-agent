@@ -16,7 +16,7 @@
 | `mcp.yaml` | MCP server 清单（ADR-007，连接随 T11）；工具目录只活在内存里 | `MCPConfig` |
 | `plugins.yaml` | 插件 `enabled` / `trusted`（ADR-011，装配随 T12） | `PluginsConfig` |
 | `skills/<slug>/SKILL.md` | 技能：frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文按需注入（渐进披露，ADR-008）；栅栏、slug 身份、两个大小界、slug 冲突都归 `app/skills/frontmatter.py`（T9.1）。**怎么写、评审时问什么、常见错**：`docs/skills.md` | `SkillFrontmatter` |
-| `agents/<name>.md` | 子代理定义：frontmatter + 系统提示正文 | `AgentFrontmatter` |
+| `agents/<name>.md` | 子代理定义：frontmatter（name/description/tools/exclude_tools/model/max_turns/permission_mode/timeout_s）+ **正文即子 run 的 system prompt**（ADR-008）。栅栏与整文件读界 64 KiB 复用技能那一份读取器（一个 `---` 只许有一个作者），身份（**文件名 = `name`**）与正文界 8 KiB 归 `app/subagents/defs.py`，扫描与缺省继承归 `app/subagents/index.py`（T10.1） | `AgentFrontmatter` |
 | `plugins/<name>/` | 插件资源包（`.vanilla-plugin/plugin.json` + skills/agents/hooks/mcp） | T12.4 |
 
 写文件前必读的三条规则：
@@ -40,7 +40,7 @@
 | 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（十个内置工具的实现与 loop 接线已在 T6.5–T6.8 落地；`config-check` 与装配两侧的 finding 同源），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
 | 一条新权限规则 | 只在 `permissions.yaml` 加——运行时永远写不了这里，**产品也不提供改权限的用户面**（用户只有 once/session/拒绝，没有永久档，也没有“照着改一下”这类指向）。运维要查“哪条规则拦了哪次调用”，读 `tool_call` 行的 `rule_source`（`file:line`）/`permission_effect`/`grant_scope` 三列或诊断 CLI——**这个出处指针不给用户看**（§13-D6、T7.6）。反过来 `note` 是对外文案：会被回灌进模型并显示在审批卡上，内部信息（主机名、事故号）请写 YAML 注释而不是 note。 | T7.1 grammar、T7.3 溯源、T7.4 grant、T7.6 受众 |
 | 一个新技能 | 新建 `skills/<slug>/SKILL.md`（可选同目录的 `references/…`），改完 `make config-check` 再 `kill -HUP <pid>` 才生效。**目录名 = slug = frontmatter 的 `name`**；正文 ≤16 KiB（超了拆成附属文件）、整文件读界 64 KiB、一个 slug 只能有一份文档；`allowed_tools`/`model` 的成员资格**在装配期校验**（T9.4）：越界 = boot 拒启动、reload 保留旧快照（与坏 YAML 同一扇门；插件贡献的技能同判，出口是 `plugins.yaml` 的 `enabled`），而被**不带 principal** 的 deny 规则整工具拦下只报 warning（服务照起）。**`allowed_tools` 是声明不是授权**：运行时能不能用某个工具只由 `permissions.yaml` 的规则与模式决定，权限引擎看不见技能。自检：`make config-check` 的摘要报 `N skill(s)`，`python -m app.config dump` 每条带出处（`operator` / `plugin:<name>`）与 `content_sha256`。**怎么写、评审清单、常见错**（含「附属文件能被读、不能在容器里执行」）一律见 `docs/skills.md` | T9.1（语法/身份/界/冲突）、T9.2（进快照）、T9.3（`skill_load`）、T9.4（引用完整性）、T9.5（`docs/skills.md`） |
-| 一个新子代理 | 新建 `agents/<name>.md`；`tools`/`exclude_tools`、`permission_mode` 需 ∈ 快照允许集（T10.1） | T10.1–T10.3 |
+| 一个新子代理 | 新建 `agents/<name>.md`（文件名 = frontmatter 的 `name`，正文非空且 ≤8 KiB——正文是子 run 每一轮都要付的系统 prompt，不是只付一次的技能正文）。**装配期校验**（T10.1，与技能同一扇门）：`tools` 引用的工具必须在本代际启用、`exclude_tools` 至少要名字存在（两者严格度不同是有意的：白名单是声明、黑名单是护栏），`model` ∈ `provider.allowed_models`，`permission_mode` ∈ `settings.permissions.allowed_modes` 且不被 `policy.disallow_bypass` 拦下，`max_turns`/`timeout_s` ≤ `settings.limits`（子 run 就是一个 run，没有例外档）。越界 = boot 拒启动、reload 保留旧快照；省略的字段继承本代际的值。自检：`make config-check` 摘要报 `N agent(s)`，`python -m app.config dump` 每条带 `origin` 与 `content_sha256` | T10.1（进快照 + 引用完整性）、T10.2（`task` 派生子 run）、T10.3（事件转发与会话 mode 关系） |
 | 一个 MCP server | `mcp.yaml` 加条目；secret 用 `${env:}`；名字会进 `mcp__<server>__<tool>` 命名空间，不得与现有冲突 | T11.1–T11.5 |
 | 一个 hook | `hooks.yaml` 加条目；command target 必须是本目录内、非 world-writable 的脚本（§8.7）；python callable 仅 trusted 插件 | T12.1–T12.3、T1.7 |
 | 一个插件 | 放入 `plugins/<name>/`，在 `plugins.yaml` 声明 enabled/trusted；资源同名冲突跨源报 error（T1.4） | T12.4–T12.6 |

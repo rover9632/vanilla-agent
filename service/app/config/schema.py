@@ -62,6 +62,8 @@ from pydantic import (
     Field,
     SecretStr,
     StringConstraints,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -110,6 +112,31 @@ PositiveFloat = Annotated[float, Field(gt=0)]
 DescriptionStr = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)
 ]
+
+_SLUG_ADAPTER: Final = TypeAdapter(SlugStr)
+
+
+def is_slug(value: object) -> bool:
+    """Whether ``value`` already IS one of these identifiers (asked of the type).
+
+    Needed by whoever validates a resource's *address* — a skill's directory name
+    (:func:`app.skills.frontmatter.parse_skill_file`) and an agent's filename stem
+    (:func:`app.subagents.defs.parse_agent_file`) — before the field model gets a
+    turn. Both places must ask *this* predicate rather than a local regex or a
+    ``str.islower()`` heuristic, because the rule that decides "is ``My_Skill`` a
+    name" is ``SlugStr``'s, and a second spelling of it drifts the day the pattern
+    changes.
+
+    The comparison is against the value *as given*, not the validated result:
+    ``SlugStr`` strips whitespace, and a directory called ``" x "`` is a mis-named
+    directory rather than a slug that needs tidying — accepting it here would only
+    turn the mistake into a confusing name-mismatch further down.
+    """
+    try:
+        return _SLUG_ADAPTER.validate_python(value) == value
+    except ValidationError:
+        return False
+
 
 # ---------------------------------------------------------------------------
 # Enums (values are the YAML vocabulary; spellings reach config files)
@@ -778,23 +805,47 @@ class SkillFrontmatter(BaseModel):
 
 
 class AgentFrontmatter(BaseModel):
-    """YAML frontmatter of ``config/agents/<name>.md`` (§5; consumed by
-    T10.1). Body is the subagent's system prompt. Omitted fields inherit
-    from settings (T10.1 resolves)."""
+    """YAML frontmatter of ``config/agents/<name>.md`` (§5, ADR-008; parsed and
+    indexed by :mod:`app.subagents.defs` / :mod:`app.subagents.index` since T10.1).
+    The body is the subagent's system prompt.
+
+    Every field is a *declaration*, and an omitted one inherits the generation's
+    own value — :func:`app.subagents.index.resolve_agent` is that inheritance
+    (:attr:`model` ← ``settings.provider.model_name``, :attr:`permission_mode` ←
+    ``permissions.yaml default_mode``, :attr:`max_turns` / :attr:`timeout_s` ←
+    ``settings.limits``). What a declaration may NOT do is exceed the generation:
+    ``model`` outside ``allowed_models``, a ``permission_mode`` the deployment
+    forbids, a tool name that does not resolve, and a budget past
+    ``settings.limits`` are all refused by
+    :func:`app.config.refs.agent_reference_issues` on the boot path (T10.1, the
+    same door T9.4 built for skills) — so nothing downstream has to re-judge them.
+    """
 
     model_config = MODEL_CONFIG
 
+    #: Must equal the filename stem (§5's ``agents/<name>.md`` is the address a
+    #: ``task`` call names); checked in :func:`app.subagents.defs.parse_agent_file`.
     name: SlugStr
     description: DescriptionStr
     #: Allowlist (``None`` = inherit) and denylist — mutually exclusive:
     #: "everything except X" and "only X together" do not compose.
+    #: The two are checked at *different* strictness on purpose, and the difference
+    #: is the shape of the claim: an allowlist says "this agent uses X", so naming a
+    #: tool ``tools.yaml`` disables describes a subagent that cannot do the one thing
+    #: it was written for (error); a denylist says "X is gone from this agent", which
+    #: a disabled tool already satisfies (only the NAME has to resolve).
     tools: list[NonEmptyStr] | None = None
     exclude_tools: list[NonEmptyStr] | None = None
     model: NonEmptyStr | None = None
+    #: A sub run is a run, so ``settings.limits.max_turns`` bounds it: declaring
+    #: more is a budget the deployment will not pay (error, T10.1).
     max_turns: PositiveInt | None = None
-    #: §8 allowed_modes / policy membership is cross-checked at snapshot
-    #: build (T10.1/T1.4), same as thread modes.
+    #: §8 ``allowed_modes`` membership and ``policy.disallow_bypass`` are cross-checked
+    #: at snapshot build (:func:`app.config.refs.agent_reference_issues`), same as
+    #: thread modes — a subagent cannot be the hole in a no-bypass deployment.
     permission_mode: PermissionModeInput | None = None
+    #: The sub run's wall-clock budget; ``settings.limits.wall_clock_s`` is its ceiling
+    #: for the same reason as ``max_turns``.
     timeout_s: PositiveFloat | None = None
 
     @model_validator(mode="after")

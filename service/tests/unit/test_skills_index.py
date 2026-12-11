@@ -313,9 +313,13 @@ def test_runtime_layers_do_not_parse_skill_files_themselves(package: str) -> Non
     the old divergence — a sidebar describing files the running snapshot never
     had, and skill bodies that could change underneath an in-flight run (invariant
     #6). Same guard family as the zero-I/O pin on ``ContextBuilder`` and the tool
-    layer's ban on reaching back into the runtime. ``app.api.capabilities`` may
-    still import ``app.config.check`` — agent rows are the disk-reading half until
-    T10.1 gives them an index of their own.
+    layer's ban on reaching back into the runtime.
+
+    T9.2 shipped this with one acknowledged exception — ``app.api.capabilities``
+    still imported ``app.config.check.scan_agents``, because agent rows were the
+    disk-reading half. T10.1 removed the exception (and with it the
+    ``config_dir``/``repo_root`` parameters the router carried for it), so the ban is
+    unconditional from here; the agents twin lives in ``test_subagents_index.py``.
     """
     banned = ("app.skills.frontmatter", "app.skills.index")
     offenders = []

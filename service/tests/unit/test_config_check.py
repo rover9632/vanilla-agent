@@ -27,6 +27,7 @@ import pytest
 from app.config.check import run_config_check
 from app.config.issue import ConfigIssue
 from app.skills.frontmatter import MAX_SKILL_BODY_BYTES
+from app.subagents.defs import MAX_AGENT_BODY_BYTES
 
 SERVICE_DIR = Path(__file__).resolve().parents[2]
 REPO_ROOT = SERVICE_DIR.parent
@@ -921,3 +922,192 @@ def test_app_main_marker_imports_clean_and_boots_uvicorn(
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: calls.append((a, k)))
     assert main() == 0
     assert calls and calls[0][0][0] == "app.main:app"
+
+
+# ---------------------------------------------------------------------------
+# T10.1 — agents are a snapshot field, so what this audit still reports about
+# them arrives through the assembly refusal, and the rows come from the index
+# ---------------------------------------------------------------------------
+
+
+def test_t10_1_grammar_rules_reach_the_audit_surface(tmp_path: Path) -> None:
+    """The agent-side twin of T9.1's case: only the file/tree rules can produce these,
+    and each mistake is one finding (no phantom row, no second complaint).
+    """
+    tree = build_tree(tmp_path, {})
+    write_resource(tree, "config/agents/BAD NAME.md", agent_body("BAD NAME"))
+    write_resource(tree, "config/agents/helper.md", agent_body("other"))
+    write_resource(tree, "config/agents/notes.txt", "stray prose\n")
+    (tree / "config" / "agents" / "nested").mkdir()  # a DIRECTORY in the agents tree
+    issues = errs(check(tree))
+    joined = " | ".join(i.message for i in issues)
+    for fragment in (
+        "is not a valid agent name",
+        "does not match the file name",
+        "is not an agent definition",
+        "single `<name>.md` file",
+    ):
+        assert fragment in joined, fragment
+    assert len(issues) == 4
+    assert all(i.source.startswith("config/agents/") for i in issues)
+
+
+def test_an_empty_agent_body_and_an_oversized_one_are_errors(tmp_path: Path) -> None:
+    tree = build_tree(tmp_path, {})
+    write_resource(
+        tree, "config/agents/hollow.md", "---\nname: hollow\ndescription: d\n---\n"
+    )
+    write_resource(
+        tree,
+        "config/agents/huge.md",
+        "---\nname: huge\ndescription: d\n---\n" + "x" * (MAX_AGENT_BODY_BYTES + 1),
+    )
+    joined = " | ".join(i.message for i in errs(check(tree)))
+    assert "agent body is empty" in joined
+    assert "over the" in joined and "system prompt" in joined
+
+
+def test_agent_mode_and_model_are_two_independent_rules(tmp_path: Path) -> None:
+    """A nesting bug from T1.6 that the move to the boot path fixes for good.
+
+    The old loop put the ``permission_mode`` check INSIDE the ``model`` failure, so an
+    agent with a legal model and a forbidden mode reported nothing at all. The two are
+    separate fields, so the second case is the one that used to disappear.
+    """
+    both = build_tree(tmp_path / "both", {})
+    write_resource(
+        both,
+        "config/agents/a1.md",
+        agent_body("a1", extra="model: not-allowed\npermission_mode: bypass\n"),
+    )
+    paths = {i.path for i in errs(check(both))}
+    assert {"model", "permission_mode"} <= paths
+
+    # A SEPARATE tree: the finding this case exists for is the one that used to vanish,
+    # so it must be the only mode-shaped mistake in its own assembly.
+    mode_only = build_tree(tmp_path / "mode-only", {})
+    write_resource(
+        mode_only,
+        "config/agents/a2.md",
+        agent_body("a2", extra="permission_mode: bypass\n"),
+    )
+    issues = errs(check(mode_only))
+    (hit,) = [i for i in issues if i.path == "permission_mode"]
+    assert "policy.disallow_bypass" in hit.message or "allowed_modes" in hit.message
+    assert [i for i in issues if i.path == "model"] == []
+
+
+def test_an_agent_naming_a_disabled_tool_is_a_check_error(tmp_path: Path) -> None:
+    """The claim-shaped list is checked as a claim: the name resolves, the capability
+    does not exist in this generation.
+    """
+    tree = build_tree(tmp_path, {"tools.yaml": "tools:\n  task: {enabled: false}\n"})
+    write_resource(
+        tree,
+        "config/agents/nester.md",
+        agent_body("nester", extra="tools: [task, read_file]\n"),
+    )
+    issues = errs(check(tree))
+    (hit,) = [i for i in issues if i.path == "tools"]
+    assert "config/tools.yaml disables" in hit.message
+    assert "an agent may narrow the surface" in hit.message
+    assert hit.source == "config/agents/nester.md"
+
+
+def test_an_agent_tool_denied_by_a_rule_warns(tmp_path: Path) -> None:
+    """Same permissions-side overlap T9.4 established for skills, same level: two
+    reviewed files disagreeing is not an illegal config.
+    """
+    tree = build_tree(
+        tmp_path,
+        {"permissions.yaml": 'rules:\n  - effect: deny\n    pattern: "grep"\n'},
+    )
+    write_resource(
+        tree, "config/agents/hunter.md", agent_body("hunter", extra="tools: [grep]\n")
+    )
+    issues = check(tree)
+    (hit,) = [i for i in issues if i.path == "tools"]
+    assert hit.level == "warning"
+    assert "denied outright by the rule" in hit.message
+
+
+def test_cli_check_refuses_an_agent_naming_a_tool_the_roster_disables(
+    tmp_path: Path,
+) -> None:
+    """§9 T10.1's acceptance, on the CLI: 非法工具名/越界 model 在 config-check 报错 —
+    a non-zero exit and the one ERROR line, because an operator's `make config-check`
+    and the service's boot answer with the same words.
+    """
+    tree = build_tree(tmp_path, {})
+    write_resource(
+        tree,
+        "config/agents/typer.md",
+        agent_body("typer", extra="exclude_tools: [no_such_tool]\n"),
+    )
+    result = _run_cli(tree, "check")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "unknown tool reference" in result.stdout
+    assert "config-check: 1 error(s)" in result.stdout
+
+
+def test_cli_check_counts_agents_in_the_summary(tmp_path: Path) -> None:
+    tree = build_tree(tmp_path, {})
+    write_resource(tree, "config/agents/reader.md", agent_body("reader"))
+    write_resource(tree, "config/agents/helper.md", agent_body("helper"))
+    result = _run_cli(tree, "check")
+    assert result.returncode == 0, result.stdout
+    assert "2 agent(s)" in result.stdout
+
+
+def test_cli_dump_reports_agent_rows_from_the_index(tmp_path: Path) -> None:
+    """The rows are a projection of ``snapshot.agents`` now, so they carry what the
+    operator needs and nothing the user-facing view must not: provenance, the content
+    hash, the body's size, and the declared (not resolved) budget fields.
+    """
+    tree = build_tree(tmp_path, {})
+    write_resource(
+        tree,
+        "config/agents/reader.md",
+        agent_body(
+            "reader", extra="max_turns: 4\ntimeout_s: 60\npermission_mode: plan\n"
+        ),
+    )
+    result = _run_cli(tree, "dump", env_extra={"T6_KEY": "SUPERSECRET9999"})
+    assert result.returncode == 0, result.stdout
+    report = json.loads(result.stdout)
+    assert [a["slug"] for a in report["agents"]] == ["reader"]
+    agent = report["agents"][0]
+    assert agent["origin"] == "operator"
+    assert len(agent["content_sha256"]) == 64
+    assert agent["body_bytes"] == len("body")
+    assert agent["max_turns"] == 4 and agent["timeout_s"] == 60
+    assert agent["permission_mode"] == "plan"
+    assert agent["exclude_tools"] is None and agent["tools"] is None
+    # the body itself stays out of the CLI: a dump that copies every prompt is a
+    # second copy of config/, and the operator already has the file
+    assert "test agent" in agent["description"]
+    assert "SUPERSECRET9999" not in result.stdout
+    assert str(tmp_path) not in result.stdout
+
+
+def test_enabled_plugin_agents_reach_the_report_with_provenance(tmp_path: Path) -> None:
+    tree = build_tree(
+        tmp_path,
+        {
+            "plugins.yaml": "plugins:\n"
+            "  - {name: pdf, path: config/plugins/pdf, enabled: true}\n"
+            "  - {name: sleeping, path: config/plugins/sleeping, enabled: false}\n"
+        },
+    )
+    write_resource(tree, "config/agents/mine.md", agent_body("mine"))
+    write_resource(
+        tree, "config/plugins/pdf/agents/pdf-reader.md", agent_body("pdf-reader")
+    )
+    write_resource(tree, "config/plugins/sleeping/agents/nope.md", agent_body("nope"))
+    result = _run_cli(tree, "dump")
+    assert result.returncode == 0, result.stdout
+    report = json.loads(result.stdout)
+    assert [(a["slug"], a["origin"]) for a in report["agents"]] == [
+        ("mine", "operator"),
+        ("pdf-reader", "plugin:pdf"),
+    ]

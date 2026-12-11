@@ -34,7 +34,12 @@ capability this build cannot honour. Since T9.2 the snapshot is also where the
 ``config/`` **resource trees** live: :func:`app.skills.index.scan_skill_index` runs inside assembly, so
 ``snapshot.skills`` is one answer per assembly — with its bodies, its display
 paths and its content hashes — and a bad skill refuses the snapshot exactly like
-a bad document does. The startup-only ``CONFIG_PERMISSIVE=1``
+a bad document does. **T10.1 repeats both halves for agents**: ``snapshot.agents``
+(:func:`app.subagents.index.scan_agent_index`) is scanned in the same assembly, and
+:func:`app.config.refs.agent_reference_issues` runs beside the skill judge, so an
+``agents/<name>.md`` naming a tool this generation does not have, a model it does not
+offer, a forbidden mode, or a budget past ``settings.limits`` now refuses the boot
+instead of merely complaining in the audit. The startup-only ``CONFIG_PERMISSIVE=1``
 escape hatch mentioned in §4 is deliberately NOT consumed here: refusing to
 boot is the startup wiring's policy (T1.8), not the snapshot builder's.
 
@@ -65,7 +70,7 @@ from app.config.merge import (
     merge_contributions,
     operator_displays,
 )
-from app.config.refs import skill_reference_issues
+from app.config.refs import agent_reference_issues, skill_reference_issues
 from app.config.schema import (
     HookConfig,
     MCPConfig,
@@ -78,6 +83,7 @@ from app.config.schema import (
 from app.config.trust import apply_trust
 from app.core.clock import get_clock
 from app.skills.index import SkillIndex, scan_skill_index
+from app.subagents.index import AgentIndex, scan_agent_index
 
 __all__ = [
     "ConfigIssue",  # §4 nominal home; class object lives in app.config.issue
@@ -141,6 +147,14 @@ class ConfigSnapshot:
     #: Defaults to empty because the agent-layer fixtures build snapshots by hand;
     #: :func:`assemble_snapshot` never leaves it that way.
     skills: SkillIndex = dataclasses.field(default_factory=SkillIndex)
+    #: The subagent definitions this assembly found (§4's ``agents: AgentIndex``,
+    #: T10.1): scanned from ``config/agents`` plus each enabled plugin's ``agents/``
+    #: inside :func:`assemble_snapshot`, with bodies, display paths and content
+    #: hashes. Same contract as :attr:`skills`, and for the same reason — T10.2's
+    #: ``task`` tool builds a child run from an entry here, so a definition read off
+    #: disk at spawn time would let a commit landing mid-run change what an in-flight
+    #: parent's child *is* (invariant #6).
+    agents: AgentIndex = dataclasses.field(default_factory=AgentIndex)
     #: Load-time findings that survived into a usable config (warnings).
     #: Error-level findings never reach a snapshot: loading refuses instead.
     issues: tuple[ConfigIssue, ...] = ()
@@ -187,13 +201,15 @@ class ConfigSnapshot:
         Collects everything, raises nothing (§4). Three families live here because
         only the assembled view can answer them: the permission-mode pairs (T1.3),
         same-name conflicts, which the merge layer already refused on the way in
-        (T1.4), and — since T9.4 — **skill reference integrity**
-        (:func:`app.config.refs.skill_reference_issues`): a ``SKILL.md`` that names a
-        tool this generation disables, or a model it does not offer, describes a
-        capability the runtime will not have, and plan §8.5's "must pass snapshot
-        validation" means the boot path refuses rather than logs. Agents are not a
-        snapshot field yet, so their references stay check-time until T10.1 gives
-        them an index; the same helper judges both.
+        (T1.4), and — since T9.4 for skills and T10.1 for agents — **resource
+        reference integrity** (:func:`app.config.refs.skill_reference_issues`,
+        :func:`app.config.refs.agent_reference_issues`): a ``SKILL.md`` or an
+        ``agents/<name>.md`` that names a tool this generation disables, a model it
+        does not offer, a mode it forbids, or a budget past ``settings.limits``
+        describes a capability the runtime will not have, and plan §8.5's "must pass
+        snapshot validation" means the boot path refuses rather than logs. The two
+        share one grammar in :mod:`app.config.refs` precisely so that "is this a legal
+        reference" cannot answer differently for the two resource kinds.
 
         Errors here are what :func:`assemble_snapshot` turns into a
         :class:`ConfigLoadError`, and what :meth:`ConfigStore.swap` rejects a reload
@@ -225,6 +241,7 @@ class ConfigSnapshot:
                 )
             )
         issues.extend(skill_reference_issues(self))
+        issues.extend(agent_reference_issues(self))
         return issues
 
 
@@ -292,7 +309,18 @@ def assemble_snapshot(
         repo_root=repo_root,
         plugins=finals["plugins"],
     )
-    all_issues = (*loaded.issues, *overlays.issues, *outcome.issues, *skill_issues)
+    agents, agent_issues = scan_agent_index(
+        config_dir=config_dir,
+        repo_root=repo_root,
+        plugins=finals["plugins"],
+    )
+    all_issues = (
+        *loaded.issues,
+        *overlays.issues,
+        *outcome.issues,
+        *skill_issues,
+        *agent_issues,
+    )
     snapshot = ConfigSnapshot(
         version=version,
         loaded_at=get_clock().now(),
@@ -304,6 +332,7 @@ def assemble_snapshot(
         mcp=outcome.mcp,
         plugins=finals["plugins"],
         skills=skills,
+        agents=agents,
         issues=tuple(i for i in all_issues if i.level == "warning"),
         rule_origins=outcome.rule_origins,
         hook_origins=outcome.hook_origins,

@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**60 / 82 TODO 完成**（r3.73）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅），下一项 **T10.1**（`AgentIndex` 进 snapshot，M10 Subagents 开篇）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M8）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**61 / 82 TODO 完成**（r3.75）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 已开**（T10.1 ✅），下一项 **T10.2**（`task` 工具 + `spawn.py`：子 run 的派生与预算护栏）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M9）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -260,12 +260,13 @@ def estimate_tokens(text) -> int             # chars/4；只用于水位，预�
 # 三条归属决定（实现已钉死，改动等于改契约）：
 # · 取料：system prompt = persona + 环境 + 权限模式 + tool catalog 摘要 + skills 索引 +
 #   untrusted 声明六段。tools 由 T6.1 投影后传入、skills 由 T9.2 的 SkillIndex 传入、
-#   persona 是**代码常量**（voice ≠ capability，走代码评审；T10.1 用 persona= 注入子 agent 正文）。
+#   persona 是**代码常量**（voice ≠ capability，走代码评审；T10.1 把 agents 正文放进快照，
+#   经 persona= 注入子 run 的是 T10.2 的派生路径）。
 #   本模块零 I/O（AST 守卫），故同快照渲染逐字节一致、宿主事实不进 prompt。
 #   catalog/index 里**别人写的文本**（MCP tools/list 的 description、插件 skill frontmatter）走
 #   `_data_line`：取首行 + 截断 + 中和本 tag —— 否则第三方能在"可信的那半"里关掉 §8.5 的隔离区，
 #   且无需改配置或 reload。skills 段的成立条件不是 `tools.yaml` 的开关，而是**本次请求的 catalog
-#   里真有 `skill_load`**（T10.1 的子集会收窄工具集，promise 一个不存在的工具 = 每轮 tool-not-found）。
+#   里真有 `skill_load`**（T10.2 的子集会收窄工具集，promise 一个不存在的工具 = 每轮 tool-not-found）。
 # · mode 的读者（T8.4 起是**三个**）：引擎、系统提示词、装配的出生值，全部经
 #   permissions/thread_modes.resolve_thread_mode —— 一个内存覆盖 + 一个行值，两处各判一次就会
 #   让 prompt 描述一档、引擎执行另一档（modes.py 的契约就是"MODE_NOTES 每句话都为真"）。
@@ -954,7 +955,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T10.1 | `subagents/defs.py`：`config/agents/<name>.md` frontmatter（name、description、tools/exclude_tools、model、max_turns、permission_mode、timeout_s）→ `AgentIndex` 进 snapshot；非法工具名/越界 model 在 config-check 报错 | 单测：非法 tools 报错、默认值继承 settings、bypass mode 被 policy 拒 | ⬜ |
+| T10.1 | `subagents/defs.py`：`config/agents/<name>.md` frontmatter（name、description、tools/exclude_tools、model、max_turns、permission_mode、timeout_s）→ `AgentIndex` 进 snapshot；非法工具名/越界 model 在 config-check 报错。**落地**：新 `app/subagents/`（`defs.py` = 文件与树：文件名即地址（先判名合法再判 `name` 等于它）、正文非空且 ≤ **8 KiB**（与技能的 16 KiB 不同数：正文是子 run **每一轮**的 system prompt，技能正文只付一次）、跨根同名一文档一胜者；`index.py` = `AgentEntry{doc, origin}` + `AgentIndex`（按 name 排序且唯一，`__post_init__` 钉成结构）+ `scan_agent_index`（`config/agents` + 每个 **enabled** 插件的 `agents/`，根去重）+ `resolve_agent`→`ResolvedAgent`：**"省略即继承"的唯一作者**（model←`provider.model_name`、permission_mode←`permissions.yaml default_mode`（不是 `allowed_modes`——T7.1 关掉的 double write 不许从子代理这侧开回来）、max_turns/timeout_s←`settings.limits`；不夹取不复判））。扫描发生在 `assemble_snapshot` 内部（与 skills 同一扇门：坏 agent ⇒ 拒启动、reload 保留旧快照且不消耗版本号）。**引用完整性搬进 `app/config/refs.py::agent_reference_issues`** 并由 `ConfigSnapshot.validate()` 调用 ⇒ config-check 经装配拒绝报同一批 finding，而 `check.py` 自己的 agent 循环、`scan_agents`、`_reference_issues` 的 `config_dir` 参数一并删除（顺带修掉一处既有缺陷：`permission_mode` 的判定原先嵌在 `model` 失败分支里，模型合法而模式非法时**一条都不报**）。两种严格度是刻意的：`tools` 白名单是声明形（引用的工具须本代际启用 ⇒ 越界 error），`exclude_tools` 是护栏形（只需名字能解析）。另有两条只属于 agent 的门：`permission_mode` 被 `policy.disallow_bypass` 拦下时报**指向 policy** 的 finding（不是"不在 allowed_modes"——该改的文件不同），`max_turns`/`timeout_s` 超过 `settings.limits` 即 error（子 run 就是一个 run，没有例外档，且没有任何环节会夹取）。读面全部改接：`/capabilities` 的 agent 行与 `dump`/`report` 都读 `snapshot.agents`（rows 多 `origin`/`content_sha256`/`body_bytes` 与四个声明值），`app.api.capabilities` 的 `config_dir`/`repo_root` 参数与 `build_router` 的两个关键字随之消失（该路由器自此只是 `store.current` 的一次读），`check` 摘要多报 `N agent(s)`。守卫：`app/api`/`app/agent` 不许 import `app.subagents.*`；`app/permissions/**` 不许 import 它、不许读 `.agents` 属性、不许出现 `exclude_tools` 字面量（§8.5"声明不授权"的第二半）；栅栏仍只有一个作者（`defs.py` 复用 `read_resource_file`，该函数由 `_read_and_split` 转正、`read_frontmatter_file` 随最后一个调用者删除）。`is_slug` 上收到 `app/config/schema.py`（与 `SlugStr` 同源），`is_skill_slug` 改为薄封装| 单测：非法 tools 报错、默认值继承 settings、bypass mode 被 policy 拒（三条各有直接用例）。**验证**：见 [progress.md](progress.md) §2 T10.1 | ✅ |
 | T10.2 | `task` 工具 + `spawn.py`：子 `run(parent_run_id)`、独立 context（只带 prompt）、depth/并发/wall-clock 预算护栏、`task` 默认从子工具集排除 | 集成：父→子→结果作为 tool_result；depth 超限被拒 | ⬜ |
 | T10.3 | `forward.py`：子事件带 `source_run_id` 汇入父流；子权限请求上抛给同一用户；父取消传播到子；**并定死子 run 与 T8.4 会话 mode 的关系**——`ThreadModeStore` 的 key 是 `(user, thread, 代次)`，子 run 与父共享同一 thread，故默认会共享同一生效档：要么显式继承（并在子被批时不悄悄改写父），要么给子一个独立作用域，二选一都得写在这里 | e2e：同一 SSE 里看到子流并在父级弹窗审批；取消父即停子 | ⬜ |
 | T10.4 | `todo_write` 工具（thread 级 TODO）+ 前端 TracePanel（父子 run 树、耗时、token、事件时间线、`config_version` 显示） | 手动 + 单测（todo 状态机） | ⬜ |

@@ -13,20 +13,21 @@ adds the checks that are CHECK-time policy rather than boot-time schema
   (prompt bodies may quote data URIs; config values may not). Escape
   hatch: a line carrying ``config-check:ignore`` is skipped — greppable
   and rare by policy.
-- **reference integrity** — declared things must exist and be live:
-  skill resources parse through :mod:`app.skills.frontmatter` (T9.1: the strict
-  T1.1 model, the slug identity rules, the two size bounds, one slug one
-  document) and agents through that module's fence reader; skill
-  ``allowed_tools``/``model`` membership against the ENABLED tool set and
-  ``provider.allowed_models`` (§3's "skill 引用了被关掉的
-  工具" CI example — narrowing, never widening) is judged on the BOOT path by
-  :mod:`app.config.refs` inside :meth:`ConfigSnapshot.validate` since T9.4, so this
-  audit reports those findings through the pipeline's refusal rather than re-deriving
-  them; agent tool/model/
-  permission_mode inside the allowed sets (T10.1's rules, at check time);
-  permission-rule patterns name known tools/servers on their literal
-  segments; plugin directories exist (manifest depth stays T12.4);
-  command hook scripts exist (executability/world-writable stay T1.7).
+- **reference integrity** — declared things must exist and be live. Both resource
+  kinds are judged on the BOOT path, by :mod:`app.config.refs` inside
+  :meth:`ConfigSnapshot.validate`: skills since T9.4 (``allowed_tools``/``model``
+  against the ENABLED tool set and ``provider.allowed_models`` — §3's "skill 引用了被
+  关掉的工具" CI example, narrowing never widening), agents since T10.1
+  (``tools``/``exclude_tools``/``model``/``permission_mode`` plus
+  ``max_turns``/``timeout_s`` against ``settings.limits``). Neither is re-derived here:
+  this audit reports those findings through the pipeline's refusal, and a snapshot that
+  assembled at all has already been found clean. What this stage still judges is what
+  the snapshot cannot: permission-rule patterns naming known tools/servers on their
+  literal segments, plugin directories existing (manifest depth stays T12.4), and
+  command hook scripts existing (executability/world-writable stay T1.7). The resource
+  *grammars* are not re-checked here either — :mod:`app.skills.frontmatter` (T9.1) and
+  :mod:`app.subagents.defs` (T10.1) run inside assembly, so a bad ``SKILL.md`` or
+  ``agents/<name>.md`` reaches the operator as a load refusal, not as an audit line.
 - **§8.11 listen gate** — ``registration.open`` with a non-loopback
   ``LISTEN_ADDR`` is an ERROR; open registration with the listen address
   undeclared is a WARNING — the check never guesses the bind (the T13.6
@@ -78,7 +79,6 @@ from app.config.loader import (
     load_config_files,
     load_local_overlays,
     resolve_repo_relative,
-    validate_model,
 )
 from app.config.refs import (
     check_tool_reference,
@@ -86,7 +86,6 @@ from app.config.refs import (
     mcp_server_state,
 )
 from app.config.schema import (
-    AgentFrontmatter,
     HookKind,
     PermissionEffect,
     SandboxConfig,
@@ -99,7 +98,6 @@ from app.permissions.rules import (
     PatternSyntaxError,
     parse_pattern,
 )
-from app.skills.frontmatter import read_frontmatter_file
 
 #: Stand-in value for unset env references during the audit ONLY.
 CHECK_PLACEHOLDER: Final = "config-check://placeholder-not-a-real-secret"
@@ -195,137 +193,32 @@ def _is_loopback_host(host: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Agent scanning (shared with `python -m app.config dump`). Skills are a
-# snapshot field since T9.2 — see `app.skills.index` — so nothing here walks
-# `config/skills` any more.
-# ---------------------------------------------------------------------------
-
-
-def scan_agents(
-    config_dir: Path, *, repo_root: Path
-) -> tuple[list[dict[str, Any]], list[ConfigIssue]]:
-    """Parse ``agents/*.md`` frontmatter into dump-ready rows + findings.
-
-    Owns no grammar of its own since T9.1: the fence comes from
-    :func:`app.skills.frontmatter.read_frontmatter_file` (the same reader skills
-    use, so an agent document cannot be judged by a laxer YAML stage than a skill)
-    and the field rules from the T1.1 ``AgentFrontmatter`` model through the
-    loader's ``validate_model``.
-
-    The identity rule is still T1.6's — a mismatched ``name`` is reported but the
-    row survives — and that asymmetry with skills is deliberate, not an oversight:
-    agents are not yet a snapshot field (T10.1 gives them ``AgentIndex``), so
-    there is nothing to refuse. When T10.1 lands, this becomes a projection of the
-    index the way skills already are.
-    """
-    rows: list[dict[str, Any]] = []
-    issues: list[ConfigIssue] = []
-
-    agents_dir = config_dir / "agents"
-    for path in sorted(agents_dir.glob("*.md")) if agents_dir.is_dir() else []:
-        stem = path.stem
-        source = display_name(path, config_dir, repo_root)
-        data, _body, read_issues = read_frontmatter_file(path, source=source)
-        if data is None:
-            issues.extend(read_issues)
-            continue
-        agent, model_issues = validate_model(AgentFrontmatter, data, source)
-        if agent is None:
-            issues.extend(model_issues)
-            continue
-        if agent.name != stem:
-            issues.append(
-                ConfigIssue.error(
-                    source,
-                    "name",
-                    f"frontmatter name {agent.name!r} does not match the file "
-                    f"name {stem!r}",
-                )
-            )
-        rows.append(
-            {
-                "kind": "agent",
-                "slug": stem,
-                "source": source,
-                "name": agent.name,
-                "description": agent.description,
-                "tools": agent.tools,
-                "exclude_tools": agent.exclude_tools,
-                "model": agent.model,
-                "permission_mode": agent.permission_mode.value
-                if agent.permission_mode
-                else None,
-            }
-        )
-    return rows, issues
-
-
-# ---------------------------------------------------------------------------
 # Reference integrity
 # ---------------------------------------------------------------------------
 
 
 def _reference_issues(
-    snapshot: ConfigSnapshot, *, config_dir: Path, repo_root: Path
+    snapshot: ConfigSnapshot, *, repo_root: Path
 ) -> list[ConfigIssue]:
-    """Check-time reference integrity: the names the not-yet-assembled things use.
+    """Check-time reference integrity: the names nothing assembles a model for.
 
-    Skills are absent from here on purpose (T9.4). Their references are judged by
-    :func:`app.config.refs.skill_reference_issues` inside
+    Both resource kinds are absent from here on purpose (T9.4 for skills, T10.1 for
+    agents). Their references are judged by :mod:`app.config.refs` inside
     :meth:`app.config.snapshot.ConfigSnapshot.validate`, so a snapshot that assembled at
     all has already been found clean — and when it did NOT assemble, this stage is
     skipped entirely while ``run_config_check`` still reports the same findings through
-    the :class:`app.config.snapshot.ConfigLoadError` it caught. Duplicating the loop here
-    would be a second author of one judgement, and the only thing it could add is a
-    disagreement.
+    the :class:`app.config.snapshot.ConfigLoadError` it caught. Duplicating either loop
+    here would be a second author of one judgement, and the only thing it could add is a
+    disagreement — which is also why ``config_dir`` is no longer a parameter: reading
+    ``config/agents`` off disk was this function's last use of it.
 
-    What is left is exactly what the snapshot cannot answer yet: agents (no
-    ``AgentIndex`` until T10.1, so they are still read off disk here), permission-rule
-    patterns, plugin directories and hook scripts.
+    What is left is exactly what the snapshot cannot answer: permission-rule patterns,
+    plugin directories and hook scripts — names in reviewed files that point at the
+    filesystem rather than at another config value.
     """
     issues: list[ConfigIssue] = []
     enabled = enabled_tool_names(snapshot.tools)
     servers = mcp_server_state(snapshot.mcp)
-
-    rows, resource_issues = scan_agents(config_dir, repo_root=repo_root)
-    issues.extend(resource_issues)
-
-    allowed_modes = [m.value for m in snapshot.settings.permissions.allowed_modes]
-    allowed_models = snapshot.settings.provider.effective_allowed_models
-    for row in rows:
-        source = row["source"]
-        refs = [*(row["tools"] or ()), *(row["exclude_tools"] or ())]
-        for ref in refs:
-            check_tool_reference(
-                ref,
-                where=source,
-                path="toolset",
-                enabled=enabled,
-                servers=servers,
-                must_be_enabled=False,
-                issues=issues,
-            )
-        if row["model"] is not None and row["model"] not in allowed_models:
-            issues.append(
-                ConfigIssue.error(
-                    source,
-                    "model",
-                    f"agent model {row['model']!r} is not in provider."
-                    "allowed_models (T10.1 rule at check time)",
-                )
-            )
-            if (
-                row["permission_mode"] is not None
-                and row["permission_mode"] not in allowed_modes
-            ):
-                issues.append(
-                    ConfigIssue.error(
-                        source,
-                        "permission_mode",
-                        f"agent permission_mode {row['permission_mode']!r} is "
-                        "not in settings.permissions.allowed_modes",
-                    )
-                )
 
     def _walk_rules(rules: Sequence[Any], source: str) -> None:
         for index, rule in enumerate(rules):
@@ -357,7 +250,9 @@ def _reference_issues(
             # Exact names (builtin or `mcp__srv__tool`) and `mcp__srv__*`
             # (whose trailing "" segment the ref checker ignores) all go
             # through the shared reference integrity; rules are guards, not
-            # grants, so a disabled target stays `must_be_enabled=False`.
+            # grants, so a disabled target stays `must_be_enabled=False` (and
+            # `subject` is inert for that reason — the one message that uses it
+            # is the disabled-tool diagnosis, which cannot fire here).
             check_tool_reference(
                 parsed.tool,
                 where=source,
@@ -365,6 +260,7 @@ def _reference_issues(
                 enabled=enabled,
                 servers=servers,
                 must_be_enabled=False,
+                subject="a permission rule",
                 issues=issues,
             )
             if (
@@ -757,9 +653,7 @@ def run_config_check(
     issues.extend(_unknown_files(config))
 
     if snapshot is not None:
-        issues.extend(
-            _reference_issues(snapshot, config_dir=config, repo_root=repo_root)
-        )
+        issues.extend(_reference_issues(snapshot, repo_root=repo_root))
         trust_findings = check_config_trust(
             config, hooks=snapshot.hooks.hooks, repo_root=repo_root
         )

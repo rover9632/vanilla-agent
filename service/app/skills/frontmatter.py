@@ -6,7 +6,7 @@ and that an unknown key is an error. What a pydantic model cannot say is
 everything that needs the *file* or the *tree* rather than a mapping, and those
 rules are what lives here:
 
-- **the fence** (:func:`split_frontmatter`, :func:`read_frontmatter_file`) —
+- **the fence** (:func:`split_frontmatter`, :func:`read_resource_file`) —
   ``---\\n<yaml>\\n---\\n<body>``. The YAML half runs through
   :func:`app.config.loader.parse_yaml_document`, so frontmatter inherits config's
   strictness: duplicate keys, a non-mapping document and a second document are
@@ -66,11 +66,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from pydantic import TypeAdapter, ValidationError
-
 from app.config.issue import ConfigIssue
 from app.config.loader import parse_yaml_document, validate_model
-from app.config.schema import SkillFrontmatter, SlugStr
+from app.config.schema import SkillFrontmatter, is_slug
 
 __all__ = [
     "MAX_RESOURCE_FILE_BYTES",
@@ -79,7 +77,7 @@ __all__ = [
     "SkillDoc",
     "is_skill_slug",
     "parse_skill_file",
-    "read_frontmatter_file",
+    "read_resource_file",
     "scan_skills",
     "split_frontmatter",
 ]
@@ -90,10 +88,12 @@ __all__ = [
 #: walking past it.
 SKILL_FILENAME: Final = "SKILL.md"
 
-#: Read bound for any config *resource* file (skills now; agents inherit it with
-#: T10.1, which is why the name is not skill-specific). The frontmatter gets the
-#: difference between this and :data:`MAX_SKILL_BODY_BYTES`, and is bounded
-#: field-by-field in ``app/config/schema.py`` besides.
+#: Read bound for any config *resource* file — skills and (since T10.1) agents both
+#: come through :func:`read_resource_file`, which is why the name is not
+#: skill-specific. The frontmatter gets the difference between this and the body
+#: bound (:data:`MAX_SKILL_BODY_BYTES` here, ``MAX_AGENT_BODY_BYTES`` in
+#: :mod:`app.subagents.defs`), and is bounded field-by-field in
+#: ``app/config/schema.py`` besides.
 MAX_RESOURCE_FILE_BYTES: Final = 64 * 1024
 
 #: Body bound — the injected quantity. See the module docstring for the
@@ -102,8 +102,6 @@ MAX_SKILL_BODY_BYTES: Final = 16 * 1024
 
 _FENCE: Final = "---\n"
 _FENCE_CLOSE: Final = "\n---\n"
-
-_SLUG_ADAPTER: Final = TypeAdapter(SlugStr)
 
 
 @dataclass(frozen=True)
@@ -151,23 +149,20 @@ class SkillDoc:
 def is_skill_slug(value: object) -> bool:
     """Whether ``value`` may be a skill slug (= a skill directory name).
 
-    Asked of the schema rather than of a local regex on purpose: ``SlugStr`` is
-    already the type ``SkillFrontmatter.name`` is checked against, and the
-    directory rule must be *the same rule* or the two halves of the identity
-    check can disagree about what a legal name is. The comparison against
-    ``value`` itself is not redundant: ``SlugStr`` strips whitespace, and a
-    directory called ``" x "`` is a mis-named directory, not a slug that happens
-    to need tidying — accepting it here would only turn the mistake into a
-    confusing ``name`` mismatch further down.
+    A named wrapper on :func:`app.config.schema.is_slug` rather than a second
+    implementation: ``SlugStr`` is already the type ``SkillFrontmatter.name`` is
+    checked against, and the directory rule must be *the same rule* or the two
+    halves of the identity check can disagree about what a legal name is. The
+    wrapper exists because "is this directory a skill slug" is the question this
+    module answers, and a caller reading ``is_skill_slug(directory.name)`` should
+    not have to know that agent filenames ask the identical question of the
+    identical type (T10.1 calls :func:`app.config.schema.is_slug` for that one).
     """
-    try:
-        return _SLUG_ADAPTER.validate_python(value) == value
-    except ValidationError:
-        return False
+    return is_slug(value)
 
 
 # ---------------------------------------------------------------------------
-# The fence (shared with agents — T10.1 reads its frontmatter through here)
+# The fence (shared: agents/*.md reads through here too, T10.1)
 # ---------------------------------------------------------------------------
 
 
@@ -177,7 +172,7 @@ def split_frontmatter(
     """Split ``---\\n<yaml>\\n---\\n<body>`` into ``(mapping, body, issues)``.
 
     ``mapping`` is ``None`` whenever ``issues`` is non-empty, so a caller tests
-    one thing. The pure-text half of :func:`read_frontmatter_file`; separate
+    one thing. The pure-text half of :func:`read_resource_file`; separate
     because the fence rules are worth testing without a filesystem, and because a
     caller that already holds the text (a plugin that inlines a skill, T12.4)
     should not have to write it to disk to validate it.
@@ -243,16 +238,23 @@ def split_frontmatter(
     return data, text[end + len(_FENCE_CLOSE) :].strip("\n"), []
 
 
-def _read_and_split(
+def read_resource_file(
     path: Path, *, source: str
 ) -> tuple[bytes | None, dict[str, Any] | None, str, list[ConfigIssue]]:
-    """One read of one file: bound → decode → fence.
+    """One read of one config *resource* file: bound → decode → fence.
 
     Returns ``(raw, mapping, body, issues)``; ``mapping`` is ``None`` whenever
     ``issues`` is non-empty, so a caller tests one thing. Single author on purpose
     — a skill and an agent document must not be able to disagree about what a
     too-large or undecodable file means, and the raw bytes come back alongside so
-    a content hash describes exactly the bytes the body came from.
+    a content hash describes exactly the bytes the body came from (skills hash them
+    in :func:`parse_skill_file`; agents in :func:`app.subagents.defs.parse_agent_file`).
+
+    Public since T10.1, when the agent grammar became its second consumer — and the
+    bytes-carrying shape is the only one now, because the previous ``read_frontmatter_file``
+    (same call minus ``raw``) lost its last caller when ``config-check`` stopped reading
+    ``agents/*.md`` off disk. Two spellings of one read is how the two resources drift
+    apart on what a too-large file means.
     """
     try:
         with path.open("rb") as handle:
@@ -299,18 +301,6 @@ def _read_and_split(
         )
     data, body, issues = split_frontmatter(text, source=source)
     return raw, data, body, issues
-
-
-def read_frontmatter_file(
-    path: Path, *, source: str
-) -> tuple[dict[str, Any] | None, str, list[ConfigIssue]]:
-    """Read one resource file and split it — the size/encoding rules ride along.
-
-    The shape every consumer wants when it does not care about bytes; skills use
-    :func:`parse_skill_file`, which keeps them for the hash.
-    """
-    _raw, data, body, issues = _read_and_split(path, source=source)
-    return data, body, issues
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +357,7 @@ def parse_skill_file(
         # Before the read: the address is wrong, and no field of the document can
         # be trusted to mean anything until it is not.
         return None, [_directory_issue(slug, source)]
-    raw, data, body, issues = _read_and_split(path, source=source)
+    raw, data, body, issues = read_resource_file(path, source=source)
     if data is None or raw is None:
         return None, issues
     frontmatter, model_issues = validate_model(SkillFrontmatter, data, source)

@@ -31,6 +31,7 @@ from app.config.schema import (
 from app.config.snapshot import ConfigSnapshot
 from app.core.clock import DEFAULT_FAKE_START
 from app.skills.index import SkillIndex
+from app.subagents.index import AgentIndex
 from app.tools.base import (
     TOOL_ARGS_MODEL_CONFIG,
     ToolContext,
@@ -68,6 +69,7 @@ def make_snapshot(
     version: int = 1,
     sandbox: dict[str, Any] | None = None,
     skills: Any = None,
+    agents: Any = None,
 ) -> ConfigSnapshot:
     """A snapshot with only what a tool test needs set explicitly.
 
@@ -98,6 +100,7 @@ def make_snapshot(
         mcp=mcp,
         plugins=PluginsConfig(),
         skills=skills if skills is not None else SkillIndex(),
+        agents=agents if agents is not None else AgentIndex(),
         # ConfigSnapshot.__post_init__ requires provenance aligned 1:1 with the
         # merged entries, exactly as the merge layer (T1.4) produces it.
         mcp_origins=tuple(

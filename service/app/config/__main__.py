@@ -89,11 +89,13 @@ def cmd_check(args: argparse.Namespace) -> int:
     _print_issues(issues)
     errors = [i for i in issues if i.level == "error"]
     warnings = [i for i in issues if i.level == "warning"]
-    # T9.2 adds the skill count: after editing a SKILL.md, "did it get picked up"
-    # is the question, and the documents' file count cannot answer it (the resource
-    # trees are deliberately not in `sources`, which tracks roster documents).
+    # T9.2 adds the skill count (and T10.1 the agent count): after editing a
+    # SKILL.md or an agents/*.md, "did it get picked up" is the question, and the
+    # documents' file count cannot answer it (the resource trees are deliberately not
+    # in `sources`, which tracks roster documents).
     tail = (
-        f"assembled from {len(snapshot.sources)} files, {len(snapshot.skills)} skill(s)"
+        f"assembled from {len(snapshot.sources)} files, "
+        f"{len(snapshot.skills)} skill(s), {len(snapshot.agents)} agent(s)"
         if snapshot
         else "core pipeline REFUSED assembly"
     )
@@ -149,12 +151,48 @@ def _skill_rows(snapshot: ConfigSnapshot) -> list[dict[str, Any]]:
     return rows
 
 
-def _report(
-    snapshot: ConfigSnapshot, *, repo_root: Path, config_dir: Path
-) -> dict[str, Any]:
+def _agent_rows(snapshot: ConfigSnapshot) -> list[dict[str, Any]]:
+    """Agent rows for dump/report — a projection of ``snapshot.agents`` (T10.1).
+
+    The same operator-facing extras the skill rows carry: ``origin`` (which tree
+    authored this definition), ``content_sha256`` ("is the running snapshot the one my
+    commit describes"), and ``body_bytes`` — here more than a size note, because an
+    agent body is a system prompt that the child run pays for on EVERY turn, so a
+    large one is a budget fact. The declared budget fields are included and the
+    resolved ones are not: a dump describes the config tree, and
+    :func:`app.subagents.index.resolve_agent` is the runtime's answer to what the tree
+    means for one generation. The body itself stays out of the report, same as a skill's.
+    """
+    rows: list[dict[str, Any]] = []
+    for entry in snapshot.agents:
+        doc = entry.doc
+        agent = doc.frontmatter
+        rows.append(
+            {
+                "kind": "agent",
+                "slug": doc.name,
+                "source": doc.source,
+                "origin": entry.origin,
+                "content_sha256": doc.content_sha256,
+                "body_bytes": doc.body_bytes,
+                "name": agent.name,
+                "description": agent.description,
+                "tools": agent.tools,
+                "exclude_tools": agent.exclude_tools,
+                "model": agent.model,
+                "max_turns": agent.max_turns,
+                "timeout_s": agent.timeout_s,
+                "permission_mode": (
+                    agent.permission_mode.value if agent.permission_mode else None
+                ),
+            }
+        )
+    return rows
+
+
+def _report(snapshot: ConfigSnapshot) -> dict[str, Any]:
     skills = _skill_rows(snapshot)
-    rows, _scan_issues = checks.scan_agents(config_dir, repo_root=repo_root)
-    agents = rows
+    agents = _agent_rows(snapshot)
     catalog = snapshot.tools.tools
     enabled = sorted(
         n for n in sorted(type(catalog).model_fields) if getattr(catalog, n).enabled
@@ -249,7 +287,7 @@ def cmd_dump(args: argparse.Namespace) -> int:
         return 1
     print(
         json.dumps(
-            _report(snapshot, repo_root=repo_root, config_dir=config_dir),
+            _report(snapshot),
             indent=2,
             ensure_ascii=False,
             default=str,
@@ -285,11 +323,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         },
         # the snapshot may exist even with errors (audit placeholders);
         # startup semantics are in the errors count above.
-        "snapshot": (
-            _report(snapshot, repo_root=repo_root, config_dir=config_dir)
-            if snapshot is not None
-            else None
-        ),
+        "snapshot": (_report(snapshot) if snapshot is not None else None),
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
     return 1 if errors else 0

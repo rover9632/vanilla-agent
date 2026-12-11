@@ -30,13 +30,13 @@ import yaml
 
 from app.config.schema import (
     BUILTIN_TOOL_NAMES,
-    AgentFrontmatter,
     NetworkMode,
     PermissionMode,
     SkillFrontmatter,
 )
 from app.config.snapshot import ConfigSnapshot, load_config
 from app.skills.frontmatter import MAX_SKILL_BODY_BYTES, SKILL_FILENAME
+from app.subagents.defs import MAX_AGENT_BODY_BYTES
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
@@ -156,6 +156,29 @@ async def test_shipped_skills_are_in_the_snapshot_index() -> None:
         assert entry.doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
         assert entry.doc.body.startswith(f"# {slug}")
         assert entry.doc.frontmatter.allowed_tools  # narrows the surface, never widens
+
+
+#: The shipped subagent definitions (T10.1's roster: one example that demonstrates the
+#: narrow-by-exclusion shape, since `tools` and `exclude_tools` cannot both appear).
+SHIPPED_AGENTS = ("reader",)
+
+
+async def test_shipped_agents_are_in_the_snapshot_index() -> None:
+    """The same claim the skill case makes, one layer over: the running snapshot lists
+    the definitions the commit describes, with provenance and a content hash, so "did my
+    agents/*.md edit take effect" has an answer that is not a file walk."""
+    snap = await snapshot()
+    assert snap.agents.names == SHIPPED_AGENTS
+    for name in SHIPPED_AGENTS:
+        entry = snap.agents.get(name)
+        assert entry is not None, name
+        assert entry.origin == "operator"
+        path = CONFIG_DIR / "agents" / f"{name}.md"
+        assert entry.doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert entry.doc.frontmatter.description
+        # The example must stay resolvable on its own terms: T10.2 spawns by name, so a
+        # rename of the file without the frontmatter would fail the boot, not the spawn.
+        assert entry.doc.name == path.stem
 
 
 async def test_default_posture_is_the_pinned_safest_one() -> None:
@@ -280,10 +303,27 @@ async def test_example_skill_and_agent_exist_and_stay_in_bounds() -> None:
         # door that refused it.
         assert set(skill.allowed_tools) <= enabled, path
 
-    agent = AgentFrontmatter.model_validate(_frontmatter(agent_files[0]))
-    assert agent.name == agent_files[0].stem
+    # T10.1: the shipped agent is a SNAPSHOT entry now, so the assertions read the
+    # index instead of re-parsing the file — and the tree assembling at all is itself
+    # the proof that `agent_reference_issues` found nothing (an out-of-roster tool, a
+    # model outside allowed_models, a forbidden mode or a budget past settings.limits
+    # would make the shipped config unbootable, exactly like the widening-skill case
+    # above). Stated here so a failure names the agents/*.md, not the door.
+    entry = snap.agents.get(agent_files[0].stem)
+    assert entry is not None
+    assert entry.origin == "operator"
+    agent = entry.doc.frontmatter
     assert set(agent.exclude_tools or ()) <= BUILTIN_TOOL_NAMES
-    assert agent.permission_mode in snap.settings.permissions.allowed_modes
+    assert (
+        agent.permission_mode is None
+        or agent.permission_mode in snap.settings.permissions.allowed_modes
+    )
+    assert agent.max_turns is None or agent.max_turns <= snap.settings.limits.max_turns
+    assert (
+        agent.timeout_s is None or agent.timeout_s <= snap.settings.limits.wall_clock_s
+    )
+    assert entry.doc.body_bytes <= MAX_AGENT_BODY_BYTES
+    assert entry.doc.body.strip(), "the shipped example's body is its prompt"
 
 
 #: Every shipped example carries the fields docs/skills.md tells an author to carry, so a
