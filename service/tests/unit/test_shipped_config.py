@@ -25,6 +25,7 @@ import hashlib
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from app.config.schema import (
@@ -35,21 +36,21 @@ from app.config.schema import (
     SkillFrontmatter,
 )
 from app.config.snapshot import ConfigSnapshot, load_config
-from app.skills.frontmatter import SKILL_FILENAME
+from app.skills.frontmatter import MAX_SKILL_BODY_BYTES, SKILL_FILENAME
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
 
 TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
 
-#: The thirteen builtin tools this build implements, and which of them the shipped config
+#: The fourteen builtin tools this build implements, and which of them the shipped config
 #: leaves on. One group is off, for one reason: **no build has a handler for it yet**
-#: (`skill_load` with T9.2, `task` with M10, `todo_write` with M8's later items). Listing one
+#: (`task` with M10, `todo_write` with M8's later items). Listing one
 #: as enabled makes `config-check` clean and `GET /capabilities` promise a call the model can
 #: never make, so the schema default is disabled too and the capability arrives in the same
 #: change as its code — see ``test_config_schema.py``, which pins "disabled names == names
-#: without a handler" on both sides. `ask_user` (T8.3) and the plan-mode pair (T8.4) joined
-#: the enabled set that way.
+#: without a handler" on both sides. `ask_user` (T8.3), the plan-mode pair (T8.4) and
+#: `skill_load` (T9.3) joined the enabled set that way.
 #:
 #: The four write-class tools are here because an operator turned them on in
 #: ``config/tools.yaml`` (ADR-015: a capability change is a config edit + reload, never a
@@ -130,20 +131,31 @@ async def test_shipped_config_assembles_without_findings() -> None:
     } <= names
 
 
-async def test_shipped_skill_is_in_the_snapshot_index() -> None:
-    # "thread 启动时读当前快照" starts here: the shipped tree's one skill must
-    # reach the assembled index with provenance and a content hash, from the same
-    # scan config-check runs — so an operator can compare the running snapshot
-    # against the commit it was assembled from.
+#: The shipped examples, in the order `SkillIndex` sorts them (slug order is the
+#: prompt's order — T9.2), and what each one exists to demonstrate (docs/skills.md §5).
+#: Adding a fourth skill means adding a line here, and the row is the review: a new
+#: shipped example has to earn its index line with something the others do not show.
+SHIPPED_SKILLS: dict[str, str] = {
+    "code-review": "companion files + a tool that needs approval",
+    "repo-map": "host-side-only procedure that survives a missing sandbox",
+    "summarize-file": "the minimal shape",
+}
+
+
+async def test_shipped_skills_are_in_the_snapshot_index() -> None:
+    # "thread 启动时读当前快照" starts here: every shipped skill must reach the assembled
+    # index with provenance and a content hash, from the same scan config-check runs — so
+    # an operator can compare the running snapshot against the commit it was assembled from.
     snap = await snapshot()
-    assert snap.skills.slugs == ("summarize-file",)
-    entry = snap.skills.get("summarize-file")
-    assert entry is not None
-    assert entry.origin == "operator"
-    path = CONFIG_DIR / "skills" / "summarize-file" / SKILL_FILENAME
-    assert entry.doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert entry.doc.body.startswith("# summarize-file")
-    assert entry.doc.frontmatter.allowed_tools  # narrows the surface, never widens
+    assert snap.skills.slugs == tuple(sorted(SHIPPED_SKILLS))
+    for slug in SHIPPED_SKILLS:
+        entry = snap.skills.get(slug)
+        assert entry is not None, slug
+        assert entry.origin == "operator"
+        path = CONFIG_DIR / "skills" / slug / SKILL_FILENAME
+        assert entry.doc.content_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert entry.doc.body.startswith(f"# {slug}")
+        assert entry.doc.frontmatter.allowed_tools  # narrows the surface, never widens
 
 
 async def test_default_posture_is_the_pinned_safest_one() -> None:
@@ -251,24 +263,101 @@ async def test_shipped_config_contains_no_plaintext_secrets() -> None:
 async def test_example_skill_and_agent_exist_and_stay_in_bounds() -> None:
     skill_files = sorted(CONFIG_DIR.glob("skills/*/SKILL.md"))
     agent_files = sorted(CONFIG_DIR.glob("agents/*.md"))
-    assert len(skill_files) == 1 and len(agent_files) == 1
+    assert {p.parent.name for p in skill_files} == set(SHIPPED_SKILLS)
+    assert len(agent_files) == 1
 
-    skill = SkillFrontmatter.model_validate(_frontmatter(skill_files[0]))
-    assert skill.name == skill_files[0].parent.name  # slug == directory
-    assert skill.allowed_tools is not None
     snap = await snapshot()
     enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(snap.tools.tools, n).enabled}
-    # T9.4's rule, asserted from the outside: this tree assembles (and therefore has
-    # already passed `validate`, which refuses a widening skill since T9.4 — a skill that
-    # named a tool the roster disables would make the shipped config unbootable, and this
-    # file is the one place that would report it as a load error rather than as a
-    # capability claim). Stated here anyway so the failure names the skill, not the door.
-    assert set(skill.allowed_tools) <= enabled
+    for path in skill_files:
+        skill = SkillFrontmatter.model_validate(_frontmatter(path))
+        assert skill.name == path.parent.name  # slug == directory
+        assert skill.allowed_tools is not None
+        # T9.4's rule, asserted from the outside: this tree assembles (and therefore has
+        # already passed `validate`, which refuses a widening skill since T9.4 — a skill
+        # that named a tool the roster disables would make the shipped config unbootable,
+        # and that file is the one place reporting it as a load error rather than as a
+        # capability claim). Stated here anyway so a failure names the SKILL.md, not the
+        # door that refused it.
+        assert set(skill.allowed_tools) <= enabled, path
 
     agent = AgentFrontmatter.model_validate(_frontmatter(agent_files[0]))
     assert agent.name == agent_files[0].stem
     assert set(agent.exclude_tools or ()) <= BUILTIN_TOOL_NAMES
     assert agent.permission_mode in snap.settings.permissions.allowed_modes
+
+
+#: Every shipped example carries the fields docs/skills.md tells an author to carry, so a
+#: reader who copies one copies the shape and not just the prose. `when_to_use` is the
+#: index line's second half (the model's only clue before it loads a body), and `version`
+#: is what makes "which copy did that run read" answerable from a transcript.
+@pytest.mark.parametrize("slug", sorted(SHIPPED_SKILLS))
+async def test_shipped_skills_carry_the_fields_the_doc_preaches(slug: str) -> None:
+    entry = (await snapshot()).skills.get(slug)
+    assert entry is not None
+    frontmatter = entry.doc.frontmatter
+    assert frontmatter.when_to_use, slug
+    assert frontmatter.version, slug
+    assert entry.doc.body_bytes <= MAX_SKILL_BODY_BYTES, slug
+    # A body that ships companions has to say how to fetch them — the listing alone is
+    # not actionable, and prose that names a file without the call shape is how a skill
+    # ends up with a step the model performs by guessing.
+    directory = CONFIG_DIR / "skills" / slug
+    companions = [
+        path
+        for path in directory.rglob("*")
+        if path.is_file() and path.relative_to(directory).as_posix() != SKILL_FILENAME
+    ]
+    if companions:
+        assert 'skill_load(slug="' in entry.doc.body, slug
+
+
+async def test_code_review_companions_exist_and_are_named_from_the_body() -> None:
+    """The companion-file shape, gated rather than trusted.
+
+    docs/skills.md sells `references/…` as "the listing is actionable", so the shipped
+    example that demonstrates it must actually have files there, they must fit the same
+    16 KiB budget `skill_load` answers with, and — the part a reworded body rots first —
+    every `references/<path>` the prose names must exist on disk. A skill that points at a
+    missing companion teaches the model to make a call that always fails.
+    """
+    directory = CONFIG_DIR / "skills" / "code-review"
+    body = (directory / SKILL_FILENAME).read_text(encoding="utf-8")
+    named = set(re.findall(r"references/[A-Za-z0-9_./-]+\.md", body))
+    assert named, "the example is supposed to demonstrate companion reads"
+    on_disk = {
+        f"references/{p.relative_to(directory / 'references').as_posix()}"
+        for p in (directory / "references").glob("*.md")
+    }
+    assert named == on_disk, (sorted(named), sorted(on_disk))
+    for rel in sorted(on_disk):
+        text = (directory / rel).read_text(encoding="utf-8")
+        assert text.strip(), rel
+        assert len(text.encode("utf-8")) <= MAX_SKILL_BODY_BYTES, rel
+
+
+async def test_docs_skills_documents_every_shipped_skill_and_door() -> None:
+    """The doc an author reads must stay attached to the code that judges them.
+
+    Anchor-by-string (the same cheap contract as the README test above): each shipped slug
+    appears, and so do the four facts that are expensive to learn by surprise — the 16 KiB
+    body bound, that a widening declaration refuses the BOOT (not merely complains), that
+    `allowed_tools` authorizes nothing, and that companion files are readable but not
+    executable inside the container. Renaming `app/config/refs.py` or flipping the level of
+    a finding is a doc change this test will demand in the same commit.
+    """
+    doc = (REPO_ROOT / "docs" / "skills.md").read_text(encoding="utf-8")
+    for slug in SHIPPED_SKILLS:
+        assert slug in doc, slug
+    for anchor in (
+        "MAX_SKILL_BODY_BYTES",
+        "16 KiB",
+        "allowed_tools",
+        "kill -HUP",
+        "不能在容器里执行",
+        "app/config/refs.py",
+        "拒启动",
+    ):
+        assert anchor in doc, anchor
 
 
 async def test_config_readme_documents_every_roster_file() -> None:

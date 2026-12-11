@@ -499,6 +499,103 @@ async def test_a_skill_is_loaded_then_followed(tmp_path: Path) -> None:
         await client.aclose()
 
 
+async def test_a_shipped_skill_completes_a_task_end_to_end(tmp_path: Path) -> None:
+    """T9.5's acceptance row: 端到端用 skill 完成一次任务 — with the skill the repo SHIPS.
+
+    The case above writes its own ``point-form`` skill so it can assert text it authored;
+    this one asserts against ``config/skills/repo-map`` as committed, which is the other
+    half of "示例 skills … 文档步骤可复现": an example that no test ever loads is a sample,
+    not a feature. ``repo-map`` is the pick because its procedure is host-side only
+    (``list_dir``/``read_file``), so the task completes with ``sandbox_mode: off`` — the
+    shipped skill is not secretly requiring a container to be demonstrated.
+
+    What has to be true, in order:
+    * request 1 carries the index line for EVERY shipped skill and none of their procedures
+      (ADR-008's cost claim, measured against the real bytes);
+    * loading ``repo-map`` returns that committed body unwrapped (§8.5's exemption) and says
+      it has no companions — the other half of the listing contract;
+    * following the procedure works, and what it reads stays quarantined data;
+    * nothing parked: all three calls are ``read_only``, so no card was raised.
+    """
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    env = EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
+    provider = Scripts()
+    app, runtime = await boot(env, provider)
+    client = open_client(app)
+    try:
+        user = await sign_in(client, "cartographer@example.test")
+        h = await served((app, runtime), user, provider)
+        run_id, _thread, frames = await h.run(
+            call_turn("skill_load", '{"slug": "repo-map"}', call_id="c0"),
+            call_turn("list_dir", '{"path": "."}', call_id="c1"),
+            call_turn("read_file", '{"path": "notes/a.txt"}', call_id="c2"),
+            ScriptedTurn.text("导览：notes/ 一个目录，一个文本文件。"),
+        )
+        requests = provider.client.requests
+        assert len(requests) == 4, [r.summary() for r in requests]
+
+        def tool_contents(request: Any) -> list[str]:
+            return [m.content or "" for m in request.messages if m.role == "tool"]
+
+        system = requests[0].messages[0].content or ""
+        for slug in ("code-review", "repo-map", "summarize-file"):
+            assert f"- {slug}: " in system, slug
+        # …and none of their procedures: one line each is the whole claim. These markers
+        # come from the committed bodies, so rewriting an example without touching this
+        # test breaks the *right* thing (the index line stays one line per skill).
+        for procedure_bytes in ("抽一条主线", "references/checklist.md", "只读四件套"):
+            assert procedure_bytes not in system, procedure_bytes
+        assert any(t.name == "skill_load" for t in requests[0].tools)
+
+        loaded = tool_contents(requests[1])
+        assert len(loaded) == 1
+        assert loaded[0].startswith("# skill: repo-map (")
+        assert "declared version 1.0.0" in loaded[0]
+        assert "抽一条主线" in loaded[0]
+        assert "<untrusted" not in loaded[0]
+        assert "Companion files: none." in loaded[0]
+
+        listed = tool_contents(requests[2])
+        assert len(listed) == 2
+        assert "notes" in listed[1]
+        assert listed[1].startswith("<untrusted ")  # a workspace read is still data
+
+        read = tool_contents(requests[3])
+        assert len(read) == 3
+        assert "hello from the workspace" in read[2]
+        assert read[2].startswith("<untrusted ") and 'source="read_file"' in read[2]
+
+        rows = await h.tool_rows(run_id)
+        assert [row.tool_name for row in rows] == [
+            "skill_load",
+            "list_dir",
+            "read_file",
+        ]
+        assert all(row.status == "completed" for row in rows), [
+            (row.tool_name, row.status) for row in rows
+        ]
+        assert all(row.permission_effect == "allow" for row in rows), [
+            (row.tool_name, row.permission_effect) for row in rows
+        ]
+        assert "interrupt.requested" not in frame_types(frames)
+    finally:
+        await close_live_streams()
+        await runtime.assembler.settle()
+        await runtime.events.close()
+        await runtime.clients.aclose()
+        await runtime.db.close()
+        await client.aclose()
+
+
 # ---------------------------------------------------------------------------
 # Failure classification: a code, not just a sentence
 # ---------------------------------------------------------------------------

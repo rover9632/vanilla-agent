@@ -15,7 +15,7 @@
 | `hooks.yaml` | 事件 × matcher → command/python hook（ADR-010，装配随 T12） | `HookConfig` |
 | `mcp.yaml` | MCP server 清单（ADR-007，连接随 T11）；工具目录只活在内存里 | `MCPConfig` |
 | `plugins.yaml` | 插件 `enabled` / `trusted`（ADR-011，装配随 T12） | `PluginsConfig` |
-| `skills/<slug>/SKILL.md` | 技能：frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文按需注入；栅栏、slug 身份、两个大小界、slug 冲突都归 `app/skills/frontmatter.py`（T9.1） | `SkillFrontmatter` |
+| `skills/<slug>/SKILL.md` | 技能：frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文按需注入（渐进披露，ADR-008）；栅栏、slug 身份、两个大小界、slug 冲突都归 `app/skills/frontmatter.py`（T9.1）。**怎么写、评审时问什么、常见错**：`docs/skills.md` | `SkillFrontmatter` |
 | `agents/<name>.md` | 子代理定义：frontmatter + 系统提示正文 | `AgentFrontmatter` |
 | `plugins/<name>/` | 插件资源包（`.vanilla-plugin/plugin.json` + skills/agents/hooks/mcp） | T12.4 |
 
@@ -39,7 +39,7 @@
 |---|---|---|
 | 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（十个内置工具的实现与 loop 接线已在 T6.5–T6.8 落地；`config-check` 与装配两侧的 finding 同源），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
 | 一条新权限规则 | 只在 `permissions.yaml` 加——运行时永远写不了这里，**产品也不提供改权限的用户面**（用户只有 once/session/拒绝，没有永久档，也没有“照着改一下”这类指向）。运维要查“哪条规则拦了哪次调用”，读 `tool_call` 行的 `rule_source`（`file:line`）/`permission_effect`/`grant_scope` 三列或诊断 CLI——**这个出处指针不给用户看**（§13-D6、T7.6）。反过来 `note` 是对外文案：会被回灌进模型并显示在审批卡上，内部信息（主机名、事故号）请写 YAML 注释而不是 note。 | T7.1 grammar、T7.3 溯源、T7.4 grant、T7.6 受众 |
-| 一个新技能 | 新建 `skills/<slug>/SKILL.md`：frontmatter 不许未知字段；**目录名就是地址**，它必须是合法 slug 且等于 frontmatter 的 `name`（两处之一写错，config-check 指名写错的那一处）；正文有上限（`MAX_SKILL_BODY_BYTES`=16 KiB，超了把长部分拆成同目录的附属文件，T9.3 会列清单），整文件另有 64 KiB 的读界；一个 slug 只能有一份文档；**`allowed_tools` 是声明，不是授权**（§8.5）——它只能收窄、且运行时谁也不照它办事：权限引擎看不见技能（守卫 + 行为用例双双钉住），"能不能用某个工具"永远由 `permissions.yaml` 的规则与模式说最后一句。T9.4 之后 `allowed_tools`/`model` 的**成员资格在装配期校验**：引用 `tools.yaml` 关掉的工具、或 `model` 不在 `provider.allowed_models` 里，与坏 YAML 同一扇门（boot 拒启动、reload 保留旧快照、`make config-check` 非零退出；插件贡献的技能同判，出口是 `plugins.yaml` 的 `enabled`）。若声明的工具被某条**无条件** deny 规则整工具拦下（`deny glob` 这种，带 principal 的 `deny bash(rm -rf *)` 不算），config-check 报 **warning** 但照样起得来——两个已评审的文件在打架，而哪一边是对的由部署决定。**一条坏 SKILL.md 会让服务起不来**：T9.2 起资源错误与坏 YAML 走同一扇门（reload 失败则继续用旧快照），改完要 `kill -HUP` 才生效；`make config-check` 的摘要会报 `N skill(s)`，`python -m app.config dump` 里每条都有出处（`operator` / `plugin:<name>`）与 `content_sha256`。**怎么被读**：system prompt 只带索引（slug + description + when_to_use，各一行），模型用 `skill_load(slug)` 取正文与附属文件清单，用 `skill_load(slug, resource="references/x.md")` 取其中某个文件（只读，路径限该技能目录，越界/链接到外面一律拒）。**一个常被忽略的事实**：附属文件**能被读但不能在容器里执行**——沙箱只挂载 workspace，`config/` 不在容器视野里（§8.4）；要"跑一个脚本"的技能得让步骤落在 workspace 工具能做的形式里，或由部署另行挂载该资源 | T9.1（语法/身份/界/冲突）、T9.2（进快照）、T9.3（`skill_load`）、T9.4（引用完整性） |
+| 一个新技能 | 新建 `skills/<slug>/SKILL.md`（可选同目录的 `references/…`），改完 `make config-check` 再 `kill -HUP <pid>` 才生效。**目录名 = slug = frontmatter 的 `name`**；正文 ≤16 KiB（超了拆成附属文件）、整文件读界 64 KiB、一个 slug 只能有一份文档；`allowed_tools`/`model` 的成员资格**在装配期校验**（T9.4）：越界 = boot 拒启动、reload 保留旧快照（与坏 YAML 同一扇门；插件贡献的技能同判，出口是 `plugins.yaml` 的 `enabled`），而被**不带 principal** 的 deny 规则整工具拦下只报 warning（服务照起）。**`allowed_tools` 是声明不是授权**：运行时能不能用某个工具只由 `permissions.yaml` 的规则与模式决定，权限引擎看不见技能。自检：`make config-check` 的摘要报 `N skill(s)`，`python -m app.config dump` 每条带出处（`operator` / `plugin:<name>`）与 `content_sha256`。**怎么写、评审清单、常见错**（含「附属文件能被读、不能在容器里执行」）一律见 `docs/skills.md` | T9.1（语法/身份/界/冲突）、T9.2（进快照）、T9.3（`skill_load`）、T9.4（引用完整性）、T9.5（`docs/skills.md`） |
 | 一个新子代理 | 新建 `agents/<name>.md`；`tools`/`exclude_tools`、`permission_mode` 需 ∈ 快照允许集（T10.1） | T10.1–T10.3 |
 | 一个 MCP server | `mcp.yaml` 加条目；secret 用 `${env:}`；名字会进 `mcp__<server>__<tool>` 命名空间，不得与现有冲突 | T11.1–T11.5 |
 | 一个 hook | `hooks.yaml` 加条目；command target 必须是本目录内、非 world-writable 的脚本（§8.7）；python callable 仅 trusted 插件 | T12.1–T12.3、T1.7 |
@@ -163,9 +163,9 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   `bypass` 被 `policy.disallow_bypass` 关死。界线在 `app/permissions/modes.py` 与工具自身的
   `read_only`/`destructive` 标记，不在本文件的 `enabled` 位上（把它关掉是运维动作，
   代价由 `test_shipped_config.py` 的评审集钉住：变更必须出现在有人读的 diff 里）；
-- 十三个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
-  `enter_plan_mode`/`exit_plan_mode`），模型可见的 catalog 由 `enabled` 位决定；剩下三个
-  尚未实现的元工具（`skill_load`/`task`/`todo_write`）在这里写着 `enabled: false`，且
+- 十四个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
+  `enter_plan_mode`/`exit_plan_mode` + T9.3 的 `skill_load`），模型可见的 catalog 由 `enabled`
+  位决定；剩下两个尚未实现的元工具（`task`/`todo_write`）在这里写着 `enabled: false`，且
   **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
   带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
   永远调不到的工具；实现落地的那个里程碑把对应行翻回来（T8.3 与 T8.4 都是这么做的，

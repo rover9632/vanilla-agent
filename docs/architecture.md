@@ -85,7 +85,7 @@ v1 明确不做（防范围漂移，完整清单见 plan §1.2）：水平扩展
 | `config/hooks.yaml` | event → matcher → command/python、timeout、`on_timeout` |
 | `config/mcp.yaml` | MCP server 清单（stdio / streamable HTTP）、`requires_approval`、`enabled`、connect 超时 |
 | `config/plugins.yaml` | 插件 name/path/`enabled`/`trusted`（enable 与 trust 分离） |
-| `config/skills/<slug>/SKILL.md` | frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文；附属文件同目录。**目录名 = slug = frontmatter 的 `name`**，正文 ≤16 KiB、整文件读界 64 KiB（`app/skills/frontmatter.py`，T9.1） |
+| `config/skills/<slug>/SKILL.md` | frontmatter（name/description/when_to_use/allowed_tools/model/version）+ 正文；附属文件同目录（**能被 `skill_load` 读、不在容器视野里**）。**目录名 = slug = frontmatter 的 `name`**，正文 ≤16 KiB、整文件读界 64 KiB（`app/skills/frontmatter.py`，T9.1）；作者视角（怎么写、评审清单、常见错）在 `docs/skills.md`（T9.5），出厂三个示例即其对照物 |
 | `config/agents/<name>.md` | subagent 定义（tools/exclude_tools/model/max_turns/permission_mode/timeout_s）+ 系统提示正文 |
 | `config/plugins/<name>/` | manifest `.vanilla-plugin/plugin.json` 声明贡献的 skills/agents/mcp/hooks/tools/pythonEntryPoints |
 | `config/*.local.yaml` | 本地部署覆盖（可含明文 secret），不入库，仅 `CONFIG_ALLOW_LOCAL=1` 生效 |
