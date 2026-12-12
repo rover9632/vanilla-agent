@@ -85,6 +85,8 @@ from app.agent.events import (
     InterruptRaisedPayload,
     InterruptResolvedPayload,
     MessageSteeredPayload,
+    SubagentFinishedPayload,
+    SubagentStartedPayload,
     ToolArgsDeltaPayload,
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
@@ -163,6 +165,14 @@ WIRE: tuple[Wire, ...] = (
     # request. Registered because the panel marks a queued note as read from it, and a
     # renamed field must be a codegen diff rather than a chip that never updates.
     Wire(MessageSteeredPayload, "response"),
+    # The delegation pair (T10.3): the boundary frames a parent authors about a child run.
+    # Registered for the same reason as the interrupt pair — a reducer that hangs a subagent's
+    # frames under a `task` card needs the id they join on from the producer, not from a
+    # hand-written guess — and because `run_id` here is the value every child frame carries in
+    # its `source_run_id`, which makes the two models one contract that only codegen can keep
+    # in step.
+    Wire(SubagentStartedPayload, "response"),
+    Wire(SubagentFinishedPayload, "response"),
     # The interrupt row as a contract object, and the permission kind's two shapes
     # (T8.2). ``Interrupt`` is what ``GET /interrupts`` pages with and what a resolve
     # answers with — the dialog must be able to attribute an answer, not just render the

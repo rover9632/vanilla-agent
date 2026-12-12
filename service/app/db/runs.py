@@ -435,7 +435,14 @@ class RunRepo:
         least one ``pending`` interrupt is now *kept* — that pair is exactly
         what invariant #4 promises survives a restart (durable row + durable
         ask, resolvable) — and everything else is stamped as before, including
-        an ``awaiting_input`` row whose asks all expired or were answered. The
+        an ``awaiting_input`` row whose asks all expired or were answered.
+        **T10.3 narrows that keep to root runs**: the predicate also requires
+        ``parent_run_id IS NULL``, because a subagent's wait has nothing to
+        return to — no conversation of its own, and no rebuild path (its persona,
+        surface and brief are derived from a parent task a restart deleted). A
+        parked child is therefore reclaimed with its subtree, and the caller
+        settles its open waits
+        (:meth:`app.db.interrupts.InterruptRepo.cancel_pending_for_runs`). The
         predicate reads the ``interrupt`` table via EXISTS inside the same
         writer transaction, so a settle racing the sweep cannot be torn
         between the SELECT and the UPDATE: whichever way the statuses moved,
@@ -467,9 +474,20 @@ class RunRepo:
         # the loop routes on; the reclaimable half's UPDATE re-checks the active
         # set, so a row that went terminal between SELECT and UPDATE lands in
         # neither list (the CAS matches nothing).
+        # A **child's** wait is never a kept wait (T10.3). Invariant #4's promise is to the
+        # conversation, and a subagent has none of its own: its run is a step inside its
+        # parent's turn, its context is derived from a parent task that a restart deleted,
+        # and nothing in the system can drive it onward (:meth:`RunAssembler.resume` refuses
+        # non-root rows, and the parent re-dispatches a fresh ``task`` call instead). Keeping
+        # such a row would be the permanently-awaiting state M4 named as worse than
+        # ``failed`` — a live question owned by a dead conversation, counted by the badge and
+        # answerable into the void. So a parked child is reclaimed with its subtree, and the
+        # caller settles its open waits
+        # (:meth:`app.db.interrupts.InterruptRepo.cancel_pending_for_runs`).
         pending_exists = (
             "EXISTS (SELECT 1 FROM interrupt i"
             " WHERE i.run_id = run.id AND i.status = 'pending')"
+            " AND run.parent_run_id IS NULL"
         )
         where = f"status IN ({placeholders})"
         params: list[Any] = [*active]

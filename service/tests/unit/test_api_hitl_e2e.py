@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -42,16 +44,21 @@ from fastapi import FastAPI
 from http_app import (
     API,
     DEFAULT_MODEL,
+    REPO_ROOT,
     Session,
     boot,
     close_live_streams,
+    data_of,
     open_client,
+    open_stream,
+    parse_frames,
     sign_in,
     wait_status,
 )
 from test_api_tools_e2e import Scripts, call_turn, payloads
 
 from app.agent.model import ScriptedTurn
+from app.core.env import EnvSettings
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
 from app.hitl.prompts import PermissionPrompt, PlanPrompt, QuestionPrompt
@@ -1543,3 +1550,188 @@ async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
         "run.started",
         "message.started",
     ]
+
+
+# ---------------------------------------------------------------------------
+# T10.3: one connection carries the delegation, and the delegation asks on it
+# ---------------------------------------------------------------------------
+
+
+FIXER_AGENT = """---
+name: fixer
+description: a subagent that edits a file, so a delegation can need its own approval
+tools: [read_file, write_file]
+max_turns: 4
+timeout_s: 120
+---
+
+You are a fixing subagent. Read the file, write the change, report what you changed.
+"""
+
+
+async def _pending_other_than(user: Session, run_id: str) -> list[dict[str, Any]]:
+    """Pending waits whose run is not *run_id* — i.e. a delegated run's question.
+
+    Polled, not slept: the child reaches its approval after two provider hops, and a fixed
+    delay would make the suite time-dependent rather than wrong-on-a-real-regression.
+    """
+    for _ in range(1000):
+        await _yield()
+        rows = [r for r in await _pending(user) if r["run_id"] != run_id]
+        if rows:
+            return rows
+    raise AssertionError("no delegated run ever parked on an approval")
+
+
+async def test_a_delegation_streams_and_asks_on_its_parents_connection(
+    tmp_path: Path,
+) -> None:
+    """§9 T10.3's acceptance row, over the real HTTP stack: 同一 SSE 里看到子流并在父级弹窗审批.
+
+    The case owns its config tree (a copy of the shipped one plus ``fixer``) for the reason the
+    skill suite gives: the shipped ``reader`` is read-only *and* declares ``plan``, so it can
+    never need an approval of its own — and that is a fact about the sample file, not about the
+    mechanism. What must be proved together, on one connection:
+
+    * the parent's run-bound stream carries the child's frames, each stamped with
+      ``source_run_id`` = the parent (the join is real, not a second read of the log);
+    * the parent's stream also carries the child's ``interrupt.raised`` — the frame whose only
+      job is to nudge the queue re-read, which is how a subagent's question reaches the dialog
+      the user already has open;
+    * answering it goes through the same ``POST /interrupts/{id}/resolve`` as any other;
+    * a ``session`` answer on that card is refused (§9's "子被批时悄悄改写父"), while the
+      ``once`` answer lands and both runs finish;
+    * and the stream closes on the parent's own ``run.finished``, not on the child's.
+    """
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    (config / "agents" / "fixer.md").write_text(FIXER_AGENT, encoding="utf-8")
+    env = EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
+    provider = Scripts()
+    app, runtime = await boot(env, provider)
+    client = open_client(app)
+    try:
+        user = await sign_in(client, "ada@example.test")
+        thread_id = await _new_thread(user)
+        provider.queue(
+            call_turn(
+                "task",
+                json.dumps({"agent": "fixer", "prompt": "patch notes/a.txt"}),
+                call_id="c0",
+            ),
+            call_turn(
+                "write_file",
+                json.dumps({"path": "notes/a.txt", "content": "patched"}),
+                call_id="k0",
+            ),
+            ScriptedTurn.text("child: the file is patched"),
+            ScriptedTurn.text("parent: delegation reported"),
+        )
+        posted = await user.post(
+            f"/threads/{thread_id}/messages", json={"content": "go"}
+        )
+        assert posted.status_code == 202, posted.text
+        run_id = posted.json()["run_id"]
+
+        stream = await open_stream(
+            app,
+            user,
+            f"{API}/threads/{thread_id}/stream",
+            query=f"run_id={run_id}",
+        )
+        assert await stream.head() == 200
+
+        # The shipped posture charges a delegation an approval of its own (§9's ``task`` card).
+        (parent_ask,) = await _pending_until_kind(user, run_id, "permission")
+        assert PermissionPrompt.model_validate(parent_ask["prompt"]).target == "fixer"
+        await resolve(user, parent_ask["id"], decision="allow", scope="once")
+
+        child_ask = (await _pending_other_than(user, run_id))[0]
+        child_id = child_ask["run_id"]
+        assert child_id != run_id, "the child parks on its own wait, not its parent's"
+        prompt = PermissionPrompt.model_validate(child_ask["prompt"])
+        assert prompt.tool == "write_file"
+        # The card the user sees has no "remember" tier, because the row records no pattern.
+        assert prompt.scopes == ["once"] and prompt.grant_pattern is None
+
+        # The child's stream, on the parent's connection. The predicate waits on the child's
+        # ``interrupt.raised`` frame rather than on any answer of its own, because that answer
+        # is what this very card is holding up — a test that waited for the child's prose before
+        # approving it would be deadlocking on the mechanism it means to observe, and the frame
+        # is also the one the frontend acts on: it is what nudges the queue re-read that shows
+        # the dialog. (``Stream.until`` accumulates into the same buffer, so the later
+        # ``read_all`` still sees every frame.)
+        frames = await stream.until(
+            lambda fs: any(
+                f.get("event") == "interrupt.raised"
+                and data_of(f)["run_id"] == child_id
+                for f in fs
+            )
+        )
+        # Only frames carrying a ``data:`` object are envelopes: ``retry:`` and ``: ping``
+        # share the connection (§7) and have no run to attribute.
+        envelopes = [d for d in map(data_of, frames) if d.get("run_id")]
+        child_frames = [e for e in envelopes if e["run_id"] == child_id]
+        assert child_frames, frames
+        assert {e["source_run_id"] for e in child_frames} == {run_id}
+        assert any(
+            e["type"] == "interrupt.raised" and e["run_id"] == child_id
+            for e in envelopes
+        ), [e["type"] for e in envelopes]
+        started = [e for e in envelopes if e["type"] == "subagent.started"]
+        assert [e["payload"]["run_id"] for e in started] == [child_id]
+        # The boundary frames are the parent's own rows: one writer per ``seq`` series.
+        assert all(
+            e["run_id"] == run_id and e["source_run_id"] is None for e in started
+        )
+
+        # Widening is refused at the endpoint, with the answer still open afterwards.
+        refused = await user.post(
+            f"/interrupts/{child_ask['id']}/resolve",
+            json={"response": {"decision": "allow"}, "scope": "session"},
+        )
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "invalid_request", refused.json()
+
+        await resolve(user, child_ask["id"], decision="allow", scope="once")
+        await wait_status(user, child_id, "completed")
+        text = await stream.read_all(timeout=10)
+        done = [d for d in map(data_of, parse_frames(text)) if d.get("run_id")]
+        # After the answer the child's own content reaches the same connection — the part of
+        # "同一 SSE 里看到子流" a waiting card cannot show on its own.
+        said = [
+            e for e in done if e["type"] == "text.delta" and e["run_id"] == child_id
+        ]
+        assert said and all(e["source_run_id"] == run_id for e in said)
+        finished = [e for e in done if e["type"] == "subagent.finished"]
+        assert [e["payload"]["status"] for e in finished] == ["completed"]
+        assert done[-1]["type"] == "run.finished" and done[-1]["run_id"] == run_id, (
+            done[-1]
+        )
+
+        # What the answer was worth, recorded on the child's own call row: one call, and no
+        # remembered pattern anywhere in the thread.
+        (child_row,) = await rows_of(runtime, user, child_id)
+        assert (child_row.tool_name, child_row.status, child_row.grant_scope) == (
+            "write_file",
+            "completed",
+            "once",
+        )
+        assert child_row.permission_effect == "ask"
+        parent_rows = await rows_of(runtime, user, run_id)
+        assert [(r.tool_name, r.status) for r in parent_rows] == [("task", "completed")]
+    finally:
+        await close_live_streams()
+        await runtime.assembler.settle()
+        await runtime.events.close()
+        await runtime.clients.aclose()
+        await runtime.db.close()
+        await client.aclose()

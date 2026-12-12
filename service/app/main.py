@@ -429,6 +429,10 @@ async def build_runtime(
         questions=questions,
         plans=plans,
         thread_modes=thread_modes,
+        # T10.3: the same repository the resolve route answers through, handed to the
+        # assembler read-only so a delegated run parked on a person is visible as that
+        # (a row read) rather than as a timeout (a guess).
+        interrupts=interrupts,
     )
     return Runtime(
         env=env,

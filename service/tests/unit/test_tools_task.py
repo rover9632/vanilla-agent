@@ -278,6 +278,45 @@ async def test_completed_report_returns_the_child_answer_and_its_facts() -> None
     assert call["agent"] == "reader" and call["prompt"] == "look"
 
 
+async def test_a_reported_human_wait_reaches_the_dispatcher_metadata() -> None:
+    """T10.3: the child's approval time is the parent's *refund*, not its cost.
+
+    ``metadata["waited_ms"]`` is the field :meth:`app.tools.dispatcher._settle` already reads
+    for ``ask_user`` (T8.3): it takes the span out of ``duration_ms`` and hands it back as
+    :attr:`app.tools.base.ToolOutcome.waited_ms`, which the loop subtracts from the wall clock.
+    A subagent parked on an approval is that same span, one level down — without the refund the
+    person's reading speed becomes the parent's ``wall_clock_exceeded``.
+    """
+    channel = FakeChannel(
+        TaskReport(
+            status="completed",
+            agent="reader",
+            run_id="child-9",
+            text="answer",
+            turns=2,
+            total_tokens=100,
+            waited_ms=42_000,
+        )
+    )
+    result = await run_task(context(channel), {"agent": "reader", "prompt": "look"})
+    assert result.ok and result.metadata["waited_ms"] == 42_000
+
+
+async def test_no_human_time_means_no_refund_key() -> None:
+    """The absence is the meaning: ``_human_wait_ms`` reads a missing key as "nothing to give
+    back", and an explicit zero would make every delegation's metadata claim a field it has
+    nothing to say about."""
+    channel = FakeChannel(TaskReport(status="completed", agent="reader", text="answer"))
+    result = await run_task(context(channel), {"agent": "reader", "prompt": "look"})
+    assert result.ok and "waited_ms" not in result.metadata
+    # And a negative number from a report built out of rows degrades rather than refunding
+    # budget that was never spent.
+    assert (
+        TaskReport(status="completed", agent="reader", text="a", waited_ms=-1).waited_ms
+        == 0
+    )
+
+
 async def test_the_channel_is_handed_the_call_context() -> None:
     """The seam runs inside the run's task (the HITL channels' contract), so the context that
     reaches it is the live one — identity, snapshot, clock.

@@ -30,26 +30,43 @@ What is decided here, in the order it can go wrong:
   that made it would turn ``settings.limits.wall_clock_s`` from a per-run promise into a
   per-agent one (§8.10).
 * **A child answers; it does not converse.** Its history is exactly the brief — not the
-  thread's rows, which is the whole economic point of a subagent — and it gets no HITL
-  channel, no steering queue, and no plan-mode switch of its own. Surfacing a child's
-  ``ask`` to the same user is T10.3's row: wiring one here would park the parent on a
-  question no client has been shown yet, and the child's non-``read_only`` calls therefore
-  land on the dispatcher's fail-closed refusal instead (§9's "没有 channel 接线的构建仍走 M7
-  的终局拒绝"). The child *does* read the thread's live permission mode through the same
-  :class:`app.permissions.thread_modes.ThreadModeStore` its parent uses — that store is keyed
-  by ``(user, thread, generation)``, so sharing it is the only way to keep the property that
-  matters here: **a child is never looser than the run that delegated to it.** A conversation
-  switched into ``plan`` cannot be used to write through a subagent. Whether a child should
-  also be able to *change* that mode, or hold a scope of its own, is the decision
-  ``docs/plan.md`` §9 T10.3 names explicitly, and this module deliberately leaves it there.
+  thread's rows, which is the whole economic point of a subagent — and it gets no steering
+  queue and no plan-mode switch of its own. What T10.3 changed is the *permission* channel:
+  a child's ``ask`` now parks on a real interrupt row, so the same human who is talking to
+  the parent answers for the child in the same conversation (that is the "父级弹窗审批"
+  acceptance), and :meth:`app.agent.assembly.RunAssembler.run_tools` marks the row
+  **not rememberable** — a session grant is keyed ``(user, thread, generation)``, so a yes
+  clicked on a delegated sub-task's card would otherwise widen the parent and every later run
+  of the thread. ``ask_user`` keeps its terminal refusal, because the child's channel to a
+  human is its report to the parent, and a second conversation with the same person is what
+  "子只回答不对话" ruled out.
 
-Not here, so the next reader looks in the right place: **forwarding** the child's events into
-the parent's stream (``forward.py``, T10.3 — until then those frames are durable in
-``event_log`` under the child's own ``run_id``, readable through ``GET /runs/{id}/events``,
-and a ``?run_id=``-bound SSE stream does not show them), and the durable-bit half of
-**parent cancel → child** (a cancel arriving while no task of ours is live). The in-flight
-case is handled here, because an answer nobody will read that keeps spending money is not a
-defer-able leak.
+* **The thread's permission mode is inherited, not re-decided** (the rule §9 T10.3 asks to be
+  nailed down, and the answer is: inherit). A child is born under
+  ``live thread override ?? the definition's declared mode`` — :meth:`RunAssembler._birth_mode`
+  — and its gate and prompt read the same
+  :class:`app.permissions.thread_modes.ThreadModeStore` the parent's do, keyed
+  ``(user, thread, generation)``. So the conversation's posture is one fact shared by both
+  runs, and a thread switched into ``plan`` cannot be written through by a delegation. A
+  definition's ``permission_mode`` is therefore a **starting posture, not a floor**: the same
+  click that unlocks writes for the user's run unlocks them for a child too, and the floor
+  stays where the operator put it (``allowed_modes``, ``policy.disallow_bypass``, the plan
+  mode's write/exec denial). The one direction that is blocked by construction is the child
+  *changing* it: the plan channel is unwired for children, and
+  :meth:`app.permissions.thread_modes.ThreadModeStore.set_mode` has exactly one caller
+  (:mod:`app.hitl.plans`), pinned by ``tests/unit/test_permissions_thread_modes.py``.
+
+Not here, so the next reader looks in the right place: **what the delegation looks like from
+outside the child** — the stream join, the ``subagent.started``/``subagent.finished`` pair, and
+the rule that a human holding a child's approval is not the child spending its budget — lives
+in :mod:`app.agent.forward`, which :mod:`app.agent.sse` and this module both call. What remains
+here is the *in-flight* half of parent-cancel-→-child (an answer nobody will read that keeps
+spending money is not a defer-able leak), plus the durable half: a child's
+:class:`app.agent.loop.CancelCheck` reads its own bit **and its ancestors'**, so a cancel that
+landed on the parent while no task of ours was awaiting anything still stops the child at its
+next boundary. A parked child that outlived its process is not forwarded, resumed, or kept:
+:meth:`app.db.runs.RunRepo.reclaim_active` never keeps a child's wait, and
+:meth:`app.agent.assembly.RunAssembler.resume` refuses non-root rows.
 """
 
 from __future__ import annotations
@@ -60,17 +77,25 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
+from app.agent import forward
 from app.agent.context import ContextBuilder
-from app.agent.loop import INTERNAL_ERROR, LoopDeps, RunOutcome, RunTarget
+from app.agent.loop import (
+    INTERNAL_ERROR,
+    CancelCheck,
+    LoopDeps,
+    RunOutcome,
+    RunTarget,
+)
 from app.agent.model import ModelMessage
-from app.agent.runner import RunHandle, RunManager, RunSpec
-from app.agent.sse import EventHub
+from app.agent.runner import RunHandle, RunManager, RunReport, RunSpec
+from app.agent.sse import EventHub, RunRecorder
 from app.config.snapshot import ConfigSnapshot
 from app.core import clock as clock_mod
 from app.core.clock import Clock
 from app.core.errors import ConflictError, NotFoundError
 from app.core.logging import get_logger
 from app.core.principal import Principal
+from app.db.interrupts import InterruptRepo
 from app.db.messages import MessageRepo
 from app.db.runs import RunRepo
 from app.db.threads import ThreadRepo
@@ -136,6 +161,16 @@ TASK_TOOL_NAME: Final = "task"
 #: How many of an index's names an unknown-name refusal lists, matching the cap
 #: :data:`app.tools.builtin.skill.REFUSAL_SLUG_EXAMPLES` puts on the same shape of help.
 REFUSAL_NAMES: Final = 12
+
+
+def _elapsed_ms(began: float) -> int:
+    """Milliseconds of real time since an ``event_loop.time()`` reading (T10.3).
+
+    The one place this module reads a clock it was not handed, and it is the honest case: the
+    span being measured is an ``asyncio`` timer's, which exists independently of whatever
+    logical clock the run was assembled with.
+    """
+    return max(0, int((asyncio.get_running_loop().time() - began) * 1000))
 
 
 def _seconds_since(stamp: str, budget_s: float, now: datetime) -> float:
@@ -210,6 +245,7 @@ class SubagentSpawner:
         threads: ThreadRepo,
         messages: MessageRepo,
         usage: UsageRepo,
+        interrupts: InterruptRepo | None = None,
         clients: ProviderClients,
         principal: Principal,
         thread_id: str,
@@ -225,6 +261,13 @@ class SubagentSpawner:
         self._threads = threads
         self._messages = messages
         self._usage = usage
+        #: Read-only, for exactly one question (T10.3): *is this child parked on a person, and
+        #: until when?* :func:`app.agent.forward.human_wait_bound` answers it from the
+        #: interrupt row rather than from a timer, because the row is the bound that survives a
+        #: reload and the one a sweeper already guarantees to end. ``None`` — a harness that
+        #: wired no HITL at all — means no extension is provable, so a child that runs past its
+        #: deadline is reported as timed out rather than waited on indefinitely.
+        self._interrupts = interrupts
         self._clients = clients
         self._principal = principal
         self._thread_id = thread_id
@@ -266,7 +309,10 @@ class SubagentSpawner:
             self._live -= 1
 
         try:
-            started = await self._start(plan, prompt, release)
+            # ``ctx.call_id`` is the one thing on the context this method needs (T10.3): the
+            # parent's ``subagent.started`` frame names the call that caused it, so a reader
+            # hangs the child under that card instead of under "somewhere in this run".
+            started = await self._start(plan, prompt, release, call_id=ctx.call_id)
             if isinstance(started, TaskReport):
                 return started  # ``_start`` said why it made no task
             return await self._await(started, plan)
@@ -411,6 +457,41 @@ class SubagentSpawner:
                 return depth
         return depth
 
+    def _cancel_chain(self, child_run_id: str) -> CancelCheck:
+        """Was this run, or anything above it, asked to stop?
+
+        A :class:`app.agent.loop.CancelCheck` built from the rows, for the reason the loop's
+        seam exists at all: the authority is the caller's, and here it is the *chain* rather
+        than one row — cancelling a conversation must cancel the work that conversation asked
+        for, including a child whose parent's task is no longer here to cancel it.
+
+        Bounded by :data:`MAX_SPAWN_DEPTH` and by the ids already seen, so a corrupt or cyclic
+        chain costs one read per level and answers "not cancelled" rather than spinning: the
+        loop's own terminal writes still end such a run, and a budget walk that hangs is
+        worse than one that under-reports.
+        """
+        runs = self._runs
+        principal = self._principal
+
+        async def check() -> bool:
+            current: str | None = child_run_id
+            seen: set[str] = set()
+            for _ in range(MAX_SPAWN_DEPTH + 1):
+                if current is None or current in seen:
+                    return False
+                seen.add(current)
+                run = await runs.get(principal, current)
+                if run is None:
+                    # §8.2's answer for a row this caller cannot see, and the loop's default
+                    # probe returns the same thing for its own missing row.
+                    return False
+                if run.cancel_requested:
+                    return True
+                current = run.parent_run_id
+            return False
+
+        return check
+
     def _narrow(self, resolved: ResolvedAgent) -> tuple[str, ...]:
         """The child's tool names: this run's surface, edited by the definition.
 
@@ -434,7 +515,12 @@ class SubagentSpawner:
     # —— the child ——
 
     async def _start(
-        self, plan: _Plan, prompt: str, release: Callable[..., None]
+        self,
+        plan: _Plan,
+        prompt: str,
+        release: Callable[..., None],
+        *,
+        call_id: str | None = None,
     ) -> RunHandle | TaskReport:
         """Build the child and hand it to the supervisor.
 
@@ -503,8 +589,16 @@ class SubagentSpawner:
                 parent_run_id=self._run_id,
                 params=self._seed(plan, builder),
             )
+            # ``source_run_id`` is T10.3's join key: every frame this recorder writes names the
+            # run that delegated it, which is what lets a stream bound to the parent carry the
+            # child's stream (:func:`app.agent.forward.joins_stream`) without copying a row or
+            # writing into the parent's ``seq`` series — the child stays the single author of
+            # its own record, and ``GET /runs/{child}/events`` reads it unchanged.
             recorder = self._hub.recorder(
-                self._principal, thread_id=self._thread_id, run_id=run.id
+                self._principal,
+                thread_id=self._thread_id,
+                run_id=run.id,
+                source_run_id=self._run_id,
             )
         except BaseException:
             # An archived thread or a vanished parent refuses the row; nothing was created, so
@@ -523,9 +617,9 @@ class SubagentSpawner:
                 snapshot,
                 registry,
                 builder.params.permission_mode,
-                # A child may not park on an approval nobody can show it (T10.2): the HITL
-                # channels stay unwired, which turns its ``ask`` decisions into readable
-                # terminal refusals. Surfacing them to the same user is T10.3's row.
+                # T10.3: ``subagent`` no longer means "no approvals" — it means "an approval
+                # that cannot be remembered", and the question reaches the human already
+                # watching this thread. ``ask_user`` and the plan channel stay unwired there.
                 subagent=True,
             )
             spec = RunSpec(
@@ -543,6 +637,17 @@ class SubagentSpawner:
                     events=recorder,
                     tools=tools,
                     clock=self._clock,
+                    # Parent cancel, durable half (T10.3): the child stops at its own boundary
+                    # when *any* run above it was asked to stop, not only when this process
+                    # still holds the task that made it. The supervisor's in-process token is
+                    # composed ahead of this probe (:meth:`RunManager._deps_with_cancel`), so
+                    # the ordinary path costs nothing extra; what this covers is the bit —
+                    # ``POST /runs/{parent}/cancel`` from another connection, or one written
+                    # while the parent's task was already gone. Walking the chain rather than
+                    # copying the flag is the same choice as :meth:`_depth` makes for the budget:
+                    # ``run.parent_run_id`` is the fact, and a second copy of it would be a
+                    # second author.
+                    cancel=self._cancel_chain(run.id),
                     # No steering queue (T10.2's answer to a question T10.3 may reopen): a
                     # subagent's brief is this call's argument, and a note written to a run
                     # that never reads it is the "queued forever" lie §6.4 exists to avoid —
@@ -604,7 +709,28 @@ class SubagentSpawner:
         if handle.task is not None:
             handle.task.add_done_callback(release)
         assembler.release_with_run(handle, lease, recorder)
+        # The boundary frame, on the *parent's* series (T10.3). It is emitted here and not
+        # before ``start`` because a delegation the supervisor refused has no life to bound —
+        # its story is the refusal the parent's tool call already carries — and because this
+        # is the first moment the child's id is one a reader can act on. Best-effort inside
+        # :func:`app.agent.forward.emit_subagent_started`: a frame that cannot be written is a
+        # trace gap, not a reason to fail a call that is running fine.
+        await forward.emit_subagent_started(
+            self._parent_sink(),
+            run_id=handle.run_id,
+            agent=resolved.name,
+            call_id=call_id,
+            depth=plan.depth,
+            max_turns=plan.resolved.max_turns,
+            deadline_s=plan.deadline_s,
+        )
         return handle
+
+    def _parent_sink(self) -> RunRecorder:
+        """The parent's own recorder, which is the only writer allowed on its ``seq`` series."""
+        return self._hub.recorder(
+            self._principal, thread_id=self._thread_id, run_id=self._run_id
+        )
 
     async def _await(self, handle: RunHandle, plan: _Plan) -> TaskReport:
         """Wait for the bounded answer, and take the child down if the wait cannot be held.
@@ -615,26 +741,126 @@ class SubagentSpawner:
         child is written *here* — the definition's ``timeout_s``, clamped by the parent's
         remaining budget — and not left to ``tools.yaml``'s per-call timeout, which would have
         to be raised per deployment just to let a subagent think at all.
+
+        T10.3 adds the one case that arithmetic cannot see: a child parked on an approval is
+        not a child working. When the bound expires while its row reads ``awaiting_input`` with
+        a pending wait, the deadline moves to that row's own deadline
+        (:func:`app.agent.forward.human_wait_bound`) and the seconds spent there are charged to
+        :attr:`TaskReport.waited_ms` rather than to the child's budget. Two consequences, both
+        intended: the child's *work* still never exceeds ``min(timeout_s, parent remaining)``
+        (only non-parked legs advance ``spent``), and the parent's own wall clock is refunded
+        through :attr:`app.tools.base.ToolOutcome.waited_ms` — the channel M8 built for the
+        user's own approvals, for the reason written on
+        :class:`app.tools.dispatcher.Approval`: an approval nobody has read yet must not be the
+        reason a run reports ``wall_clock_exceeded``. A leg is charged as parked or as work,
+        never split; the split chosen is the one that does not kill a run whose human was slow.
+
+        Every exit emits the parent's ``subagent.finished`` — including the two where the parent
+        stopped listening (timeout, cancellation), because the ``started`` frame is already on
+        the record and an unclosed delegation is a trace that stopped believing something.
         """
         resolved = plan.resolved
-        try:
-            report = await handle.wait(timeout=plan.deadline_s)
-        except TimeoutError:
-            text = await self._stop(handle)
-            return TaskReport(
-                status="timeout",
-                agent=resolved.name,
+        sink = self._parent_sink()
+
+        async def close(report: TaskReport) -> TaskReport:
+            await forward.emit_subagent_finished(
+                sink,
                 run_id=handle.run_id,
-                code="spawn_timeout",
-                limit_s=plan.deadline_s,
-                text=text,
+                agent=resolved.name,
+                # The report's vocabulary is wider than the frame's: past ``_start`` the only
+                # endings here are these four, so anything else is our own bug and is recorded
+                # as the failure it would be rather than raised inside a cleanup path.
+                status=(
+                    report.status
+                    if report.status in ("completed", "failed", "cancelled", "timeout")
+                    else "failed"
+                ),
+                code=report.code,
+                turns=report.turns,
+                total_tokens=report.total_tokens,
+                waited_ms=report.waited_ms,
             )
+            return report
+
+        spent = 0.0  # seconds of the child's own work, charged against its bound
+        waited_ms = 0  # seconds a person spent holding one of its approvals
+        try:
+            while True:
+                left = plan.deadline_s - spent
+                if left <= 0:
+                    pause = await forward.human_wait_bound(
+                        self._runs,
+                        self._interrupts,
+                        self._principal,
+                        handle.run_id,
+                        self._clock,
+                    )
+                    if pause is None:
+                        return await close(
+                            await self._timed_out(handle, plan, waited_ms)
+                        )
+                    began = asyncio.get_running_loop().time()
+                    try:
+                        report = await handle.wait(timeout=pause)
+                    except TimeoutError:
+                        waited_ms += _elapsed_ms(began)
+                        continue
+                    # The parked leg ends two ways and both are the person's time: the row's
+                    # deadline passing without an answer, and an answer that let the child run
+                    # on to its own end. Measured on the loop's clock rather than the run's
+                    # injected one, for the reason :mod:`app.agent.sse` gives for a heartbeat —
+                    # this span is an asyncio timer, and a :class:`app.core.clock.FakeClock`
+                    # cannot represent it honestly (it would also never advance, which is how a
+                    # deadline loop written against it hangs instead of finishing).
+                    waited_ms += _elapsed_ms(began)
+                    return await close(self._settled(handle, plan, report, waited_ms))
+                try:
+                    report = await handle.wait(timeout=left)
+                except TimeoutError:
+                    # A timeout means the whole span elapsed — that is what the exception *is* —
+                    # so the leg is charged as asked rather than measured: no clock reading can
+                    # make this loop's exit depend on which clock a host wired in.
+                    spent += left
+                    continue
+                return await close(self._settled(handle, plan, report, waited_ms))
         except asyncio.CancelledError:
             # The parent is being cancelled (or its dispatcher is timing this call out).
             # Invariant #3 forbids turning that into a result, and leaving the child running
-            # would be the other half of the same mistake.
+            # would be the other half of the same mistake. The frame goes out before the raise:
+            # up to this await the recorder of the parent's task is still ours to write.
             await self._stop(handle)
+            await forward.emit_subagent_finished(
+                sink,
+                run_id=handle.run_id,
+                agent=resolved.name,
+                status="cancelled",
+                code="parent_cancelled",
+                turns=0,
+                total_tokens=0,
+                waited_ms=waited_ms,
+            )
             raise
+
+    async def _timed_out(
+        self, handle: RunHandle, plan: _Plan, waited_ms: int
+    ) -> TaskReport:
+        """The child ran out its bound: stop it, and take whatever it had already said."""
+        text = await self._stop(handle)
+        return TaskReport(
+            status="timeout",
+            agent=plan.resolved.name,
+            run_id=handle.run_id,
+            code="spawn_timeout",
+            limit_s=plan.deadline_s,
+            text=text,
+            waited_ms=waited_ms,
+        )
+
+    def _settled(
+        self, handle: RunHandle, plan: _Plan, report: RunReport, waited_ms: int
+    ) -> TaskReport:
+        """One child, ended, as the parent's seam value."""
+        resolved = plan.resolved
         result = report.result
         status = report.status.value if report.status is not None else None
         text = result.final_text if result is not None else ""
@@ -648,6 +874,7 @@ class SubagentSpawner:
                 text=text,
                 turns=turns,
                 total_tokens=tokens,
+                waited_ms=waited_ms,
             )
         return TaskReport(
             status="cancelled" if status == "cancelled" else "failed",
@@ -663,6 +890,7 @@ class SubagentSpawner:
             ),
             turns=turns,
             total_tokens=tokens,
+            waited_ms=waited_ms,
         )
 
     async def _stop(self, handle: RunHandle) -> str:

@@ -107,8 +107,16 @@ class Event(BaseModel):
       (§12's SSE risk row: dedup on ``(run_id, seq)``);
     * ``v`` — the envelope version, a literal today and the field a future
       incompatible change must bump instead of breaking every old client;
-    * ``source_run_id`` — set only when a subagent's event is forwarded into its
-      parent's stream (T10.3); ``None`` means "this run itself".
+    * ``source_run_id`` — the **delegating** run, on a frame a subagent wrote
+      (T10.3): every event of a child run carries the id of the run that asked for
+      it, which is what makes "子事件带 ``source_run_id`` 汇入父流" (§3 invariant #1)
+      one SQL-free predicate on the read side instead of a tree walk. ``None`` means
+      "this frame is its own run's, addressed to whoever follows that run". It is
+      *not* the child's id — the child's identity is already :attr:`run_id`, and a
+      second field repeating it would be a second author of one fact. The two frames
+      a parent authors *about* a delegation (``subagent.*``) therefore carry
+      ``source_run_id=None``: they are the parent's own events, and the child's id is
+      in their payload, where the sentence belongs.
 
     **No ``visibility`` field, deliberately.** ``event_log.visibility`` decides
     which *stream* an event may appear on; a frame that reached a client has
@@ -303,3 +311,84 @@ class InterruptResolvedPayload(BaseModel):
     interrupt_id: str
     status: Literal["resolved", "expired", "cancelled"]
     response: dict[str, Any] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Subagent payloads (T10.3)
+# ---------------------------------------------------------------------------
+
+
+class SubagentStartedPayload(BaseModel):
+    """A delegation that just began: one run working inside another's tool call.
+
+    Authored by the **parent's** recorder, not the child's (:mod:`app.agent.forward`),
+    for the reason invariant #1 gives: the parent's task is the one that called
+    ``task``, so it is the only writer that may append to the parent's ``seq`` series.
+    That is also why these two frames exist at all — the child's own frames already
+    arrive on the same stream (they carry ``source_run_id``), but a reader folding the
+    parent's transcript needs the *boundary* of the delegation to hang them under, and
+    needs it before the child's first delta, because a card that appears only once the
+    sub-agent has said three sentences reads as a glitch.
+
+    ``depth`` is the child's level (its children are one deeper) and comes from the
+    walked chain in :mod:`app.agent.spawn`, not from ``params_json`` — the same reason
+    the budget walk distrusts that column: the child's own terminal write overwrites it.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    #: The delegated run — the id every one of the child's frames carries, which is how
+    #: a reducer joins them to this card.
+    run_id: str
+    #: The ``config/agents/<name>.md`` name this generation resolved. A label, not an
+    #: address: the file's identity is ``agent_sha256`` in ``params_json``.
+    agent: str
+    #: The provider's tool-call id of the ``task`` call that caused this delegation — the
+    #: key a card is folded on (:class:`ToolCallStartedPayload.call_id`), which is what lets
+    #: a reader hang the child under the right call rather than under "somewhere in this run".
+    call_id: str | None = None
+    depth: int = Field(ge=0)
+    #: The definition's resolved turn grant: whether a child that stopped at 10 turns
+    #: ran out or finished is a question this number answers.
+    max_turns: int = Field(ge=1)
+    #: Seconds this call waits for the child — ``min(timeout_s, parent's remaining)``.
+    #: Human approval time is not billed against it (see
+    #: :attr:`SubagentFinishedPayload.waited_ms`), so this bounds the child's *work*.
+    deadline_s: float | None = None
+
+
+class SubagentFinishedPayload(BaseModel):
+    """A delegation that ended, whichever way it ended.
+
+    Exactly one of these per :class:`SubagentStartedPayload`, and the pairing is the
+    point: an open delegation under a terminal run is a trace that stopped believing
+    something, which is what a reader should be able to count rather than infer. The
+    spawner therefore emits it on every path that returns after the child started —
+    completed, failed, cancelled, timed out — and never for a refusal that made no run
+    (``unknown_agent``, over budget): "the model asked and was told no" is already the
+    ``tool_call`` row's story, and a frame with no card under it would be a second
+    author of that sentence.
+
+    ``status`` is the *delegation's* outcome as the parent read it —
+    :class:`app.tools.builtin.task.TaskReport`'s vocabulary, not the child's
+    ``run.finished``/``run.failed`` spelling: a child that finished its turns but whose
+    answer arrived after the parent gave up reads ``timeout`` here and ``completed`` on
+    its own row, and both statements are true.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str
+    agent: str
+    status: Literal["completed", "failed", "cancelled", "timeout"]
+    #: The reason inside that status: the child's ``run.error_code``, or the spawn-side
+    #: code (``spawn_timeout``) when the parent's bound was the one that ended it.
+    code: str | None = None
+    turns: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+    #: Seconds a **human** spent holding one of this child's approvals (T10.3). Refunded
+    #: to the parent's wall clock through :attr:`app.tools.base.ToolOutcome.waited_ms`,
+    #: for the reason :class:`app.tools.dispatcher.Approval` gives: ``wall_clock_s``
+    #: bounds what the agent takes, and an approval nobody has read yet must not be the
+    #: reason a run reports ``wall_clock_exceeded``.
+    waited_ms: int = Field(default=0, ge=0)

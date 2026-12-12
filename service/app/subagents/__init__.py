@@ -19,8 +19,14 @@ Landing order inside the package:
   rule ("omitted means the generation's own value").
 * The tool that spawns a child (T10.2, ``task``) is **not in this package**, same as
   ``skill_load`` is not in ``app.skills``: a tool's declaration belongs to the
-  registry's roster. Event forwarding (T10.3) and the depth/concurrency budgets
-  (T10.2) land as ``spawn.py`` / ``forward.py`` here, because they are not tools.
+  registry's roster. Nor are the two runtime modules — the plan's rows named them
+  ``spawn.py``/``forward.py`` without fixing a directory, and both landed in
+  :mod:`app.agent`: deriving a run needs the assembly's recipe (``app/agent/spawn.py``),
+  and joining a child's stream to its parent's is a read-side rule the hub applies
+  (``app/agent/forward.py``, T10.3). What would be wrong about a copy of either here is the
+  same fact that keeps ``defs`` out of ``app/agent``: this package knows the *definition*,
+  and nothing about runs, hubs, or supervisors. What ``app/agent`` may read here is
+  ``index.resolve_agent`` and never ``defs`` (guarded in ``tests/unit/test_subagents_index.py``).
 
 Import direction mirrors :mod:`app.skills`: this package reads ``app.config`` and
 knows nothing about the runtime that consumes it. ``app.api`` and ``app/agent``

@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   emptyChat,
+  foldedRuns,
   isActiveStatus,
   isRunWaiting,
   reduce,
@@ -21,7 +22,7 @@ import {
 } from "@/lib/reduce";
 import type { ChatUiState } from "@/lib/reduce";
 import { makeEvent, resetClocks } from "@/lib/testing";
-import type { Event } from "@/types/generated/api";
+import type { Event, EventType } from "@/types/generated/api";
 
 function fold(...events: Event[]): ChatUiState {
   return reduceAll(emptyChat(), events);
@@ -813,5 +814,150 @@ describe("folding a steering note (T8.6)", () => {
     const run = runs(state)[0];
     expect(run.bubbles).toHaveLength(1);
     expect(runText(run)).toBe("half answer");
+  });
+});
+
+describe("folding a delegation (T10.3)", () => {
+  // Since T10.3 one `?run_id=` stream carries two runs' frames: the run the client bound to,
+  // and the run that run delegated to (those carry `source_run_id`). The fold must keep the
+  // child's facts without letting its inner monologue into the conversation.
+
+  const parent = (
+    seq: number,
+    type: EventType,
+    payload: Record<string, unknown>,
+  ) => makeEvent({ runId: "root", seq, type, payload });
+  const child = (
+    seq: number,
+    type: EventType,
+    payload: Record<string, unknown>,
+  ) =>
+    makeEvent({
+      runId: "child",
+      sourceRunId: "root",
+      seq,
+      type,
+      payload,
+    });
+
+  it("keeps a delegated run out of the transcript and in the fold", () => {
+    const state = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      parent(2, "message.started", { turn: 0 }),
+      parent(3, "subagent.started", {
+        run_id: "child",
+        agent: "reader",
+        call_id: "call-1",
+        depth: 1,
+        max_turns: 10,
+        deadline_s: 120,
+      }),
+      child(1, "run.started", { model: "gpt-x" }),
+      child(2, "message.started", { turn: 0 }),
+      child(3, "text.delta", { text: "the subagent's own words" }),
+      parent(4, "text.delta", { text: "the answer" }),
+    );
+    // The transcript is the conversation: the parent's bubble only.
+    expect(runs(state).map((r) => r.runId)).toEqual(["root"]);
+    expect(runText(runs(state)[0])).toBe("the answer");
+    // The fold knows the child exists, and knows whose it is — the approval tray joins on
+    // this set, so a child's wait has to be findable here.
+    expect(foldedRuns(state).map((r) => r.runId)).toEqual(["root", "child"]);
+    expect(foldedRuns(state)[1].parentRunId).toBe("root");
+    expect(runText(foldedRuns(state)[1])).toBe("the subagent's own words");
+    expect(foldedRuns(state)[0].parentRunId).toBeNull();
+  });
+
+  it("records the delegation on the parent, then closes it", () => {
+    const state = fold(
+      parent(1, "subagent.started", {
+        run_id: "child",
+        agent: "reader",
+        call_id: "call-1",
+        depth: 1,
+        max_turns: 10,
+        deadline_s: 120,
+      }),
+      parent(2, "subagent.finished", {
+        run_id: "child",
+        agent: "reader",
+        status: "completed",
+        code: null,
+        turns: 3,
+        total_tokens: 900,
+        waited_ms: 0,
+      }),
+    );
+    expect(runs(state)[0].delegations.child).toEqual({
+      runId: "child",
+      agent: "reader",
+      callId: "call-1",
+      depth: 1,
+      status: "completed",
+      code: null,
+    });
+  });
+
+  it("closes a delegation it never saw open, and never guesses an ending", () => {
+    const orphan = fold(
+      parent(1, "subagent.finished", {
+        run_id: "child",
+        agent: "reader",
+        status: "timeout",
+        code: "spawn_timeout",
+        turns: 0,
+        total_tokens: 0,
+        waited_ms: 45000,
+      }),
+    );
+    expect(orphan.runs.child).toBeUndefined();
+    expect(orphan.runs.root.delegations.child).toEqual({
+      runId: "child",
+      agent: "reader",
+      callId: null,
+      depth: 1,
+      status: "timeout",
+      code: "spawn_timeout",
+    });
+    // A status this build does not know leaves an *opened* card running rather than inventing
+    // an ending for it; the `failed` default above is only for a delegation with nothing to
+    // inherit, where "it ended somehow" is the least untruthful reading.
+    const foreign = fold(
+      parent(1, "subagent.started", {
+        run_id: "child",
+        agent: "reader",
+        depth: 1,
+      }),
+      parent(2, "subagent.finished", {
+        run_id: "child",
+        agent: "reader",
+        status: "paused",
+      }),
+    );
+    expect(foreign.runs.root.delegations.child.status).toBe("running");
+    expect(foreign.runs.root.ignored).toEqual({});
+  });
+
+  it("does not let a child's terminal frame end the parent's fold", () => {
+    const state = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      child(1, "run.started", { model: "gpt-x" }),
+      child(2, "run.finished", { turns: 2, messages: 1 }),
+      parent(2, "text.delta", { text: "still writing" }),
+    );
+    // Rule 2 (terminal closes an open bubble) applies to each run on its own frames.
+    expect(runs(state)[0].status).toBe("running");
+    expect(runs(state)[0].terminal).toBeNull();
+    expect(runText(runs(state)[0])).toBe("still writing");
+    expect(foldedRuns(state)[1].status).toBe("completed");
+  });
+
+  it("keeps a delegated run's own cancel as its own, not the parent's", () => {
+    const state = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      child(1, "run.cancelled", {}),
+    );
+    expect(runs(state)[0].status).toBe("running");
+    expect(foldedRuns(state)[1].status).toBe("cancelled");
   });
 });

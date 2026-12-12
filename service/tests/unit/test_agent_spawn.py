@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 
+from app.agent import forward
 from app.agent.assembly import ProviderClients, RunAssembler, ToolRegistries
 from app.agent.context import DEFAULT_PERSONA
 from app.agent.model import (
@@ -63,7 +64,7 @@ from app.config.schema import (
 )
 from app.config.snapshot import ConfigSnapshot, ConfigStore
 from app.core.clock import FakeClock, use_clock
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import ConflictError, InvalidRequestError, NotFoundError
 from app.core.principal import Principal
 from app.db.event_log import EventLogRepo
 from app.db.interrupts import InterruptRepo
@@ -74,6 +75,9 @@ from app.db.sqlite import SqliteDatabase, open_connection
 from app.db.threads import ThreadRepo
 from app.db.tool_calls import ToolCallRepo
 from app.db.usage import UsageRepo
+from app.hitl.interrupts import InterruptService
+from app.hitl.permission import PermissionApprovals
+from app.permissions.grants import SessionGrantStore
 from app.subagents.defs import AgentDoc
 from app.subagents.index import AgentEntry, AgentIndex
 from app.tools.base import ToolContext, ToolLimits
@@ -205,7 +209,9 @@ class Unwired:
     wired either), which is precisely the kind of green that hides a milestone.
     """
 
-    async def await_approval(self, *, ctx, spec, decision, tool_call_id):  # type: ignore[no-untyped-def]
+    async def await_approval(  # type: ignore[no-untyped-def]
+        self, *, ctx, spec, decision, tool_call_id, remember=True
+    ):
         raise AssertionError(f"{ctx.run_id} parked a {spec.name} call on an approval")
 
     async def ask(self, *, ctx, tool_call_id, args):  # type: ignore[no-untyped-def]
@@ -257,6 +263,19 @@ class Harness:
         self.events = EventLogRepo(self.db)
         self.hub = EventHub(self.events, runs=self.runs, clock=self.clock)
         self.runner = RunManager(self.runs, events=self.hub)
+        # The HITL mechanism, built but not installed by default: ``Unwired`` below is the
+        # point (a child's missing question/plan channels must be a decision, not an artifact),
+        # while T10.3's approval assertions need a wait that really parks. ``use_real_hitl``
+        # swaps the approval channel for the live one.
+        self.interrupts = InterruptRepo(self.db)
+        self.hitl = InterruptService(self.interrupts, self.runs, events=self.hub)
+        self.grants = SessionGrantStore()
+        self.approvals = PermissionApprovals(
+            hitl=self.hitl,
+            interrupts=self.interrupts,
+            runs=self.runs,
+            grants=self.grants,
+        )
         self.data_dir = tmp_path / "data"
         self.registries = ToolRegistries(BUILTIN_TOOL_SPECS)
         self.assembler = RunAssembler(
@@ -279,6 +298,47 @@ class Harness:
             plans=Unwired(),
         )
         self.thread_id = ""
+
+    def use_real_hitl(self, *, approval_timeout_s: float | None = None) -> None:
+        """Rebuild the assembly with a live approval channel (T10.3).
+
+        ``approval_timeout_s`` bounds the *question*, which is what the parent's paused wait
+        counts against (:func:`app.agent.forward.human_wait_bound`): a short one is how a case
+        observes "the person never answered" without waiting out the 1800s default.
+
+        Only the approval channel changes: ``questions`` and ``plans`` stay as the raising
+        fakes, so a test that passes with this harness has demonstrated both halves of the
+        milestone's line — a child's *approval* reaches the human, and its conversation and
+        mode-switch channels still do not.
+        """
+        if approval_timeout_s is not None:
+            # A second policy object, not a mutated one: the default instance is what every
+            # other case in this file was built against.
+            self.approvals = PermissionApprovals(
+                hitl=self.hitl,
+                interrupts=self.interrupts,
+                runs=self.runs,
+                grants=self.grants,
+                timeout_s=approval_timeout_s,
+            )
+        self.assembler = RunAssembler(
+            self.store,
+            threads=self.threads,
+            runs=self.runs,
+            messages=self.messages,
+            usage=self.usage,
+            hub=self.hub,
+            runner=self.runner,
+            clients=self.clients,
+            registries=self.registries,
+            tool_calls=self.tool_calls,
+            data_dir=self.data_dir,
+            clock=self.clock,
+            approvals=self.approvals,
+            questions=Unwired(),
+            plans=Unwired(),
+            interrupts=self.interrupts,
+        )
 
     async def aclose(self) -> None:
         await self.hub.close()
@@ -317,6 +377,7 @@ class Harness:
             threads=self.threads,
             messages=self.messages,
             usage=self.usage,
+            interrupts=self.interrupts,
             clients=self.clients,
             principal=U1,
             thread_id=thread_id,
@@ -1281,86 +1342,497 @@ async def test_a_later_run_is_not_handed_the_subagents_dialogue(h: Harness) -> N
     assert len(filtered) < len(unfiltered)
 
 
-async def test_a_child_never_parks_on_an_approval(h: Harness) -> None:
-    """T10.2's deliberate gap: a subagent has no HITL channel, so a call that would ask is
-    refused in place rather than waiting on a dialog no client has been shown (T10.3's row).
-
-    ``bash`` is the sample: enabled, not read-only, and covered by no rule — the engine answers
-    ``ask`` and the dispatcher with no channel turns that into a terminal ``denied`` row (M7's
-    fail-closed posture, unchanged).
-    """
-    parent = await h.submit(
-        call_turn("task", '{"agent": "reader", "prompt": "go"}'),
-        call_turn("bash", '{"command": "ls"}', call_id="child_call"),
-        "child done",
-        "parent done",
-    )
-    (child,) = await h.children(parent)
-    rows = await h.rows(child.id)
-    assert [r.tool_name for r in rows] == ["bash"]
-    assert rows[0].status == "denied"
-    assert rows[0].permission_effect == "ask"
-    # The refusal reached the child as a tool result — the child went on and answered, so the
-    # parent's call completed rather than hanging on a question.
-    assert "approval" in (rows[0].error_message or "")
-    assert child.status == "completed"
-    # The strongest form of the same claim: no wait was ever created — for the child *or*
-    # for the parent, which is what a parked child would have become.
-    waits = await InterruptRepo(h.db).list(U1, status="pending")
-    assert [w.run_id for w in waits] == []
-
-
-async def test_a_childs_ask_is_refused_even_though_the_deployment_can_ask(
+async def test_a_childs_approval_parks_on_a_wait_the_user_answers(
     tmp_path: Path, clock: FakeClock
 ) -> None:
-    """T10.2's deliberate gap, tested where it could actually have been missed.
+    """T10.3's acceptance line, at the unit level: the child asks the parent's user.
 
-    The harness installs approval / question / plan channels that **raise if called**, so this
-    is not the easy version of the assertion (an unwired build refusing everything): the
-    deployment demonstrably can park a call, and the child's dispatcher still got none of those
-    channels. ``write_file`` is the sample — no rule covers it, ``default`` mode asks, and the
-    answer the child reads is a terminal refusal (§9's fail-closed posture, unchanged from M7).
-
-    What a parked child would have cost is the reason for the flag: its parent is blocked inside
-    the ``task`` call, so the thread would hold a wait no client has been shown yet — T10.3's
-    row is the one that decides where a subagent's question belongs.
+    The claim has four parts, and each has its own failure mode if it is wrong: the wait is
+    real (the child's row goes ``awaiting_input`` rather than being refused in place); it
+    belongs to the **child** run, not to the parent's (so the badge and the tray address the
+    run that actually stopped); the parent's ``task`` call is still open while it waits (the
+    delegation is paused, not abandoned); and an answer lets both runs finish.
     """
     h = Harness(
         tmp_path,
         snapshot(
             agents=[agent_entry()],
             tools={
-                "tools": {"read_file": {"enabled": True}, "bash": {"enabled": True}}
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                }
             },
         ),
         clock,
     )
     await h.new_thread()
+    h.use_real_hitl()
     try:
-        parent = await h.submit(
+        h.client.queue(
             call_turn("task", '{"agent": "reader", "prompt": "go"}'),
             call_turn(
                 "write_file", '{"path": "a.txt", "content": "x"}', call_id="c_call"
             ),
-            "child gave up writing",
+            "child done",
             "parent done",
         )
-        (child,) = await h.children(parent)
+        submitted = await h.assembler.submit(U1, h.thread_id, content="go")
+        assert submitted.handle is not None
+        wait, child = await pending_wait(h, submitted.run_id)
+        # The wait is the child's: its row parks, the parent's keeps running inside ``task``.
+        assert wait.run_id == child.id
+        assert child.status == "awaiting_input"
+        parent_row = await h.runs.get(U1, submitted.run_id)
+        assert parent_row is not None and parent_row.status == "running"
+        # And the question is one this user's conversation carries, not a private one.
+        prompt = dict(wait.prompt)
+        assert prompt["tool"] == "write_file"
+        await h.approvals.answer(U1, wait.id, response={"decision": "allow"})
+        await submitted.handle.wait(timeout=10)
+
+        (child,) = await h.children(submitted.run_id)
+        assert child.status == "completed"
         (row,) = await h.rows(child.id)
         assert (row.tool_name, row.status, row.permission_effect) == (
             "write_file",
-            "denied",
+            "completed",
             "ask",
         ), row
-        assert row.started_at is None, "nothing ran, so nothing began"
-        # No wait exists for either run — the channel was never reached.
-        assert [
-            w.run_id for w in await InterruptRepo(h.db).list(U1, status="pending")
-        ] == []
-        # And the delegation still completed: the child read a refusal and answered anyway.
+        # The answer reached the child's call rather than being refused: ``started_at`` exists
+        # now, which is the difference between "it ran" and "it was told no".
+        assert row.started_at is not None
+        (parent_call,) = await h.rows(submitted.run_id)
+        assert parent_call.status == "completed"
+    finally:
+        await h.aclose()
+
+
+async def test_a_childs_approval_cannot_be_remembered(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """The session scope is removed from a subagent's card, on the row (T10.3).
+
+    A session grant is keyed ``(user, thread, generation)``, so remembering a call a *delegated*
+    sub-agent made would widen the run that delegated it and every later run of the thread — the
+    silent widening §9 T10.3 names. The defense is where the fact is written: the prompt row
+    carries no ``grant_pattern`` and offers ``once`` alone, so ``scope='session'`` is refused by
+    :meth:`app.hitl.permission.PermissionApprovals.answer`'s existing rule rather than hidden
+    behind a dialog button. The refusal must also leave the wait alone, so a human who clicked
+    the wrong button can still answer it.
+    """
+    h = Harness(
+        tmp_path,
+        snapshot(
+            agents=[agent_entry()],
+            tools={
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                }
+            },
+        ),
+        clock,
+    )
+    await h.new_thread()
+    h.use_real_hitl()
+    try:
+        h.client.queue(
+            call_turn("task", '{"agent": "reader", "prompt": "go"}'),
+            call_turn(
+                "write_file", '{"path": "a.txt", "content": "x"}', call_id="c_call"
+            ),
+            "child done",
+            "parent done",
+        )
+        submitted = await h.assembler.submit(U1, h.thread_id, content="go")
+        assert submitted.handle is not None
+        wait, child = await pending_wait(h, submitted.run_id)
+        prompt = dict(wait.prompt)
+        assert prompt["scopes"] == ["once"], prompt
+        assert prompt["grant_pattern"] is None, prompt
+
+        with pytest.raises(InvalidRequestError) as raised:
+            await h.approvals.answer(
+                U1, wait.id, response={"decision": "allow"}, scope="session"
+            )
+        assert raised.value.details is not None
+        assert raised.value.details["use_instead"] == "scope='once'"
+        # Still pending: the wrong answer was refused, not recorded as something else.
+        still = await h.interrupts.get(U1, wait.id)
+        assert still is not None and still.status == "pending"
+        assert len(h.grants) == 0
+
+        await h.approvals.answer(U1, wait.id, response={"decision": "allow"})
+        await submitted.handle.wait(timeout=10)
+        (child,) = await h.children(submitted.run_id)
+        assert child.status == "completed"
+        assert len(h.grants) == 0, "a subagent's approval must not mint a session grant"
+    finally:
+        await h.aclose()
+
+
+async def test_a_parked_child_does_not_run_out_its_parents_bound(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """Human attention is not the child's budget, and not the parent's either (T10.3).
+
+    The bound here is shorter than the time the test takes to answer, so a plain
+    ``deadline_s`` wait would have ended the delegation while a human was still reading the
+    card — the failure mode the interrupt row exists to prevent, one level down. What must
+    happen instead: the wait moves to *that row's* deadline, the child completes, and the
+    seconds spent parked come back as :attr:`app.tools.builtin.task.TaskReport.waited_ms` —
+    the field ``run_task`` puts in ``metadata["waited_ms"]``, which the dispatcher turns into
+    the refund the loop subtracts from the parent's wall clock (§4's ``waited_s``).
+    """
+    h = Harness(
+        tmp_path,
+        snapshot(
+            agents=[agent_entry(timeout_s=0.25)],
+            tools={
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                }
+            },
+        ),
+        clock,
+    )
+    await h.new_thread()
+    h.use_real_hitl()
+    try:
+        h.client.queue(
+            call_turn(
+                "write_file", '{"path": "a.txt", "content": "x"}', call_id="c_call"
+            ),
+            "child done",
+        )
+        parent = await h.runs.create(
+            U1, h.thread_id, model="m-base", max_turns=2, config_version=1
+        )
+        spawner = h.spawner(thread_id=h.thread_id, run_id=parent.id)
+        ctx = h.context(thread_id=h.thread_id, run_id=parent.id)
+        task = asyncio.create_task(spawner.run(ctx=ctx, agent="reader", prompt="go"))
+        wait, _ = await pending_wait(h, parent.id)
+        # Longer than the definition's whole budget: without the parked-child rule the
+        # delegation would already have been ended and the child cancelled by now.
+        await asyncio.sleep(0.45)
+        await h.approvals.answer(U1, wait.id, response={"decision": "allow"})
+        report = await asyncio.wait_for(task, timeout=10)
+        assert report.status == "completed", report
+        # The human's seconds, as the seam reports them — the number the parent's wall clock
+        # gets back, and the reason the test slept past ``timeout_s`` and still finished.
+        assert report.waited_ms >= 100, report
+        (child,) = await h.children(parent.id)
         assert child.status == "completed"
     finally:
         await h.aclose()
+
+
+async def test_a_childs_questions_still_never_reach_the_user(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """The half of T10.3's line that did *not* change: a child reports back instead of talking.
+
+    ``ask_user`` and the plan tools keep their terminal refusal, and the harness proves it is a
+    decision rather than a missing wire — its ``Unwired`` fakes raise if called, so a build that
+    accidentally passed those two channels down would fail here loudly. The plan channel matters
+    more than the question one: it is the only sanctioned writer of the thread's permission-mode
+    override, so leaving it off is what keeps "a subagent cannot change the conversation's
+    approval posture" structural instead of a convention about prompts.
+    """
+    h = Harness(
+        tmp_path,
+        snapshot(
+            agents=[agent_entry()],
+            tools={
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                    "ask_user": {"enabled": True},
+                }
+            },
+        ),
+        clock,
+    )
+    await h.new_thread()
+    h.use_real_hitl()
+    try:
+        h.client.queue(
+            call_turn("task", '{"agent": "reader", "prompt": "go"}'),
+            call_turn(
+                "ask_user",
+                '{"question": "which one?", "options": [{"label": "a"}]}',
+                call_id="q_call",
+            ),
+            "child asked instead of answering",
+            "parent done",
+        )
+        parent = await h.submit(
+            call_turn("task", '{"agent": "reader", "prompt": "go"}'),
+            "child done",
+            "parent done",
+        )
+        _ = parent
+        assert await h.interrupts.list(U1, status="pending") == []
+        assert len(h.grants) == 0
+    finally:
+        await h.aclose()
+
+
+async def test_a_parent_cancel_with_no_parent_task_still_stops_the_child(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """The durable half of 父取消 → 子 (T10.3): the bit, not the task.
+
+    The in-flight half is the spawner's own hygiene
+    (:func:`test_cancelling_the_delegation_takes_the_child_with_it`) — a cancel arriving while
+    this call is awaiting the child takes the child down with it. What that cannot cover is a
+    cancel nobody in this process is waiting for: another connection pressing stop on the
+    parent, or a bit an operator wrote while the parent's task was already gone. So the child's
+    :class:`app.agent.loop.CancelCheck` reads its whole ancestor chain, and the child stops at
+    its **own next boundary** — which is what this test drives, deterministically: the child is
+    parked on an approval when the bit lands, and the answer that lets it continue is also the
+    last turn it ever gets.
+
+    The chain is walked, not copied. A ``params_json`` depth field or a duplicated flag would be
+    a second author of ``run.parent_run_id``, and the copy is the one that goes stale when a
+    parent is reclaimed.
+    """
+    h = Harness(
+        tmp_path,
+        snapshot(
+            agents=[agent_entry()],
+            tools={
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                }
+            },
+        ),
+        clock,
+    )
+    await h.new_thread()
+    h.use_real_hitl()
+    try:
+        h.client.queue(
+            call_turn(
+                "write_file", '{"path": "a.txt", "content": "x"}', call_id="c_call"
+            ),
+            "the turn the child never gets to speak",
+        )
+        parent = await h.runs.create(
+            U1, h.thread_id, model="m-base", max_turns=4, config_version=1
+        )
+        spawner = h.spawner(thread_id=h.thread_id, run_id=parent.id)
+        ctx = h.context(thread_id=h.thread_id, run_id=parent.id)
+        task = asyncio.create_task(spawner.run(ctx=ctx, agent="reader", prompt="go"))
+        wait, child = await pending_wait(h, parent.id)
+        assert await h.runs.request_cancel(U1, parent.id)
+        child_row = await h.runs.get(U1, child.id)
+        assert child_row is not None and not child_row.cancel_requested, (
+            "the chain must be read, not written onto the child's own row"
+        )
+        await h.approvals.answer(U1, wait.id, response={"decision": "allow"})
+        report = await asyncio.wait_for(task, timeout=10)
+        assert report.status == "cancelled", report
+        (child,) = await h.children(parent.id)
+        assert child.status == "cancelled"
+        # Where it stopped is the boundary, and the cost is exactly one request: the approved
+        # write ran, the answer was recorded, and the provider was never asked for a turn the
+        # user had already cancelled (the second scripted turn goes unconsumed).
+        assert len(h.client.requests) == 1, h.client.requests
+        assert h.client.pending_turns == 1
+    finally:
+        await h.aclose()
+
+
+async def test_the_delegation_frames_carry_the_childs_stream(
+    h: Harness,
+) -> None:
+    """One stream, two runs, and the two frames the parent authors about it (T10.3).
+
+    The join key is on every frame the child writes (``source_run_id`` = the run that delegated
+    it), so a ``?run_id=``-bound stream can carry the child without copying a row — and the
+    parent's own two frames are its own, because the child's ``seq`` series has exactly one
+    writer (invariant #1). A child's terminal frame must therefore not be the parent's last
+    frame either, which is the read-side rule this asserts through the hub.
+    """
+    parent = await h.submit(
+        call_turn("task", '{"agent": "reader", "prompt": "go"}'),
+        "child done",
+        "parent done",
+    )
+    (child,) = await h.children(parent)
+    frames = [
+        frame
+        async for frame in h.hub.events(U1, h.thread_id, run_id=parent, after_cursor=0)
+    ]
+    types = [(frame.type.value, frame.run_id) for frame in frames]
+    assert ("subagent.started", parent) in types, types
+    assert ("subagent.finished", parent) in types, types
+    # The frames the parent wrote about the child are the parent's own.
+    for frame in frames:
+        if frame.type.value in ("subagent.started", "subagent.finished"):
+            assert frame.source_run_id is None, frame
+            assert frame.payload["run_id"] == child.id
+            assert frame.payload["agent"] == "reader"
+    started = next(f for f in frames if f.type.value == "subagent.started").payload
+    assert (
+        started["depth"] == 1
+        and started["max_turns"] == h.snap.settings.limits.max_turns
+    )
+    finished = next(f for f in frames if f.type.value == "subagent.finished").payload
+    assert finished["status"] == "completed" and finished["turns"] == 1
+    # And the child's own frames arrived on this parent-bound stream, carrying the join key.
+    child_frames = [f for f in frames if f.run_id == child.id]
+    assert child_frames, "a run-bound stream must carry a delegated run's frames"
+    assert {f.source_run_id for f in child_frames} == {parent}
+    assert any(f.type.value == "run.finished" for f in child_frames)
+
+
+async def test_an_unanswered_approval_ends_as_a_refusal_not_a_hang(
+    tmp_path: Path, clock: FakeClock
+) -> None:
+    """Nobody answered, and the parent still got an answer — the shape T10.3 creates.
+
+    The pause is bounded by the interrupt row, so a question nobody reads ends when *its own*
+    deadline ends: the child's dispatcher reads ``expired`` as a refusal (M7's fail-closed
+    reading, unchanged), the child finishes with that refusal in its history, and the parent
+    receives a report instead of hanging on a card nobody will click. The parked seconds still
+    come back as ``waited_ms`` — they were a person's, not the child's — and the child's turn
+    budget is untouched by them.
+    """
+    h = Harness(
+        tmp_path,
+        snapshot(
+            agents=[agent_entry(timeout_s=30.0)],
+            tools={
+                "tools": {
+                    "read_file": {"enabled": True},
+                    "write_file": {"enabled": True},
+                }
+            },
+        ),
+        clock,
+    )
+    await h.new_thread()
+    h.use_real_hitl(approval_timeout_s=0.2)
+    try:
+        h.client.queue(
+            call_turn(
+                "write_file", '{"path": "a.txt", "content": "x"}', call_id="c_call"
+            ),
+            "I could not get it approved",
+        )
+        parent = await h.runs.create(
+            U1, h.thread_id, model="m-base", max_turns=2, config_version=1
+        )
+        spawner = h.spawner(thread_id=h.thread_id, run_id=parent.id)
+        ctx = h.context(thread_id=h.thread_id, run_id=parent.id)
+        task = asyncio.create_task(spawner.run(ctx=ctx, agent="reader", prompt="go"))
+        wait, _ = await pending_wait(h, parent.id)
+        report = await asyncio.wait_for(task, timeout=10)
+        assert report.status == "completed", report
+        # No refund here, and that is the honest reading: the child's own wait ended *inside*
+        # the parent's 30-second bound, so the parent never had to pause and never billed a
+        # person's time (the pause-and-refund path is the other two cases).
+        assert report.waited_ms == 0, report
+        settled = await h.interrupts.get(U1, wait.id)
+        assert settled is not None and settled.status == "expired", settled
+        (child,) = await h.children(parent.id)
+        (row,) = await h.rows(child.id)
+        assert (row.tool_name, row.status) == ("write_file", "denied"), row
+        assert row.started_at is None, "an unanswered question never became a write"
+    finally:
+        await h.aclose()
+
+
+async def test_a_second_approval_re_extends_the_parents_wait(
+    tmp_path: Path,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pause is recomputed per leg, so several questions in one child each get their own.
+
+    One arithmetic step over the first row's deadline would be wrong twice: a child that asks
+    twice holds the parent for two waits, and a leg whose row is gone must stop extending. This
+    drives the loop directly with a scripted bound (three legs, then "nothing parked") over a
+    child that hangs, so what is under test is the accounting — legs charged as parked, the
+    bound re-read every time, and a final ``timeout`` the moment the rows stop justifying it.
+    """
+    calls: list[int] = []
+
+    async def fake_bound(*_args: Any, **_kwargs: Any) -> float | None:
+        calls.append(1)
+        return 0.02 if len(calls) <= 2 else None
+
+    monkeypatch.setattr(forward, "human_wait_bound", fake_bound)
+    h = Harness(
+        tmp_path,
+        snapshot(agents=[agent_entry(timeout_s=0.02)]),
+        clock,
+    )
+    await h.new_thread()
+    # Created before the ``try`` so the teardown can name the child's parent even if the body
+    # raised on its way there.
+    parent = await h.runs.create(
+        U1, h.thread_id, model="m-base", max_turns=2, config_version=1
+    )
+    try:
+        h.client.queue(ScriptedTurn((), hang_after=0))
+        spawner = h.spawner(thread_id=h.thread_id, run_id=parent.id)
+        ctx = h.context(thread_id=h.thread_id, run_id=parent.id)
+        report = await asyncio.wait_for(
+            spawner.run(ctx=ctx, agent="reader", prompt="go"), timeout=10
+        )
+        assert report.status == "timeout", report
+        # Two parked legs were charged, and the third round answered "nothing is parked" — so
+        # the bound was read again rather than trusted once.
+        assert len(calls) == 3, calls
+        assert report.waited_ms >= 20, report
+    finally:
+        (child,) = await h.children(parent.id)
+        await h.runner.cancel(U1, child.id)
+        await h.aclose()
+
+
+async def test_the_cancel_chain_reads_as_far_as_it_can(h: Harness) -> None:
+    """The chain walk answers "not cancelled" for rows it cannot see.
+
+    §8.2's rule, applied to a budget walk: a missing or foreign row is not evidence of a cancel,
+    and the loop's own default probe says the same thing about its own row. Bounded by
+    :data:`MAX_SPAWN_DEPTH` plus a seen-set, so a corrupt chain costs one read per level instead
+    of spinning — the same shape :meth:`SubagentSpawner._depth` gives the budget walk.
+    """
+    parent = await h.runs.create(
+        U1, h.thread_id, model="m-base", max_turns=2, config_version=1
+    )
+    spawner = h.spawner(thread_id=h.thread_id, run_id=parent.id)
+    missing = spawner._cancel_chain("11111111-1111-7111-8111-111111111111")
+    own = spawner._cancel_chain(parent.id)
+    assert await missing() is False
+    assert await own() is False
+    assert await h.runs.request_cancel(U1, parent.id)
+    assert await own() is True
+
+
+async def pending_wait(h: Harness, parent_run_id: str) -> tuple[Any, Any]:
+    """Wait until a child has parked on a real interrupt row, then return it and its run.
+
+    Polls rather than sleeps a fixed amount: the wait lands after the provider's first scripted
+    turn, which is a queue hop and not a timer, and a test that guessed would flake on a slow
+    machine while passing on a fast one.
+    """
+    deadline = asyncio.get_running_loop().time() + 10
+    while True:
+        waits = await h.interrupts.list(U1, status="pending")
+        children = await h.children(parent_run_id)
+        if waits and children:
+            return waits[0], children[0]
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"no wait parked: runs={children} waits={waits}")
+        await asyncio.sleep(0.01)
 
 
 # ---------------------------------------------------------------------------

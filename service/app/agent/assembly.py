@@ -181,6 +181,7 @@ from app.core.errors import (
 )
 from app.core.logging import get_logger
 from app.core.principal import Principal
+from app.db.interrupts import InterruptRepo
 from app.db.messages import (
     Message,
     MessageRepo,
@@ -589,6 +590,7 @@ class ResumedRun:
     ``started=False`` is never an exception: a run that cannot be continued is a fact
     about a row, and the caller (T8.2's resolve route) reports it beside an answer that
     definitely landed. ``reason`` is the machine-readable why — a run status, ``live``,
+    ``subagent`` (T10.3: only a root run is rebuilt here — see :meth:`resume`),
     ``model_changed``, ``tools_unwired``, ``thread_archived``, ``start_refused``.
 
     ``unattributed`` counts pending ``tool_call`` rows this resume could **not** place
@@ -937,6 +939,15 @@ class RunAssembler:
         #: reading as ``questions`` one line up: the tools answer ``hitl_unavailable`` rather
         #: than reporting a switch this process could not make.
         plans: PlanChannel | None = None,
+        #: T10.3 seam: the ``interrupt`` table, read-only and for one question — *is a
+        #: delegated run parked on a person, and until when?* (:func:`
+        #: app.agent.forward.human_wait_bound`). It is a repository rather than a computed
+        #: number because the interrupt row is the authority on its own deadline: it survives a
+        #: reload unchanged, and :meth:`app.db.interrupts.InterruptRepo.expire_overdue` is what
+        #: guarantees a pending row eventually stops being one. ``None`` (a harness with no HITL
+        #: wiring) means no extension is provable, so a child that runs past its bound is
+        #: reported as timed out rather than waited on forever.
+        interrupts: InterruptRepo | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -968,6 +979,7 @@ class RunAssembler:
         self._approvals = approvals
         self._questions = questions
         self._plans = plans
+        self._interrupts = interrupts
         # Built when not injected, for the reason spelled out on the parameter: this object
         # is one of the two readers, so "no store" is not a posture — it is a run whose
         # prompt and gate could disagree with whatever the resolve endpoint wrote.
@@ -1464,7 +1476,7 @@ class RunAssembler:
         the calls it was parked on are handed to the loop to answer *before* it asks the
         model anything (:class:`app.agent.loop.ResumePoint`).
 
-        Four checks decide it, in this order, each refusing for a reason a caller can act
+        Five checks decide it, in this order, each refusing for a reason a caller can act
         on rather than an exception:
 
         1. **the row is ``awaiting_input``** — any other active state means something else
@@ -1473,9 +1485,14 @@ class RunAssembler:
         2. **no task here supervises it** — :meth:`RunManager.start` would refuse the
            collision anyway, and reporting ``live`` beats raising a 409 on a request whose
            answer definitely landed.
-        3. **the thread is still open** — writing a turn into an archived conversation is
+        3. **the row is a root run** (T10.3) — a subagent is continued by the run that
+           delegated it, never rebuilt here. Every parameter this method reads out of the
+           thread row and the generation's whole registry is *wrong* for a child, whose
+           persona, model, mode and tool surface were derived from its definition and its
+           parent, and whose history is a brief rather than a conversation.
+        4. **the thread is still open** — writing a turn into an archived conversation is
            not a continuation of anything.
-        4. **the current snapshot resolves the model the row names** — the one half of
+        5. **the current snapshot resolves the model the row names** — the one half of
            invariant #6 a restart cannot paper over. A row that records a different model
            is retired to a recorded ``not_resumable`` rather than run under capabilities its
            own transcript contradicts; the generation *number* is the half that is allowed
@@ -1500,6 +1517,27 @@ class RunAssembler:
                 )
             if self._runner.live(run_id) is not None:
                 return ResumedRun(run_id, run.thread_id, started=False, reason="live")
+            if run.parent_run_id is not None:
+                # T10.3: **a child is resumable only by its parent, in this process.** What
+                # the rest of this method assembles is a *user's* run — the thread row's
+                # model and mode, the generation's whole registry, the main persona, the
+                # thread's history minus subagent rows. A subagent's run is none of those:
+                # its persona is a definition file, its registry is the parent's narrowed
+                # surface, its history is the brief inside the parent's
+                # ``tool_call.args_json``. Rebuilding it here would run a real model turn
+                # under the wrong authority — the worst kind of wrong, because every column
+                # of the rebuilt row would still read plausibly. The parent's own
+                # re-dispatch (T8.2's rule for a
+                # ``self_bounded`` row: ``running`` ``task`` calls are re-run) starts a fresh
+                # child instead, which is the same recovery one level up and says so in the
+                # transcript. The boot sweep is what normally gets here first
+                # (:meth:`app.db.runs.RunRepo.reclaim_active` never keeps a child's wait),
+                # and this branch is for the row that reaches ``awaiting_input`` with its
+                # parent still live-but-unaware — a refused resume, an answer that stayed
+                # durable, and a wait whose bound is the interrupt's own deadline.
+                return ResumedRun(
+                    run_id, run.thread_id, started=False, reason="subagent"
+                )
             thread = await self._threads.get(principal, run.thread_id)
             if thread is None:
                 raise NotFoundError("thread not found")
@@ -1681,6 +1719,8 @@ class RunAssembler:
             threads=self._threads,
             messages=self._messages,
             usage=self._usage,
+            # T10.3: the parked-child question, answered from the rows rather than a timer.
+            interrupts=self._interrupts,
             clients=self._clients,
             principal=principal,
             thread_id=thread_id,
@@ -1704,15 +1744,29 @@ class RunAssembler:
     ) -> ToolDispatcher | None:
         """This run's tool runner, or ``None`` when the build has no tool wiring.
 
-        ``subagent`` (T10.2) is the one thing a child's dispatcher does *not* get: the three
-        HITL channels stay unwired, so a child's ``ask`` is the dispatcher's terminal refusal
-        rather than a wait. It is a flag on the shared recipe rather than a second recipe
-        because everything else must stay identical — same gate construction from the run's
-        snapshot and mode, same workspace, same ``tool_call`` rows, same registry policy — and
-        the two failure modes of duplicating that are exactly the ones this file exists to
-        prevent (a call nobody can account for, and a gate that disagrees with the prompt).
-        The delegation channel itself is *not* dropped: a definition that asked for ``task``
-        gets its own spawner, and that is what ``MAX_SPAWN_DEPTH`` bounds.
+        ``subagent`` (T10.2, changed by T10.3) is a child's dispatcher, and it differs from
+        a user's in exactly two wiring decisions, both about who is being asked:
+
+        * **approvals are wired, but cannot be remembered.** A child's ``ask`` parks on a
+          real interrupt row so the same user answers it in the same conversation — that is
+          the surfacing T10.2 deliberately left undone. ``remembered_approvals=False``
+          strips the ``session`` offer from the row, because a session grant is keyed
+          ``(user, thread, generation)``: a yes given for a delegated sub-task would widen
+          the parent and every later run of the thread (§9 T10.3's "子被批时悄悄改写父").
+        * **``questions`` and ``plans`` stay unwired.** A child answers; it does not converse
+          (:mod:`app.agent.spawn`'s principle), so ``ask_user`` keeps its readable terminal
+          refusal — the child's channel to a human is its report to the parent. And the plan
+          channel is the *only* sanctioned writer of the thread's mode override, so leaving
+          it off is what makes "a subagent cannot change the conversation's approval posture"
+          structural rather than a convention about prompts.
+
+        It is a flag on the shared recipe rather than a second recipe because everything else
+        must stay identical — same gate construction from the run's snapshot and mode, same
+        workspace, same ``tool_call`` rows, same registry policy — and the two failure modes
+        of duplicating that are exactly the ones this file exists to prevent (a call nobody
+        can account for, and a gate that disagrees with the prompt). The delegation channel
+        itself is *not* dropped: a definition that asked for ``task`` gets its own spawner,
+        and that is what ``MAX_SPAWN_DEPTH`` bounds.
 
         **Public by design since T10.2**: it is the single recipe for "what a run's dispatcher
         is" (registry, workspace, permission gate, channels), and a child run assembled by
@@ -1777,13 +1831,15 @@ class RunAssembler:
             sandbox=self._sandbox,
             clock=self._clock,
             gate=gate,
-            # T10.2: a child gets none of these. Surfacing a subagent's approval to the same
-            # user is the next milestone's row (``forward.py``), and until then a parked child
-            # would hold its parent's ``task`` call on a question no client has been shown —
-            # the dangling-wait state invariant #4 forbids. Fail closed instead, in words.
-            approvals=None if subagent else self._approvals,
+            # T10.3: a child's ask reaches the same human, on the same thread, through the
+            # same channel — but its answer is worth one call. ``questions`` and ``plans``
+            # stay unwired (a child reports back instead of conversing, and the plan channel
+            # is the only writer of the thread's mode override), so those two keep T10.2's
+            # readable terminal refusal.
+            approvals=self._approvals,
             questions=None if subagent else self._questions,
             plans=None if subagent else self._plans,
+            remembered_approvals=not subagent,
             # T10.2: whichever run is wired here gets its own delegation channel, holding
             # *this* run's registry so a child's child inherits the narrowed surface rather
             # than climbing back to what its parent was refused.

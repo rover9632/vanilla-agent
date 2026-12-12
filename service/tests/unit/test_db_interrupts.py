@@ -89,6 +89,15 @@ async def env(
             " 5,?,1)",
             (TS,),
         )
+        # A subagent's run (T10.3): same user, same thread, one parent — the shape the
+        # reclaim sweep and the wait reads now have to distinguish, since a child's wait is
+        # never a kept wait.
+        conn.execute(
+            "INSERT INTO run(id, thread_id, user_id, parent_run_id, agent_name, status,"
+            " model, max_turns, started_at, config_version) VALUES"
+            " ('r3','t1','u1','r1','reader','awaiting_input','m',5,?,1)",
+            (TS,),
+        )
         # One real tool_call row for the permission-kind FK (the DDL makes
         # tool_call_id a foreign key, nullable — the other half is exercised
         # by the NULL default in every other case).
@@ -325,6 +334,75 @@ async def test_expire_overdue_does_not_reach_foreign_rows(env) -> None:
     assert [r.id for r in expired] == [foreign.id]  # boot sees all users —
     with pytest.raises(NotFoundError):
         await repo.settle(U1, foreign.id, status="resolved", response={})  # users don't
+
+
+# —— cancel_pending_for_runs / oldest_pending_for_run (T10.3) ——
+
+
+async def test_a_parked_child_is_not_a_kept_wait(env) -> None:
+    """:meth:`app.db.runs.RunRepo.reclaim_active` keeps a root run's wait and never a child's.
+
+    The distinction is the whole of "子树随根回收": a child's run is a step inside a parent turn
+    that a restart deleted, so nothing can drive its wait onward — keeping it would leave the
+    badge counting a question no answer can revive.
+    """
+    _, _, runs = env
+    # r1 (root) parks with a pending ask; r3 (the child) parks the same way.
+    _, interrupts, _ = env
+    with use_clock(FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))):
+        await make_interrupt(interrupts, run_id="r1", timeout_s=3600)
+        await make_interrupt(interrupts, run_id="r3", timeout_s=3600)
+    reclaimed, kept = await runs.reclaim_active(error_code="process_restarted")
+    assert {run.id for run in kept} == {"r1"}, [run.id for run in kept]
+    # r2 is the other user's dangling root (no wait at all) — reclaimed as before, so the only
+    # difference T10.3 makes is the parked child landing in the reclaimed list.
+    assert {run.id for run in reclaimed} == {"r2", "r3"}, [run.id for run in reclaimed]
+    assert (await runs.get(U1, "r3")).status == "failed"  # type: ignore[union-attr]
+    # The root's row is untouched. (It reads ``running`` rather than ``awaiting_input`` because
+    # only :class:`app.hitl.interrupts.InterruptService` stamps that; the repo's keep clause
+    # reads the wait, which is the durable half.)
+    assert (await runs.get(U1, "r1")).status == "running"  # type: ignore[union-attr]
+
+
+async def test_cancel_pending_for_runs_settles_only_the_named_runs(env) -> None:
+    _, repo, _ = env
+    mine = await make_interrupt(repo, run_id="r3", timeout_s=3600)
+    other = await make_interrupt(repo, run_id="r1", timeout_s=3600)
+    cancelled = await repo.cancel_pending_for_runs(["r3"])
+    assert cancelled == [mine.id]
+    assert (await repo.get(U1, mine.id)).status == "cancelled"  # type: ignore[union-attr]
+    assert (await repo.get(U1, other.id)).status == "pending"  # type: ignore[union-attr]
+    # A cancelled row carries no answer: an approval that was withdrawn is not an approval.
+    row = await repo.get(U1, mine.id)
+    assert row is not None and row.response is None and row.resolver_user_id is None
+    # Idempotent, and an empty request costs nothing.
+    assert await repo.cancel_pending_for_runs(["r3"]) == []
+    assert await repo.cancel_pending_for_runs([]) == []
+
+
+async def test_cancel_pending_for_runs_never_overwrites_an_answer(env) -> None:
+    """The CAS is the point: a human who answered first owns the record."""
+    _, repo, _ = env
+    answered = await make_interrupt(repo, run_id="r3", timeout_s=3600)
+    await repo.settle(
+        U1, answered.id, status="resolved", response={"decision": "allow"}
+    )
+    assert await repo.cancel_pending_for_runs(["r3"]) == []
+    row = await repo.get(U1, answered.id)
+    assert row is not None and row.status == "resolved"
+    assert row.response == {"decision": "allow"}
+
+
+async def test_oldest_pending_for_run_reads_one_runs_wait(env) -> None:
+    _, repo, _ = env
+    child = await make_interrupt(repo, run_id="r3", timeout_s=3600)
+    await make_interrupt(repo, run_id="r1", timeout_s=3600)
+    found = await repo.oldest_pending_for_run(U1, "r3")
+    assert found is not None and found.id == child.id
+    # A settled wait is not a wait, and a foreign caller reads nothing at all (§8.2).
+    await repo.settle(U1, child.id, status="cancelled")
+    assert await repo.oldest_pending_for_run(U1, "r3") is None
+    assert await repo.oldest_pending_for_run(U2, "r1") is None
 
 
 # —— vocabulary ——

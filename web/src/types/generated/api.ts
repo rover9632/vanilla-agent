@@ -435,6 +435,25 @@ export interface SteerBody {
   client_msg_id?: string | null;
 }
 
+export interface SubagentFinishedPayload {
+  run_id: string;
+  agent: string;
+  status: "completed" | "failed" | "cancelled" | "timeout";
+  code: string | null;
+  turns: number;
+  total_tokens: number;
+  waited_ms: number;
+}
+
+export interface SubagentStartedPayload {
+  run_id: string;
+  agent: string;
+  call_id: string | null;
+  depth: number;
+  max_turns: number;
+  deadline_s: number | null;
+}
+
 export interface ThreadDetail {
   id: string;
   title: string | null;

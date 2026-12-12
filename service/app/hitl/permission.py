@@ -124,6 +124,7 @@ class PermissionApprovals:
         spec: ToolSpec,
         decision: GateDecision,
         tool_call_id: int | None,
+        remember: bool = True,
     ) -> Approval:
         """Ask, wait, and turn the row into an answer for the dispatcher.
 
@@ -143,6 +144,15 @@ class PermissionApprovals:
         Nothing here consults the grant store: a session grant covering this call was
         already applied by the engine, which is exactly why this method is not being
         asked at all. Reaching it means the question is genuinely open.
+
+        ``remember=False`` is the **subagent** case (T10.3): the same human answers, on
+        the same thread, but the answer may not be remembered — so the prompt row is
+        written without a ``grant_pattern`` and the card offers ``once`` alone. A
+        session grant is keyed ``(user, thread, generation)``, which means one yes given
+        for a delegated sub-task would widen the run that delegated it and every later
+        run in the conversation. Removing the offer at the row makes the widening
+        unrepresentable; :meth:`answer`'s existing "no expressible session scope" refusal
+        is then the backstop, not the whole defense.
         """
         prior = (
             None
@@ -180,7 +190,7 @@ class PermissionApprovals:
                 run_id=ctx.run_id,
                 thread_id=ctx.thread_id,
                 type=PERMISSION_INTERRUPT,
-                prompt=permission_prompt(decision.ask).model_dump(),
+                prompt=permission_prompt(decision.ask, remember=remember).model_dump(),
                 tool_call_id=tool_call_id,
                 timeout_s=self._timeout_s,
             )

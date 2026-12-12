@@ -260,6 +260,10 @@ export function makeRunUi(init: Partial<RunUi> = {}): RunUi {
     notes: [],
     steers: {},
     interrupts: {},
+    // T10.3: the default factory run is one the user started, not a delegated one, so the
+    // transcript filter (`runs`) and the fold (`foldedRuns`) agree for every existing test.
+    parentRunId: null,
+    delegations: {},
     ignored: {},
     ...init,
   };

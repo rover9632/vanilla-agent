@@ -38,7 +38,15 @@ named failure:
    milestone planned: overdue pending interrupts are expired first, then an
    ``awaiting_input`` row **with a pending interrupt is kept** (invariant #4's
    promised state — durable row, durable ask, resolvable after restart) and
-   everything else is stamped as before.
+   everything else is stamped as before. T10.3 narrows the keep once more: it
+   applies to **root runs only**, so a parked subagent is reclaimed with its
+   subtree and its open wait is cancelled
+   (:attr:`ReclaimReport.cancelled_interrupts`). A child's run is a step inside a
+   parent turn that no longer exists — its context is derived from a spawner that
+   died, and nothing here can rebuild one — so keeping its question would be the
+   permanently-awaiting state M4 called worse than ``failed``, wearing an approval
+   button. The parent's own re-dispatch (T8.2's rule for a ``self_bounded`` row)
+   starts a fresh child instead.
 
 Two rules decide shapes wherever they apply:
 
@@ -316,6 +324,12 @@ class ReclaimReport:
     #: Expired before the sweep, so their runs fell back into the ordinary
     #: dangling-``awaiting_input`` case in the same breath.
     expired_interrupts: tuple[str, ...] = ()
+    #: Interrupt ids this boot **cancelled** (T10.3): a pending wait belonging to a run the
+    #: sweep stamped terminal, which after that change can only be a subagent's — a root run
+    #: with a pending ask is kept, not reclaimed. Reported rather than swallowed because it is
+    #: the one place an approval disappears without a human answering it, and an operator
+    #: reading ``GET /interrupts`` after a restart should find a reason in the log.
+    cancelled_interrupts: tuple[str, ...] = ()
 
     def __len__(self) -> int:
         return len(self.runs)
@@ -864,6 +878,30 @@ class RunManager:
             )
             if not published:
                 failures += 1
+        # T10.3: a reclaimed run must not leave a live question behind. The sweep no longer
+        # *keeps* a subagent's wait (:meth:`app.db.runs.RunRepo.reclaim_active` asks for
+        # ``parent_run_id IS NULL``, because a child has no conversation to return to and no
+        # rebuild path), so a stamped child can be the first time this process notices the row
+        # it parked on. Leaving that row ``pending`` would be the permanently-awaiting state
+        # M4 named — a card the badge counts, a dialog can answer, and no waiter that could
+        # ever adopt it. For a root run this is a no-op by construction: a pending ask is
+        # precisely what kept it out of ``rows``.
+        cancelled: tuple[str, ...] = ()
+        if self._interrupts is not None and rows:
+            cancelled = tuple(
+                await self._interrupts.cancel_pending_for_runs(
+                    [run.id for run in rows if run.parent_run_id is not None]
+                )
+            )
+            if cancelled:
+                _logger.warning(
+                    "cancelled %d interrupt(s) whose run was reclaimed at boot",
+                    len(cancelled),
+                    extra={
+                        "interrupt_ids": list(cancelled),
+                        "error_code": error_code,
+                    },
+                )
         kept = tuple(noted(run) for run in kept_rows)
         if reclaimed:
             _logger.warning(
@@ -889,6 +927,7 @@ class RunManager:
             event_failures=failures,
             kept=kept,
             expired_interrupts=expired,
+            cancelled_interrupts=cancelled,
         )
 
     # —— supervision ——

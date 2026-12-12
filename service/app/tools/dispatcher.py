@@ -335,6 +335,16 @@ class ApprovalChannel(Protocol):
     Contract: runs **inside the run's task**, raises :class:`asyncio.CancelledError` if
     the run is cancelled while parked (the wait is an intent, never a result —
     invariant #3), and never returns ``approved=True`` for a call the gate denied.
+
+    ``remember`` says whether the answer may be **remembered** (T10.3). ``True`` is the
+    run the user is talking to: the card may offer the ``session`` scope the engine
+    suggested. ``False`` is a **subagent's** ask — same human, same thread, but a yes
+    given for a delegated sub-task must not widen the run that delegated it, so the
+    question is written with no ``grant_pattern`` and ``once`` is the only offer. It is a
+    channel argument rather than a second channel implementation because everything else
+    about the wait must be identical (one owner of the row-first/grant-second order, of
+    the audience rules, of the refusal text), while this one difference must be
+    unrepresentable on the child's rows.
     """
 
     async def await_approval(
@@ -344,6 +354,7 @@ class ApprovalChannel(Protocol):
         spec: ToolSpec,
         decision: GateDecision,
         tool_call_id: int | None,
+        remember: bool = True,
     ) -> Approval: ...
 
 
@@ -438,6 +449,7 @@ class ToolDispatcher:
         plans: PlanChannel | None = None,
         subagents: TaskChannel | None = None,
         resumed_calls: Mapping[str, int] | None = None,
+        remembered_approvals: bool = True,
         clock: Clock | None = None,
     ) -> None:
         self._principal = principal
@@ -476,6 +488,17 @@ class ToolDispatcher:
         #: refusal rather than inventing a child run nobody supervises: an unsupervised run
         #: row is the one failure :mod:`app.agent.runner` cannot walk back.
         self._subagents = subagents
+        #: Whether this run's approvals may be **remembered** (T10.3). ``False`` is a
+        #: subagent's dispatcher, built by :meth:`app.agent.assembly.RunAssembler.run_tools`
+        #: with ``subagent=True``: the child's ask still reaches the same human on the same
+        #: thread — that surfacing is the point of the milestone — but its answer is worth
+        #: this call only, because a session grant is keyed ``(user, thread, generation)``
+        #: and a yes clicked for a delegation would otherwise widen the run that asked.
+        #: ``approvals is None`` already refuses the whole wait; this governs the wait that
+        #: is allowed to happen, and it is a *value* rather than a swapped channel so the
+        #: row-first/grant-second order of :class:`app.hitl.permission.PermissionApprovals`
+        #: stays single-authored.
+        self._remembered_approvals = remembered_approvals
         #: ``call_id`` -> the ``tool_call`` row already registered for it, for the
         #: calls a **resumed** run re-dispatches (T8.2's cross-restart path). Their
         #: rows exist and are ``pending``; :meth:`_start_row` therefore adopts them
@@ -794,7 +817,11 @@ class ToolDispatcher:
         started = self._clock.monotonic()
         try:
             return await self._approvals.await_approval(
-                ctx=ctx, spec=spec, decision=decision, tool_call_id=tool_call_id
+                ctx=ctx,
+                spec=spec,
+                decision=decision,
+                tool_call_id=tool_call_id,
+                remember=self._remembered_approvals,
             )
         except (asyncio.CancelledError, ToolContractError):
             # The two things a dispatcher must never absorb, and the one place in this

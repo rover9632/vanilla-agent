@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**62 / 82 TODO 完成**（r3.76）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.2 ✅），下一项 **T10.3**（`forward.py`：子事件带 `source_run_id` 汇入父流、子权限请求上抛、父取消传播、并定死子 run 与会话 mode 的关系）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M9）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**63 / 82 TODO 完成**（r3.77）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅），下一项 **T10.4**（`todo_write` 工具 + 前端 TracePanel：父子 run 树、耗时、token、事件时间线、`config_version`）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M9）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -113,7 +113,7 @@
 
 主循环不变量（每个都要有对应测试，见 §10）：
 
-1. **单一 writer**：run 的消息与事件只能由该 run 的 task 产生；subagent 事件带 `source_run_id` 汇入父 thread 流。
+1. **单一 writer**：run 的消息与事件只能由该 run 的 task 产生；subagent 事件带 `source_run_id` 汇入父 thread 流。（T10.3 落地形态：子的事件仍只由子写、`run_id` 仍是子、`seq` 仍是子自己的序列，`source_run_id` 写**派生它的那个 run**；`?run_id=父` 的流因此"看到子流"是读侧一个谓词，不是复制行——见 §4 `app/agent/forward.py`。）
 2. **事件单调递增 seq**：`event_log.id`（全局 rowid，SSE cursor）+ `(run_id, seq)`（run 内有序，重放用）。
 3. **可取消**：`cancel_requested` 检查点在每个 await 边界；模型流与 `docker exec` 都要响应 `CancelledError`。
 4. **中断不丢状态**：`awaiting_input` 的 run 只依赖 DB 行，进程重启后仍可被 resolve 并继续。
@@ -170,7 +170,10 @@ class Event(BaseModel):
     thread_id: str          # id 一律用 TEXT 正典形式（`db/_common.as_entity_id` 归一
     run_id: str             #   UUID|str → str）；早期草图的 UUID 类型会让每次转换都要解析，
                             #   而 TS 侧两种写法都是 string —— T5.1 按存储形式定
-    source_run_id: str | None   # subagent 事件转发时指向子 run
+    source_run_id: str | None   # T10.3 落地口径：子的每一帧指向**派生它的那个 run**（=它汇入
+                                #   哪条流），而非指向自己——`run_id` 已经是子，重复一遍就是
+                                #   一个事实两个作者；父写的 `subagent.*` 两帧此字段为 null，
+                                #   子的 id 在 payload 里。见 §4 forward.py 与 §3 不变量#1。
     type: EventType
     payload: dict
 
@@ -292,7 +295,10 @@ async def run_turns(deps: LoopDeps, *, identity: RunTarget,
 # EventSink.emit(EventType, payload)：seq/cursor 与 §8.6 redaction 归 sink（T5.1），loop 不自造序号
 # EventType（app/agent/events.py；信封仍归 T5.1）= §4 那些点分值，**发布后不改名**，值集由守卫用例钉住；
 #   加值是被允许的（T8.6 加了 `message.steered` ⇒ 27 个），但守卫注释要求同时到位：消费它的
-#   前端 reducer 用例 + architecture §6.2 的表 + 本清单。
+#   前端 reducer 用例 + architecture §6.2 的表 + 本清单。T10.3 没有加值——`subagent.started/finished`
+#   自 M5 就在清单里——而是让它们**第一次真的有生产者**（父的 recorder），并把它们的 payload 收进
+#   `SubagentStartedPayload`/`SubagentFinishedPayload` ⇒ 进 `gen_typescript` 的 WIRE 名单，前端 reducer
+#   的 `DelegationStatus` 直接取自生成的类型（三件套的"前端用例"那一半在 `web/src/lib/reduce.test.ts`）。
 
 # 错误分类表（模块 docstring 是权威副本，每行都有用例）：
 #   completed | provider_error | model_stream_error | empty_response | response_truncated |
@@ -492,21 +498,61 @@ class TaskReport: status ∈ {completed, failed, cancelled, timeout, refused, un
 #   `min(agent timeout_s, 父 run 的剩余预算)`（子不得比它的父活得久，否则 `limits.wall_clock_s` 就从"一条 run"
 #   退化成"一个 agent"）。刻意**不设**进程级子 run 总数：那是配额，而配额已经有作者（T13.4 的
 #   `max_concurrent_runs`，本片交给它一个明确问题：`RunManager.live_count` 今天把子 run 也算进去）。
-# · **子只回答，不对话**：历史 = 只带那一段 brief（`tool_call.args_json` 就是它的持久位置，因为 prompt 是
-#   模型写的而不是用户写的）；`steers=None`；**不接 approvals/questions/plans** ⇒ 子的 `ask` 走 M7 的
-#   fail-closed 终局拒绝（`run_tools(..., subagent=True)` 一个 flag 摘掉三条通道，而不是另写一份配方；上抛给同一用户是 T10.3 的验收行）；但子的 gate 与 prompt **仍读同一个
-#   `ThreadModeStore`**——key 是 (user, thread, 代次)，共享它是"子永不宽于父"唯一的保证（会话被切进
-#   `plan` 就不能靠派生绕过地板），而子在 T10.2 里没有任何写这张表的通道，所以"子被批时悄悄改写父"
-#   结构上不可达。
+# · **子只回答，不对话（T10.3 改写了半句）**：历史 = 只带那一段 brief（`tool_call.args_json` 就是它的持久位置，因为 prompt 是
+#   模型写的而不是用户写的）；`steers=None`；**questions/plans 仍不接线** ⇒ 子的 `ask_user` 走 M7 的
+#   fail-closed 终局拒绝（子的通道是人就是它回给父的那份报告；plans 是 `ThreadModeStore.set_mode`
+#   的唯一授权写者，不接它才让"子不能改这条会话的审批姿态"成为结构事实）。
+#   **approvals 自 T10.3 起接上**：子的 `ask` park 在真 interrupt 行上，由同一用户在同一个 thread 回答
+#   （§9 那行"父级弹窗审批"），但 `run_tools(..., subagent=True)` 让 `ToolDispatcher` 以
+#   `remembered_approvals=False` 调通道 ⇒ prompt 行不带 `grant_pattern`、只 offered `once`。原因：
+#   session grant 的 key 是 (user, thread, 代次)，为一次委托点的"记住"会放宽父 run 与该会话之后每个
+#   run——"子被批时悄悄改写父"因此在**写入处**不可表示，`PermissionApprovals.answer` 那条既有拒绝只是兜底。
+#   子的 gate 与 prompt **仍读同一个 `ThreadModeStore`**（key 是 (user, thread, 代次)）：共享它是
+#   "会话切进 `plan` 不能靠派生绕过地板"的唯一保证；而生效档与声明值的关系见下面 forward.py 一节
+#   （T10.3 定死：**线程的 live override 覆盖定义的声明**，定义的 `permission_mode` 是起始姿态不是地板，
+#   地板仍只有操作者那一份 —— `allowed_modes` / `policy.disallow_bypass` / plan 的 write/exec 拒绝）。
 # · **等的形状**：`RunHandle.wait(timeout=…)`（不是 `asyncio.timeout` 套 `gather`：读者放弃不得杀死被等的
 #   run）⇒ `task` 声明 `self_bounded`，dispatcher 不再套 `tools.yaml` 的每次调用超时；截止是"子自己的
 #   budget"，而那个数在任何 config 文件里都表达不出来。超时/取消两条路都会 `runner.cancel(child)`：
-#   取消到达时把子一起带走是本 handler 的自洁（不是 T10.3 的转发工作），一个没人读答案的子 run 是纯粹的
+#   取消到达时把子一起带走是本 handler 的自洁（T10.2 就做的那半），一个没人读答案的子 run 是纯粹的
 #   浪费；超时后还等一次子的终态，为的是把它已写下的最后一段文本带回报告。
+#   T10.3 补上另外两半：**人的注意力不算子的预算**（bound 到期时若子行 `awaiting_input` 且有 pending
+#   等待，父改等那一行自己的 `timeout_at`，parked 的那段计进 `TaskReport.waited_ms` → tool 结果
+#   `metadata["waited_ms"]` → `ToolOutcome.waited_ms`，即 M8 已有的那条退款通道），以及**耐久位的取消传播**
+#   （子的 `LoopDeps.cancel` 沿 `run.parent_run_id` 链读位，≤ MAX_SPAWN_DEPTH 步，所以父被别的连接取消、
+#   甚至父的 task 已不在，子仍会在自己的下一个边界停下）。
 # · **回灌**：子的 final_text 成为父的一条 tool 结果，且**照常进 `<untrusted>`**（它不是装配期被评审过的
 #   指令，而是一个读过不可信输入的模型的散文——豁免名单里加它就是 §8.5 的洞）。失败码只新增
 #   `subagent_budget` 一个；其余按既有先例复用（未知名字=`args_invalid`、超时=`timeout`、其余=默认
 #   `handler_error`），理由写在 `task.py` 的映射处。
+
+# app/agent/forward.py —— T10.3 落地的"委托在子之外长什么样"（三条规则，三个读者）
+# spawn 是"子怎么诞生"，本模块是子跑起来之后别人怎么看见它、以及父欠它多少时间：
+# · **规则1 汇入（读侧，不复制）**：子的 recorder 出生即带 `source_run_id = 派生它的 run`，于是
+#   `?run_id=父` 的流的过滤从 `run_id == bound` 变成 `joins_stream(event, bound)` =
+#   `run_id == bound or source_run_id == bound`；**空串两侧都读作"无"**（否则一条忘了填字段的
+#   行会汇入所有流）。生命周期判据是另一个谓词 `owns_stream`（= `run_id == bound`）：子在
+#   `task` 调用内部到达自己的终态，父的流不能因此关闭。一行一帧、`seq` 各归各（重放与流同一条
+#   路径 ⇒ "流上与重放必须一致"不需要第二处维护），depth-2 时孙只汇入子那条流，根经子的卡片再下钻
+#   （把根 id 冗余到每行会是 `run.parent_run_id` 的第二作者）。
+# · **规则2 边界（父写，成对出现）**：`subagent.started` / `subagent.finished` 由**父的 recorder**
+#   写（不变量#1：只有父的 task 能往父的 seq 上追加），payload 是 `SubagentStartedPayload`
+#   {run_id=子, agent, call_id, depth, max_turns, deadline_s} 与 `SubagentFinishedPayload`
+#   {run_id, agent, status ∈ 四个结束态, code, turns, total_tokens, waited_ms}。
+#   `refused`/`unavailable` 永不发帧（没建过 run，就没有要闭合的边界）。best-effort：帧写不进去
+#   是 trace 缺一条边界，不是"一次失败的工具调用"。
+# · **规则3 人不算子的预算**：`human_wait_bound(runs, interrupts, principal, run_id, clock)` →
+#   "子正 park 在某行上时，那行还剩多少秒"，否则 `None`（不在等 / 已过 deadline / 无 interrupts 表
+#   ⇒ 不可证的延长一律不给）。bound 取自行而不是常量：行的 deadline 不随 reload 变，且
+#   `expire_overdue` 保证过期的 pending 一定消失 ⇒ 这里算出的延长永不会长过它数的那个问题。
+# · **重启侧的两道锁（本模块的暂停规则依赖它们）**：`RunRepo.reclaim_active` 的 keep 谓词加
+#   `parent_run_id IS NULL`（子的 park 不是可续跑的等待：它没有自己的会话，重建所需的 persona/收窄面/
+#   brief 都随派生它的 task 一起没了），`reclaim_dangling` 随后
+#   `InterruptRepo.cancel_pending_for_runs` 把那些行落 `cancelled`（终态 run 旁边的 pending 行
+#   = 角标数着、对话框能答、没人会认领的卡）；`RunAssembler.resume` 对非根行回 `reason="subagent"`
+#   （它重建的是**用户的** run：thread 行的 model/mode、整代际 registry、代码 persona、过滤掉子行的历史
+#   ——拿它跑一个子会在错误的授权下花掉一次真请求，而每一列看起来都正常）。
+#   于是父的 `task` 行按 T8.2 的 self_bounded 续跑规则重派 ⇒ 起一条**新**子，恢复面仍只有一个作者。
 
 # app/tools/base.py —— T6.1 落地的声明面（§4 草图与落地形态的差异都写在这里）
 @dataclass(frozen=True)
@@ -1021,8 +1067,8 @@ SSE 细节：
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
 | T10.1 | `subagents/defs.py`：`config/agents/<name>.md` frontmatter（name、description、tools/exclude_tools、model、max_turns、permission_mode、timeout_s）→ `AgentIndex` 进 snapshot；非法工具名/越界 model 在 config-check 报错。**落地**：新 `app/subagents/`（`defs.py` = 文件与树：文件名即地址（先判名合法再判 `name` 等于它）、正文非空且 ≤ **8 KiB**（与技能的 16 KiB 不同数：正文是子 run **每一轮**的 system prompt，技能正文只付一次）、跨根同名一文档一胜者；`index.py` = `AgentEntry{doc, origin}` + `AgentIndex`（按 name 排序且唯一，`__post_init__` 钉成结构）+ `scan_agent_index`（`config/agents` + 每个 **enabled** 插件的 `agents/`，根去重）+ `resolve_agent`→`ResolvedAgent`：**"省略即继承"的唯一作者**（model←`provider.model_name`、permission_mode←`permissions.yaml default_mode`（不是 `allowed_modes`——T7.1 关掉的 double write 不许从子代理这侧开回来）、max_turns/timeout_s←`settings.limits`；不夹取不复判））。扫描发生在 `assemble_snapshot` 内部（与 skills 同一扇门：坏 agent ⇒ 拒启动、reload 保留旧快照且不消耗版本号）。**引用完整性搬进 `app/config/refs.py::agent_reference_issues`** 并由 `ConfigSnapshot.validate()` 调用 ⇒ config-check 经装配拒绝报同一批 finding，而 `check.py` 自己的 agent 循环、`scan_agents`、`_reference_issues` 的 `config_dir` 参数一并删除（顺带修掉一处既有缺陷：`permission_mode` 的判定原先嵌在 `model` 失败分支里，模型合法而模式非法时**一条都不报**）。两种严格度是刻意的：`tools` 白名单是声明形（引用的工具须本代际启用 ⇒ 越界 error），`exclude_tools` 是护栏形（只需名字能解析）。另有两条只属于 agent 的门：`permission_mode` 被 `policy.disallow_bypass` 拦下时报**指向 policy** 的 finding（不是"不在 allowed_modes"——该改的文件不同），`max_turns`/`timeout_s` 超过 `settings.limits` 即 error（子 run 就是一个 run，没有例外档，且没有任何环节会夹取）。读面全部改接：`/capabilities` 的 agent 行与 `dump`/`report` 都读 `snapshot.agents`（rows 多 `origin`/`content_sha256`/`body_bytes` 与四个声明值），`app.api.capabilities` 的 `config_dir`/`repo_root` 参数与 `build_router` 的两个关键字随之消失（该路由器自此只是 `store.current` 的一次读），`check` 摘要多报 `N agent(s)`。守卫：`app/api`/`app/agent` 不许 import `app.subagents.*`；`app/permissions/**` 不许 import 它、不许读 `.agents` 属性、不许出现 `exclude_tools` 字面量（§8.5"声明不授权"的第二半）；栅栏仍只有一个作者（`defs.py` 复用 `read_resource_file`，该函数由 `_read_and_split` 转正、`read_frontmatter_file` 随最后一个调用者删除）。`is_slug` 上收到 `app/config/schema.py`（与 `SlugStr` 同源），`is_skill_slug` 改为薄封装| 单测：非法 tools 报错、默认值继承 settings、bypass mode 被 policy 拒（三条各有直接用例）。**验证**：见 [progress.md](progress.md) §2 T10.1 | ✅ |
-| T10.2 | `task` 工具 + `spawn.py`：子 `run(parent_run_id)`、独立 context（只带 prompt）、depth/并发/wall-clock 预算护栏、`task` 默认从子工具集排除。**落地**：新 `app/agent/spawn.py`（`SubagentSpawner`：每 run 一个、实现 `app/tools/builtin/task.py` 声明的 `TaskChannel`，由 `RunAssembler.run_tools` 构造）+ 新 `app/tools/builtin/task.py`（`TaskArgs{agent, prompt≤16k}`、`TaskReport` 六态接缝值、`task_channel(ctx)` 形状检查、回灌文本与失败码映射）。**分工一句话**：assembly 仍是"一条 run 如何诞生"的唯一作者，spawn 是"一次委托意味着什么"的唯一作者——派生复用 assembly 新公开的四个件（`child_context`/`run_tools`/`release_with_run`/`retire_run`+`close_out`），不重写建 run 的顺序。子的一切出自**父的出生快照**（`ctx.snapshot.agents` + `resolve_agent`，不读盘、不读 live 代际）；子面 ⊆ 父面是**结构事实**（子的 registry 由父 registry 的 bindings 过滤后 `ToolRegistry.build` 重建）：`tools` 省略 = 继承**减去 `task`**、`tools: []` = 一个都不要、显式列表 = 申请自己的面（`task` 写了才留）、`exclude_tools` 最后减。三个预算三个作者：`MAX_SPAWN_DEPTH`=2（按 `run.parent_run_id` **链走行**得层级，不信任自己写过的 params）、`MAX_CHILDREN_PER_RUN`=4（check 与占位在同一 await-free 段）、墙钟 = `min(agent timeout_s, 父剩余预算)`（`tools.yaml` 里写 `task.timeout_s` 反而成了第三把没人交叉校验的秒表，故 `task` 声明 `self_bounded`，见 §4 那条的续跑副作用说明）。子只回答不对话：历史只有那段 brief（它的持久位置是父的 `tool_call.args_json`）、`steers=None`、**不接 approvals/questions/plans**（子的 `ask` 走 M7 fail-closed 拒绝，上抛给同一用户是 T10.3 的验收行），但 gate 与 prompt **仍读同一个 `ThreadModeStore`**（key=(user,thread,代次) ⇒ "子永不宽于父"是唯一保证：会话切进 `plan` 不能靠派生绕过地板；子在 T10.2 里没有任何写这张表的通道）。三条读面各加分支而不改既有语义：`RunRepo.active_for(root_only=)` 给 `/steer` 与 thread 详情的 `active_run`（子 run 没有引导队列 ⇒ 指过去就是"排队中"的谎），`submit` 的闸仍看全部 active 行；`MessageRepo.list(root_runs_only=)` 给 `_history`（喂模型的历史只含用户自己开的 run，而 `GET /threads/{id}/messages` 仍返回全部行——行是记录、历史是 per-run 的），过滤写在 SQL 里因为调用方是**分页**读的；`RunRepo.create` 带 `parent_run_id` 时不再挪 `thread.last_run_id`（只 bump `updated_at`）。system prompt 多一段 `agents` 索引（七段），成立条件与 skills 同构：本次请求 catalog 里真有 `task`，否则丢弃并留 note（`agents_index_dropped:*`）。回灌照常进 `<untrusted>`（子的输出是"读过不可信输入的模型的散文"，豁免名单加它就是 §8.5 的洞）；`TaskFailure` 只新增 `subagent_budget` 一个码，其余按 `plan.py`/`_exec.py` 的先例复用。`task` 的 enabled 位与实现同一改动翻开（六处联动：schema 默认、`tools.yaml`、两处守卫名单、`EXPECTED_*`、e2e 鉴别样本）。守卫按包分工重画：`app/api`/`app/agent` 仍禁 `app.subagents.defs`（文件与栅栏），放开 `app.subagents.index`（纯函数），并由一条新用例钉住"spawn 读索引、绝不读文件"。**不做也不预建**：子事件转发与 `subagent.*` 两帧（T10.3；本片无任何线改动，`gen-ts-check` 零漂移）、子权限请求上抛（T10.3）、进程级子 run 总数上限（配额归 T13.4，本片把"live_count 今天算上子 run"作为问题交下去）、`todo_write`/TracePanel（T10.4） | 集成：父→子→结果作为 tool_result；depth 超限被拒。**验证**：见 [progress.md](progress.md) §2 T10.2 | ✅ |
-| T10.3 | `forward.py`：子事件带 `source_run_id` 汇入父流；子权限请求上抛给同一用户；父取消传播到子；**并定死子 run 与 T8.4 会话 mode 的关系**——`ThreadModeStore` 的 key 是 `(user, thread, 代次)`，子 run 与父共享同一 thread，故默认会共享同一生效档：要么显式继承（并在子被批时不悄悄改写父），要么给子一个独立作用域，二选一都得写在这里 | e2e：同一 SSE 里看到子流并在父级弹窗审批；取消父即停子 | ⬜ |
+| T10.2 | `task` 工具 + `spawn.py`：子 `run(parent_run_id)`、独立 context（只带 prompt）、depth/并发/wall-clock 预算护栏、`task` 默认从子工具集排除。**落地**：新 `app/agent/spawn.py`（`SubagentSpawner`：每 run 一个、实现 `app/tools/builtin/task.py` 声明的 `TaskChannel`，由 `RunAssembler.run_tools` 构造）+ 新 `app/tools/builtin/task.py`（`TaskArgs{agent, prompt≤16k}`、`TaskReport` 六态接缝值、`task_channel(ctx)` 形状检查、回灌文本与失败码映射）。**分工一句话**：assembly 仍是"一条 run 如何诞生"的唯一作者，spawn 是"一次委托意味着什么"的唯一作者——派生复用 assembly 新公开的四个件（`child_context`/`run_tools`/`release_with_run`/`retire_run`+`close_out`），不重写建 run 的顺序。子的一切出自**父的出生快照**（`ctx.snapshot.agents` + `resolve_agent`，不读盘、不读 live 代际）；子面 ⊆ 父面是**结构事实**（子的 registry 由父 registry 的 bindings 过滤后 `ToolRegistry.build` 重建）：`tools` 省略 = 继承**减去 `task`**、`tools: []` = 一个都不要、显式列表 = 申请自己的面（`task` 写了才留）、`exclude_tools` 最后减。三个预算三个作者：`MAX_SPAWN_DEPTH`=2（按 `run.parent_run_id` **链走行**得层级，不信任自己写过的 params）、`MAX_CHILDREN_PER_RUN`=4（check 与占位在同一 await-free 段）、墙钟 = `min(agent timeout_s, 父剩余预算)`（`tools.yaml` 里写 `task.timeout_s` 反而成了第三把没人交叉校验的秒表，故 `task` 声明 `self_bounded`，见 §4 那条的续跑副作用说明）。子只回答不对话：历史只有那段 brief（它的持久位置是父的 `tool_call.args_json`）、`steers=None`、**不接 approvals/questions/plans**（子的 `ask` 走 M7 fail-closed 拒绝——**T10.3 已把 approvals 接回并只留 once 档**，见下一行；`questions`/`plans` 仍不接），但 gate 与 prompt **仍读同一个 `ThreadModeStore`**（key=(user,thread,代次) ⇒ 同一条会话只有一个生效档：会话切进 `plan` 不能靠派生绕过地板；**T10.3 把保证收紧为"父子同判"而非"子永不宽于父"**——定义可声明比 thread 行更宽的档，那是评审过的文件，而 thread 的 live override 压过两者；子在 T10.2 里没有任何写这张表的通道，T10.3 接回 approvals 时也摘掉"可记住"那一档）。三条读面各加分支而不改既有语义：`RunRepo.active_for(root_only=)` 给 `/steer` 与 thread 详情的 `active_run`（子 run 没有引导队列 ⇒ 指过去就是"排队中"的谎），`submit` 的闸仍看全部 active 行；`MessageRepo.list(root_runs_only=)` 给 `_history`（喂模型的历史只含用户自己开的 run，而 `GET /threads/{id}/messages` 仍返回全部行——行是记录、历史是 per-run 的），过滤写在 SQL 里因为调用方是**分页**读的；`RunRepo.create` 带 `parent_run_id` 时不再挪 `thread.last_run_id`（只 bump `updated_at`）。system prompt 多一段 `agents` 索引（七段），成立条件与 skills 同构：本次请求 catalog 里真有 `task`，否则丢弃并留 note（`agents_index_dropped:*`）。回灌照常进 `<untrusted>`（子的输出是"读过不可信输入的模型的散文"，豁免名单加它就是 §8.5 的洞）；`TaskFailure` 只新增 `subagent_budget` 一个码，其余按 `plan.py`/`_exec.py` 的先例复用。`task` 的 enabled 位与实现同一改动翻开（六处联动：schema 默认、`tools.yaml`、两处守卫名单、`EXPECTED_*`、e2e 鉴别样本）。守卫按包分工重画：`app/api`/`app/agent` 仍禁 `app.subagents.defs`（文件与栅栏），放开 `app.subagents.index`（纯函数），并由一条新用例钉住"spawn 读索引、绝不读文件"。**不做也不预建**：子事件转发与 `subagent.*` 两帧（T10.3；本片无任何线改动，`gen-ts-check` 零漂移）、子权限请求上抛（T10.3）、进程级子 run 总数上限（配额归 T13.4，本片把"live_count 今天算上子 run"作为问题交下去）、`todo_write`/TracePanel（T10.4） | 集成：父→子→结果作为 tool_result；depth 超限被拒。**验证**：见 [progress.md](progress.md) §2 T10.2 | ✅ |
+| T10.3 | `forward.py`：子事件带 `source_run_id` 汇入父流；子权限请求上抛给同一用户；父取消传播到子；**并定死子 run 与 T8.4 会话 mode 的关系**——`ThreadModeStore` 的 key 是 `(user, thread, 代次)`，子 run 与父共享同一 thread，故默认会共享同一生效档：要么显式继承（并在子被批时不悄悄改写父），要么给子一个独立作用域，二选一都得写在这里。**落地**：新 `app/agent/forward.py`（三个读者、三条规则：`joins_stream`/`owns_stream` 是 `sse._items` 的过滤与终止判据、`subagent.started/finished` 两帧由**父的 recorder** 写、`human_wait_bound` 从 interrupt 行取"这个人还会看多久"）。**汇入是读侧一个谓词，不复制行**：子的 recorder 出生即带 `source_run_id=父`（`RunRecorder` 早就有这个形参），于是 `run_id==bound or source_run_id==bound` 就够，`seq` 各归各、`event_log` 行不翻倍、depth-2 时孙汇入子那条流（根经子的卡片下钻，`run.parent_run_id` 仍是树的事实，不冗余到每行）。`source_run_id` 的语义因此从 §4 草图的"指向子 run"改口成**"指向派生它的那个 run"**＝它汇入哪条流（子的身份本来就是 `run_id`，重复一遍即一个事实两个作者）。**子只回答不对话的边界重划**：`run_tools(subagent=True)` 把 approvals **接回来**（`questions`/`plans` 仍不接线：子的通道是它回给父的报告，而 plans 是 `set_mode` 的唯一授权写者），同时以 `ToolDispatcher.remembered_approvals=False` 调通道 ⇒ `permission_prompt(remember=False)` 让行上**没有** `grant_pattern`、只 offered `once`——session grant 的 key 是 (user,thread,代次)，为一次委托点的"记住"会放宽父与该会话之后每个 run，故在写入处不可表示，`answer` 那条既有拒绝只是兜底。**人的注意力不算预算**：bound 到期时若子 `awaiting_input`+有 pending 行，父改等那一行的 `timeout_at`，parked 段计进 `TaskReport.waited_ms` → `metadata["waited_ms"]` → `ToolOutcome.waited_ms`（M8 给 `ask_user` 建的退款通道，loop 的 `waited_s` 从墙钟里减掉）；非 parked 腿才推进 `spent`，故子的**工作**时间仍 ≤ `min(timeout_s, 父剩余)`。**取消传播补耐久那一半**：子的 `CancelCheck` 沿 `run.parent_run_id` 链读位（≤ depth 上限、有环即停），所以父被别的连接取消、甚至父的 task 已不在，子仍在自己的下一个边界停下（在飞那一半 T10.2 已做）。**重启语义定死为"子树随根回收"**：`reclaim_active` 的 keep 谓词加 `parent_run_id IS NULL`（子的 park 没有可续跑的形状：persona/收窄面/brief 都随派生它的 task 消失），`reclaim_dangling` 随后 `InterruptRepo.cancel_pending_for_runs` 落 `cancelled`（`ReclaimReport.cancelled_interrupts` 报出来），`RunAssembler.resume` 对非根行回 `reason="subagent"`——恢复面仍只有一个作者，父按 T8.2 的 self_bounded 规则重派一条新子。**会话 mode 的关系选"继承"**：生效档 = 线程 live override ?? 定义声明值（`_birth_mode` 的实现即此），gate 与 prompt 读同一张表；定义的 `permission_mode` 是**起始姿态不是地板**（同一次点击对用户 run 解禁就对子解禁），地板仍只有操作者那一份（`allowed_modes`/`policy.disallow_bypass`/plan 的 write-exec 拒绝），而子没有任何写这张表的通道。**线改动**：两个新 payload model 进 `gen_typescript.WIRE`（api.ts +19 行），前端 `reduce.ts` 学 `source_run_id`（子 run 进 fold、**不进** `order`——转录是会话，fold 是记录，正是 `root_runs_only` 那条分工）并新增 `foldedRuns` 给 `knownRunIds`（子的审批卡因此属于这条 thread）；无新 EventType 值 ⇒ 三件套的表与清单是"改口"而非"加行"。**不做也不预建**：子的 resume 重建（明确拒绝，见上）、子树的 TracePanel（T10.4）、进程级子 run 配额（T13.4）、`ask_user` 上抛（子的通道是父的报告） | e2e：同一 SSE 里看到子流并在父级弹窗审批；取消父即停子。**验证**：见 [progress.md](progress.md) §2 T10.3 | ✅ |
 | T10.4 | `todo_write` 工具（thread 级 TODO）+ 前端 TracePanel（父子 run 树、耗时、token、事件时间线、`config_version` 显示） | 手动 + 单测（todo 状态机） | ⬜ |
 
 ### M11 MCP

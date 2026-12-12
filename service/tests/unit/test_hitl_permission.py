@@ -236,6 +236,87 @@ async def test_an_ask_raises_a_permission_wait_and_returns_the_answer(
     assert await _run_status(h) == "running"
 
 
+async def test_a_subagents_approval_is_written_with_no_session_offer(
+    h: Harness,
+) -> None:
+    """T10.3: a delegated run's ask reaches the same human, and is worth one call.
+
+    ``remember=False`` is the whole difference, and it is applied **on the row**: no
+    ``grant_pattern``, ``scopes == ["once"]``. That matters more than hiding a button in a
+    dialog, because a session grant is keyed ``(user, thread, generation)`` — remembering a
+    call some sub-agent made would widen the run that delegated it and every later run of the
+    thread, which is §9's "子被批时悄悄改写父" stated as a security property.
+    """
+    row_id = await h.call_row()
+    task = asyncio.create_task(
+        h.approvals.await_approval(
+            ctx=h.ctx(),
+            spec=_bash_spec(),
+            decision=decision(),
+            tool_call_id=row_id,
+            remember=False,
+        )
+    )
+    (wait,) = await _one_row(h)
+    assert wait.prompt["tool"] == "bash", (
+        "the question is still the question that was asked"
+    )
+    assert wait.prompt["grant_pattern"] is None
+    assert wait.prompt["scopes"] == ["once"]
+    # The engine did suggest a session grant; the row is the one that dropped it.
+    asked = decision().ask
+    assert asked is not None
+    assert asked.grant_pattern == "bash(git *)"
+    assert asked.suggested_grant == "session"
+
+    await h.hitl.resolve(
+        U1,
+        wait.id,
+        response=PermissionAnswer(decision="allow", scope="once").as_response(),
+    )
+    approval = await task
+    assert approval.approved and approval.scope == "once"
+    assert len(h.grants) == 0
+
+
+async def test_a_session_answer_on_a_subagents_wait_is_refused(h: Harness) -> None:
+    """The backstop, and the answer it leaves behind.
+
+    :meth:`PermissionApprovals.answer` refuses a ``session`` scope whose prompt recorded no
+    pattern — a rule that predates T10.3, now load-bearing for delegations. Two things must be
+    true about the refusal: the wait survives it (a human who clicked the wrong button can
+    still answer, rather than having their question quietly dropped), and nothing is minted.
+    """
+    row_id = await h.call_row()
+    task = asyncio.create_task(
+        h.approvals.await_approval(
+            ctx=h.ctx(),
+            spec=_bash_spec(),
+            decision=decision(),
+            tool_call_id=row_id,
+            remember=False,
+        )
+    )
+    (wait,) = await _one_row(h)
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.approvals.answer(
+            U1, wait.id, response={"decision": "allow"}, scope="session"
+        )
+    assert raised.value.details["use_instead"] == "scope='once'"
+    still = await h.interrupts.get(U1, wait.id)
+    assert still is not None and still.status == "pending", (
+        "a refused answer must not settle the wait it refused"
+    )
+    assert len(h.grants) == 0
+
+    await h.hitl.resolve(
+        U1,
+        wait.id,
+        response=PermissionAnswer(decision="allow", scope="once").as_response(),
+    )
+    assert (await task).approved
+
+
 async def test_the_wait_span_comes_from_the_row(h: Harness) -> None:
     """``waited_ms`` is the row's elapsed time, not the calling task's.
 

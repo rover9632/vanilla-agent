@@ -40,6 +40,7 @@ import type {
   Interrupt,
   MessageSteeredPayload,
   RunView,
+  SubagentFinishedPayload,
   ToolArgsDeltaPayload,
   ToolCallOutcomePayload,
   ToolCallStartedPayload,
@@ -150,6 +151,35 @@ export interface InterruptUi {
   status: "pending" | "resolved" | "expired" | "cancelled";
 }
 
+/** One delegation this run opened (T10.3), by the child run's id.
+ *
+ *  Folded from the parent's own `subagent.started`/`subagent.finished` frames — both are
+ *  authored by the *parent*, because the child's frames are its own to write (§3
+ *  invariant #1: one writer per `seq` series). The child's frames arrive on this same
+ *  stream carrying `source_run_id`, which is how the two are joined; T10.4's trace panel
+ *  draws the tree from this record, so it holds what a card needs and nothing a row
+ *  already answers (`GET /runs/{id}` is the source for turns and tokens).
+ */
+export interface DelegationUi {
+  /** The child run's id — the value its frames carry in `source_run_id`. */
+  runId: string;
+  /** The `config/agents/<name>.md` name, as a label. */
+  agent: string;
+  /** The parent's `task` call id, when the started frame carried one: the join key a
+   *  card hangs under. Absent = unknown, never "no call". */
+  callId: string | null;
+  /** 1 for the run the user is watching, 2 for a child's child. */
+  depth: number;
+  /** `"running"` until the finished frame lands; then the delegation's own outcome,
+   *  which is the parent's reading of it — a child that answered after the parent gave
+   *  up is `timeout` here and `completed` on its own run. */
+  status: "running" | DelegationStatus;
+  code: string | null;
+}
+
+/** `SubagentFinishedPayload.status` from the generated types (T5.3's one definition). */
+export type DelegationStatus = SubagentFinishedPayload["status"];
+
 export interface RunUi {
   runId: string;
   status: KnownRunStatus;
@@ -177,6 +207,16 @@ export interface RunUi {
   /** Waits this run announced, by interrupt id. Drives "the run is waiting on you" and the
    *  queue re-read; never the badge count, and never the card's content. */
   interrupts: Record<string, InterruptUi>;
+  /** The run that delegated *this* one, from the first frame's `source_run_id` (T10.3), or
+   *  `null` for a run the user started. Not re-read per frame: the child's id never changes
+   *  mid-run, and a stream joined late sees it on every frame anyway. A delegated run is kept
+   *  in the fold (its waits must reach the approval tray) but stays out of `order`, so the
+   *  transcript does not splice a subagent's inner monologue between the user's own turns —
+   *  the same split `MessageRepo.list(root_runs_only=True)` makes for the model's history. */
+  parentRunId: string | null;
+  /** Delegations this run opened, by child run id. Empty for every run that was not asked to
+   *  delegate, which is the common case and costs nothing to represent. */
+  delegations: Record<string, DelegationUi>;
   /** Event types this build knows but does not model (M6+ tool/permission/hook
    *  vocabulary). Counted, never dropped silently, so a later milestone can see what
    *  an old client would have ignored. */
@@ -362,8 +402,16 @@ export function reduce(state: ChatUiState, event: Event): ChatUiState {
   const run = previous ?? newRun(event);
   const nextRun = applyToRun(run, event);
   const runs = { ...state.runs, [event.run_id]: nextRun };
+  // A delegated run joins the fold and not the transcript (T10.3): a subagent's frames are
+  // the thread's record — its approval must reach the tray, and T10.4 must be able to draw it —
+  // but they are not the conversation the user is having, which is exactly the split the
+  // backend made for the model's history (`MessageRepo.list(root_runs_only=True)`,
+  // `RunRepo.active_for(root_only=True)`). Rendering them at top level would splice a
+  // delegation's inner monologue between the user's own turns.
   const order =
-    previous === undefined ? [...state.order, event.run_id] : state.order;
+    previous === undefined && nextRun.parentRunId === null
+      ? [...state.order, event.run_id]
+      : state.order;
   return {
     runs,
     order,
@@ -392,8 +440,23 @@ function newRun(event: Event): RunUi {
     notes: [],
     steers: {},
     interrupts: {},
+    // T10.3: the join key lives on the envelope, so a run created by a *child's* first frame
+    // is already marked as delegated — no `subagent.started` required (a stream may join after
+    // it, and rule 3 says a late join still renders).
+    parentRunId: asSourceRun(event),
+    delegations: {},
     ignored: {},
   };
+}
+
+/** `Event.source_run_id`, narrowed: the delegating run, or `null`.
+ *
+ *  An empty string is read as absent rather than as an id: the envelope always carries the
+ *  key (`null`, not omitted — T5.1's contract), so anything else this field can be is a
+ *  producer bug, and a fold that invented a parent run from `""` would hide it. */
+function asSourceRun(event: Event): string | null {
+  const value: unknown = (event as { source_run_id?: unknown }).source_run_id;
+  return typeof value === "string" && value !== "" ? value : null;
 }
 
 function bumpCursor(state: ChatUiState, cursor: number): ChatUiState {
@@ -490,13 +553,7 @@ function applyToRun(run: RunUi, event: Event): RunUi {
       // alternative is a note that silently stays "queued" forever.
       const steered = steeredPayload(payload);
       if (steered.message_ids.length === 0) {
-        return {
-          ...base,
-          ignored: {
-            ...run.ignored,
-            [event.type]: (run.ignored[event.type] ?? 0) + 1,
-          },
-        };
+        return { ...base, ignored: counted(run, event) };
       }
       const notes = { ...base.steers };
       for (const id of steered.message_ids) notes[id] = steered.turn;
@@ -712,23 +769,110 @@ function applyToRun(run: RunUi, event: Event): RunUi {
       );
       return { ...base, status: terminal.status, terminal, bubbles };
     }
+    case "subagent.started": {
+      // The parent's own frame about a child (T10.3): a delegation opened. Recorded rather
+      // than rendered here — the card is the `task` tool call's, and this is the boundary that
+      // tells a reader (or T10.4's tree) which run to hang under it.
+      const started = delegationStarted(payload);
+      if (started.run_id === null)
+        return { ...base, ignored: counted(run, event) };
+      return {
+        ...base,
+        delegations: {
+          ...base.delegations,
+          [started.run_id]: {
+            runId: started.run_id,
+            agent: started.agent ?? "subagent",
+            callId: started.call_id,
+            depth: started.depth ?? 1,
+            status: "running",
+            code: null,
+          },
+        },
+      };
+    }
+    case "subagent.finished": {
+      const finished = delegationFinished(payload);
+      if (finished.run_id === null)
+        return { ...base, ignored: counted(run, event) };
+      const prior = base.delegations[finished.run_id];
+      return {
+        ...base,
+        delegations: {
+          ...base.delegations,
+          [finished.run_id]: {
+            // A finished frame for a delegation whose started frame this fold never saw (a
+            // stream joined mid-run, or a started write that failed) still closes something:
+            // built from what this frame carries, with the child id as its only claim, and an
+            // unreadable `status` landing as `failed` rather than as a guess about the ending.
+            runId: finished.run_id,
+            agent: finished.agent ?? prior?.agent ?? "subagent",
+            callId: prior?.callId ?? null,
+            depth: prior?.depth ?? 1,
+            status: finished.status ?? prior?.status ?? "failed",
+            code: finished.code ?? prior?.code ?? null,
+          },
+        },
+      };
+    }
     case "heartbeat": {
       // §7's durable heartbeat, if a deployment ever writes one: liveness only.
       return base;
     }
     default: {
-      // M6+ vocabulary (tool/permission/interrupt/hook/subagent/context.*), or a type
-      // added after this build. Counted, not rendered, and never fatal — a stream that
-      // carries a frame the panel does not know must still show the answer.
-      return {
-        ...base,
-        ignored: {
-          ...run.ignored,
-          [event.type]: (run.ignored[event.type] ?? 0) + 1,
-        },
-      };
+      // M6+ vocabulary (hooks, context.*), or a type added after this build. Counted, not
+      // rendered, and never fatal — a stream that carries a frame the panel does not know
+      // must still show the answer.
+      return { ...base, ignored: counted(run, event) };
     }
   }
+}
+
+/** `subagent.started`, narrowed against the generated payload (T10.3). `run_id` is the one
+ *  field the fold cannot do without, so it survives as nullable and the caller refuses the
+ *  absent case — the same stance `outcomePayload` takes for a call id. */
+function delegationStarted(payload: Payload): {
+  run_id: string | null;
+  agent: string | null;
+  call_id: string | null;
+  depth: number | null;
+} {
+  return {
+    run_id: asString(payload, "run_id"),
+    agent: asString(payload, "agent"),
+    call_id: asString(payload, "call_id"),
+    depth: asNumber(payload, "depth"),
+  };
+}
+
+/** `subagent.finished`, narrowed. `status` is read through {@link DelegationStatus} rather
+ *  than trusted: a frame from a newer build that added an ending must not be folded into one
+ *  of the four this client knows. */
+function delegationFinished(payload: Payload): {
+  run_id: string | null;
+  agent: string | null;
+  status: DelegationStatus | null;
+  code: string | null;
+} {
+  const value = payload["status"];
+  return {
+    run_id: asString(payload, "run_id"),
+    agent: asString(payload, "agent"),
+    status:
+      value === "completed" ||
+      value === "failed" ||
+      value === "cancelled" ||
+      value === "timeout"
+        ? value
+        : null,
+    code: asString(payload, "code"),
+  };
+}
+
+/** A frame this fold counts but does not model (§12's "UI 丢字" discipline: an ignored
+ *  frame is still evidence, and `run.ignored` is where a later reader finds it). */
+function counted(run: RunUi, event: Event): Record<string, number> {
+  return { ...run.ignored, [event.type]: (run.ignored[event.type] ?? 0) + 1 };
 }
 
 function isRunStatus(value: string | null): value is RunStatus {
@@ -797,9 +941,23 @@ function patch(
 
 // —— reads the components make ——————————————————————————————————————————————————
 
-/** Runs in the order their first frame arrived — what the transcript renders. */
+/** Runs in the order their first frame arrived — what the transcript renders.
+ *
+ *  Root runs only (T10.3): a subagent's run is in the fold but not in the conversation, which
+ *  is the same split the backend draws for the model's own history. */
 export function runs(state: ChatUiState): RunUi[] {
   return state.order.map((runId) => state.runs[runId]);
+}
+
+/** Every run the fold holds, delegated ones included, in first-frame order (T10.3).
+ *
+ *  Not the transcript — the *join*. A subagent's approval belongs to the same thread and the
+ *  same user as its parent's, so the tray must consider the child's waits this thread's own,
+ *  and `endedRuns` must be able to say "that card's run is over" about a child. Insertion order
+ *  of the record is what makes this stable enough to memoise on: `state.runs` is only ever
+ *  built by spreading an existing map, so a run enters at its first frame. */
+export function foldedRuns(state: ChatUiState): RunUi[] {
+  return Object.values(state.runs);
 }
 
 /** The whole run's answer: what the providers call `final_text` (§4's LoopResult). */

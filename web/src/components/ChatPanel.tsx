@@ -95,10 +95,10 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
     () =>
       knownRunIds(
         chat.messages,
-        chat.liveRuns,
+        chat.foldedRuns,
         chat.thread?.active_run?.id ?? null,
       ),
-    [chat.liveRuns, chat.messages, chat.thread],
+    [chat.foldedRuns, chat.messages, chat.thread],
   );
   const cards = useMemo(
     () => pendingFor(interrupts.state, runIds),
@@ -111,9 +111,9 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
   const endedRuns = useMemo(
     () =>
       new Set(
-        chat.liveRuns.filter((run) => isRunOver(run)).map((run) => run.runId),
+        chat.foldedRuns.filter((run) => isRunOver(run)).map((run) => run.runId),
       ),
-    [chat.liveRuns],
+    [chat.foldedRuns],
   );
 
   const answer = (

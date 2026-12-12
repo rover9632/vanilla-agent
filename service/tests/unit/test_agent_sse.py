@@ -1433,3 +1433,221 @@ async def test_the_subscription_api_cannot_block_a_writer(db: SqliteDatabase) ->
     assert not sub.open and h.hub.stats()["threads"] == 0
     h.hub.notify(h.thread_id)  # must not resurrect or raise
     assert h.hub.stats()["subscribers"] == 0
+
+
+# ---------------------------------------------------------------------------
+# T10.3 — a delegated run on its parent's stream
+# ---------------------------------------------------------------------------
+
+
+async def _child(h: Harness, parent_id: str, *, of: str | None = None) -> str:
+    """One subagent row, as :mod:`app.agent.spawn` creates it (thread shared, parent named)."""
+    run = await h.runs.create(
+        U1,
+        h.thread_id,
+        model=h.context.params.model,
+        max_turns=3,
+        config_version=h.snap.version,
+        parent_run_id=parent_id if of is None else of,
+        agent_name="reader",
+    )
+    return run.id
+
+
+def _delegated(h: Harness, child_id: str, parent_id: str) -> RunRecorder:
+    """The child's recorder, stamped with the join key the spawn path sets (T10.3)."""
+    return h.hub.recorder(
+        U1, thread_id=h.thread_id, run_id=child_id, source_run_id=parent_id
+    )
+
+
+async def test_a_bound_stream_carries_the_run_it_delegated(
+    db: SqliteDatabase,
+) -> None:
+    """§3 invariant #1's read side: 子事件带 ``source_run_id`` 汇入父流.
+
+    The rows were always there under the child's own ``run_id`` — what T10.3 changed is that a
+    stream bound to the parent is allowed to show them. Ordered by the global cursor, one copy
+    each, and each still the child's own ``seq`` series: the fold dedupes on
+    ``(run_id, seq)``, so a parent's seq 3 and a child's seq 3 are two facts, not a duplicate.
+    """
+    h = Harness(db)
+    parent = await h.make_run()
+    child = await _child(h, parent)
+    pre, crec = h.recorder(parent), _delegated(h, child, parent)
+
+    await pre.append(EventType.RUN_STARTED, {"model": "m"})
+    await crec.append(EventType.RUN_STARTED, {"model": "m"})
+    await crec.append(EventType.TEXT_DELTA, {"text": "child words"})
+    await pre.append(EventType.TEXT_DELTA, {"text": "parent words"})
+    # Both recorders flush, in append order: a delta is buffered until its own recorder
+    # flushes it (T5.1's batch rule), so a test that flushed only the parent would be asserting
+    # on a stream that never saw the child's row at all, and flushing them the other way round
+    # would move a later frame ahead of an earlier one.
+    await crec.flush()
+    await pre.flush()
+
+    reader = Reader(
+        h.hub, U1, h.thread_id, run_id=parent, end_at_terminal=False, heartbeat_s=2.0
+    )
+    await reader.until(4)
+    await reader.disconnect()
+    frames = reader.events
+    assert [(f.run_id, f.type.value) for f in frames] == [
+        (parent, "run.started"),
+        (child, "run.started"),
+        (child, "text.delta"),
+        (parent, "text.delta"),
+    ]
+    # The join key: the parent's own frames carry none, the child's name the parent.
+    assert [f.source_run_id for f in frames] == [None, parent, parent, None]
+    # Cursor order is the stream order, and seq stayed run-local (invariant #2).
+    assert [f.cursor for f in frames] == sorted(f.cursor for f in frames)
+    assert [f.seq for f in frames] == [1, 1, 2, 2]
+
+
+async def test_a_childs_terminal_frame_does_not_end_its_parents_stream(
+    db: SqliteDatabase,
+) -> None:
+    """The lifecycle half, and the reason two predicates exist instead of one.
+
+    A child finishing inside a still-running ``task`` call is a delegation ending, not an answer
+    ending: closing the parent's stream there would cut off the sentence the parent writes after
+    reading the child's report — the frame a client is actually waiting for.
+    """
+    h = Harness(db)
+    parent = await h.make_run()
+    child = await _child(h, parent)
+    pre, crec = h.recorder(parent), _delegated(h, child, parent)
+    await pre.append(EventType.RUN_STARTED, {"model": "m"})
+    await crec.append(EventType.RUN_FINISHED, {"status": "completed", "turns": 1})
+    await pre.append(EventType.TEXT_DELTA, {"text": "after the delegation"})
+    await crec.flush()
+    await pre.flush()
+
+    reader = Reader(
+        h.hub, U1, h.thread_id, run_id=parent, end_at_terminal=False, heartbeat_s=2.0
+    )
+    await reader.until(3)
+    await reader.disconnect()
+    assert [f.type.value for f in reader.events] == [
+        "run.started",
+        "run.finished",
+        "text.delta",
+    ]
+
+
+async def test_the_parents_terminal_frame_still_ends_the_widened_stream(
+    db: SqliteDatabase,
+) -> None:
+    """The stream ends on the *bound* run's own last frame, child frames or not."""
+    h = Harness(db)
+    parent = await h.make_run()
+    child = await _child(h, parent)
+    pre, crec = h.recorder(parent), _delegated(h, child, parent)
+    await crec.append(EventType.TEXT_DELTA, {"text": "still writing elsewhere"})
+    await crec.flush()
+    await pre.append(EventType.RUN_STARTED, {"model": "m"})
+    await pre.append(EventType.RUN_FINISHED, {"status": "completed", "turns": 1})
+    reader = Reader(h.hub, U1, h.thread_id, run_id=parent, heartbeat_s=2.0)
+    frames = await reader.finish()
+    assert [f.type.value for f in frames] == [
+        "text.delta",
+        "run.started",
+        "run.finished",
+    ]
+    assert frames[-1].run_id == parent
+
+
+async def test_a_stream_bound_to_the_child_sees_its_own_subtree(
+    db: SqliteDatabase,
+) -> None:
+    """Bound to the child: its frames and its *own* delegates, never its parent's.
+
+    Widening follows the delegation edge downward, so a panel following a subagent gets that
+    subagent's work and not the conversation that asked for it.
+    """
+    h = Harness(db)
+    parent = await h.make_run()
+    child = await _child(h, parent)
+    grand = await _child(h, parent, of=child)
+    pre, crec, grec = (
+        h.recorder(parent),
+        _delegated(h, child, parent),
+        _delegated(h, grand, child),
+    )
+    await pre.append(EventType.TEXT_DELTA, {"text": "parent"})
+    await crec.append(EventType.TEXT_DELTA, {"text": "child"})
+    await grec.append(EventType.TEXT_DELTA, {"text": "grandchild"})
+    # The parent's frame is flushed too: its absence from the child-bound stream has to be a
+    # decision the predicate made, not a row that never became durable.
+    await pre.flush()
+    await crec.flush()
+    await grec.flush()
+    reader = Reader(
+        h.hub, U1, h.thread_id, run_id=child, end_at_terminal=False, heartbeat_s=2.0
+    )
+    await reader.until(2)
+    await reader.disconnect()
+    assert [f.run_id for f in reader.events] == [child, grand]
+
+
+async def test_a_sibling_run_never_leaks_into_a_bound_stream(
+    db: SqliteDatabase,
+) -> None:
+    """The predicate widens by one field, not by proximity.
+
+    A second root run on the same thread, and a child of that other run, are both on this
+    thread's log — and both must stay out of a stream bound to the first run. Getting this
+    wrong would show one conversation's subagent inside another's.
+    """
+    h = Harness(db)
+    parent = await h.make_run()
+    other_run = await h.runs.create(
+        U1,
+        h.thread_id,
+        model=h.context.params.model,
+        max_turns=3,
+        config_version=h.snap.version,
+    )
+    other = other_run.id
+    other_child = await _child(h, parent, of=other)
+    pre = h.recorder(parent)
+    await pre.append(EventType.RUN_STARTED, {"model": "m"})
+    await h.recorder(other).append(EventType.TEXT_DELTA, {"text": "elsewhere"})
+    stranger = _delegated(h, other_child, other)
+    await stranger.append(EventType.TEXT_DELTA, {"text": "elsewhere's child"})
+    await stranger.flush()
+    await h.recorder(other).flush()
+    await pre.flush()
+    reader = Reader(
+        h.hub, U1, h.thread_id, run_id=parent, end_at_terminal=False, heartbeat_s=2.0
+    )
+    await reader.until(1)
+    await reader.disconnect()
+    assert [f.run_id for f in reader.events] == [parent]
+
+
+async def test_a_thread_wide_stream_is_unchanged_by_the_join(
+    db: SqliteDatabase,
+) -> None:
+    """No binding, no filter: the thread's stream already carried every run's rows, and the
+    child's frames keep their join key rather than being rewritten into the parent's."""
+    h = Harness(db)
+    parent = await h.make_run()
+    child = await _child(h, parent)
+    pre, crec = h.recorder(parent), _delegated(h, child, parent)
+    await pre.append(EventType.TEXT_DELTA, {"text": "parent"})
+    await crec.append(EventType.TEXT_DELTA, {"text": "child"})
+    # Flushed in append order: the cursor is what the stream orders by, and both are buffered
+    # deltas (T5.1's batch rule), so flushing the child first would move it ahead of a frame
+    # that was written earlier.
+    await pre.flush()
+    await crec.flush()
+    reader = Reader(h.hub, U1, h.thread_id, heartbeat_s=2.0)
+    await reader.until(2)
+    await reader.disconnect()
+    assert [(f.run_id, f.source_run_id) for f in reader.events] == [
+        (parent, None),
+        (child, parent),
+    ]

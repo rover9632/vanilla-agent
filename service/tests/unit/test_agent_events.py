@@ -24,7 +24,12 @@ import re
 import pytest
 from pydantic import ValidationError
 
-from app.agent.events import Event, EventType
+from app.agent.events import (
+    Event,
+    EventType,
+    SubagentFinishedPayload,
+    SubagentStartedPayload,
+)
 
 # §4's published list, verbatim. Add a member here only together with the
 # frontend reducer that consumes it and a docs/architecture.md line.
@@ -52,6 +57,9 @@ PUBLISHED: set[str] = {
     "hook.started",
     "hook.finished",
     "hook.blocked",
+    # Declared with M5's vocabulary and made *live* by T10.3: the two frames a parent
+    # authors about a delegation. Adding a value here is the three-piece checklist in this
+    # file's header — a reducer case, docs/architecture.md §6.2's row, and this set.
     "subagent.started",
     "subagent.finished",
     "context.compacted",
@@ -172,3 +180,71 @@ def test_a_wire_name_from_the_future_does_not_decode() -> None:
     strict, so that path is the only way an unknown type can be tolerated."""
     with pytest.raises(ValidationError):
         make_event(type="some.future.event")
+
+
+# ---------------------------------------------------------------------------
+# The delegation payloads (T10.3)
+# ---------------------------------------------------------------------------
+
+
+def test_a_started_frame_names_the_child_it_opens() -> None:
+    payload = SubagentStartedPayload(
+        run_id="child-1", agent="reader", call_id="call_1", depth=1, max_turns=8
+    )
+    assert payload.model_dump() == {
+        "run_id": "child-1",
+        "agent": "reader",
+        "call_id": "call_1",
+        "depth": 1,
+        "max_turns": 8,
+        "deadline_s": None,
+    }
+    # Both optional fields are optional for real: a caller outside a provider turn has no
+    # call id, and a spawn path that computed no bound has no deadline to report.
+    bare = SubagentStartedPayload(run_id="c", agent="reader", depth=1, max_turns=4)
+    assert bare.call_id is None and bare.deadline_s is None
+
+
+def test_a_started_frame_has_no_beyond_the_depth_the_spawn_path_allows() -> None:
+    """``depth`` is the walked level, so it can be 1 or 2 and never 0.
+
+    The field answers "whose children are these", and a frame claiming the user's own run was
+    delegated by someone would be the spawn path lying about a budget it enforces elsewhere.
+    """
+    with pytest.raises(ValidationError):
+        SubagentStartedPayload(run_id="c", agent="reader", depth=-1, max_turns=4)
+    with pytest.raises(ValidationError):
+        SubagentStartedPayload(run_id="c", agent="reader", depth=1, max_turns=0)
+
+
+def test_a_finished_frame_needs_its_status() -> None:
+    """The ending is the frame's whole point, so it is required rather than inferable from
+    ``code is None`` — the same reason ``interrupt.resolved`` carries its ``status``."""
+    with pytest.raises(ValidationError):
+        # ``model_validate`` rather than the constructor: the claim is "the field is required",
+        # and a constructor call missing it is a type error before it is a runtime one.
+        SubagentFinishedPayload.model_validate({"run_id": "c", "agent": "reader"})
+    payload = SubagentFinishedPayload(
+        run_id="c",
+        agent="reader",
+        status="timeout",
+        code="spawn_timeout",
+        waited_ms=500,
+    )
+    assert payload.turns == 0 and payload.total_tokens == 0
+
+
+def test_a_finished_frame_refuses_the_reports_other_endings() -> None:
+    """``refused``/``unavailable`` describe delegations that never started, so they have no
+    finished frame — and the enum is what stops the spawn path from inventing one."""
+    for status in ("refused", "unavailable"):
+        with pytest.raises(ValidationError):
+            SubagentFinishedPayload.model_validate(
+                {"run_id": "c", "agent": "reader", "status": status}
+            )
+
+
+def test_the_delegation_payloads_are_frozen_and_closed() -> None:
+    for model in (SubagentStartedPayload, SubagentFinishedPayload):
+        assert model.model_config.get("extra") == "forbid"
+        assert model.model_config.get("frozen") is True

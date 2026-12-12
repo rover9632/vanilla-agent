@@ -389,6 +389,7 @@ class Harness:
         principal: Principal = U1,
         status: str = "pending",
         model: str | None = None,
+        parent_run_id: str | None = None,
     ) -> str:
         """Plant the rows T5.2's endpoint would have created: thread, run, and
         the user message the loop never writes."""
@@ -403,6 +404,7 @@ class Harness:
             max_turns=self.context.params.max_turns,
             config_version=self.snap.version,
             status=status,
+            parent_run_id=parent_run_id,
         )
         await self.messages.append(
             principal,
@@ -1375,6 +1377,50 @@ async def test_reclaim_keeps_awaiting_input_with_a_pending_interrupt(
     assert (stamped.status, stamped.error_code) == ("failed", PROCESS_RESTARTED)
 
 
+async def test_reclaim_reclaims_a_parked_child_and_cancels_its_wait(
+    db: SqliteDatabase,
+) -> None:
+    """T10.3's half of invariant #4: a child's wait is not a kept wait.
+
+    The row pair is the state a crash leaves behind when a subagent parks on an approval — the
+    parent ``running`` (blocked inside its ``task`` call) and the child ``awaiting_input`` with a
+    pending ask. Both are stamped, and the ask is *cancelled* rather than left pending: a
+    ``pending`` row beside a terminal run is a card the badge counts, a dialog can answer, and no
+    waiter will ever adopt, which is the permanently-awaiting state M4 named as worse than
+    ``failed``. The parent's own re-dispatch (T8.2's rule for a ``self_bounded`` row) starts a
+    fresh child; nothing revives this one.
+    """
+    h = Harness(db)
+    parent = await h.make_run(principal=U1, status="running")
+    child = await h.make_run(
+        principal=U1, status="awaiting_input", parent_run_id=parent
+    )
+    interrupts = InterruptRepo(db)
+    rec = await interrupts.create(
+        U1, child, type="permission", prompt={"pattern": "bash(git *)"}, timeout_s=3600
+    )
+
+    fresh = RunManager(RunRepo(db), events=h.bus, interrupts=interrupts)
+    report = await fresh.reclaim_dangling()
+
+    assert {r.run_id for r in report.runs} == {parent, child}, [
+        r.run_id for r in report.runs
+    ]
+    assert report.kept == (), (
+        "a child's parked wait must not survive as a live question"
+    )
+    assert report.cancelled_interrupts == (rec.id,)
+    row = await require_row(RunRepo(db), U1, child)
+    assert (row.status, row.error_code) == ("failed", PROCESS_RESTARTED)
+    wait = await interrupts.get(U1, rec.id)
+    assert wait is not None and wait.status == "cancelled"
+    assert wait.response is None and wait.resolver_user_id is None
+    # Idempotent: a second boot finds no open wait to cancel and no active row to stamp.
+    again = await fresh.reclaim_dangling()
+    assert again.cancelled_interrupts == ()
+    assert [r.run_id for r in again.runs] == []
+
+
 async def test_reclaim_expires_overdue_interrupts_before_sweeping(
     db: SqliteDatabase,
 ) -> None:
@@ -1595,6 +1641,12 @@ def test_reclaim_is_unreachable_from_the_http_surface() -> None:
     deliberately textual, not an import graph — the failure it defends against
     (a new route file that *happens* to name a sweep method) is a source-level
     act.
+
+    It matches the **call shape** (``name(``) rather than the bare identifier, for the reason
+    T10.3 found: the milestone that documents "a parked subagent is reclaimed with its
+    subtree" has to *name the sweep* in prose in three other modules, and a guard that fails
+    on documentation turns the next honest docstring into a puzzle. What it still catches is a
+    call, which is the act that would matter.
     """
     root = Path(__file__).resolve().parents[2]
     skipped = {"db/runs.py", "db/interrupts.py", "agent/runner.py"}
@@ -1605,11 +1657,13 @@ def test_reclaim_is_unreachable_from_the_http_surface() -> None:
         if str(path.relative_to(root / "app")).replace("\\", "/") in skipped:
             continue
         text = path.read_text(encoding="utf-8")
-        if "reclaim_active" in text:
-            offenders.append(f"{path.relative_to(root)}: reclaim_active")
-        if "expire_overdue" in text:
-            offenders.append(f"{path.relative_to(root)}: expire_overdue")
-        if path.parent.name == "api" and "reclaim_dangling" in text:
+        # ``cancel_pending_for_runs`` joined the list in T10.3: it is the third principal-less
+        # write in this schema, and it settles a human's approval, so a caller outside the
+        # boot sweep would be a way to withdraw somebody's pending question.
+        for sweep in ("reclaim_active(", "expire_overdue(", "cancel_pending_for_runs("):
+            if sweep in text:
+                offenders.append(f"{path.relative_to(root)}: {sweep[:-1]}")
+        if path.parent.name == "api" and "reclaim_dangling(" in text:
             offenders.append(f"{path.relative_to(root)}: reclaim_dangling")
     assert offenders == []
 

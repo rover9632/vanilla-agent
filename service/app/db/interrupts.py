@@ -25,7 +25,7 @@ by the database, not by whichever caller read it last.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final
@@ -282,6 +282,42 @@ class InterruptRepo:
 
         return await self._db.read(op)
 
+    async def oldest_pending_for_run(
+        self, principal: Principal, run_id: EntityId
+    ) -> InterruptRecord | None:
+        """The wait this run is parked on right now, or ``None``.
+
+        Read by :mod:`app.agent.forward` (T10.3) to answer one question about a
+        **subagent**: is its task sitting on a human rather than on a provider? The
+        parent's bound on waiting for a child is the child's own budget, and a person
+        reading an approval card is not that budget's work — so the parent needs the
+        row's deadline, which is durable, not a guess about what the child is doing.
+
+        *Oldest* pending, not newest: a run parks on one wait at a time (its task is
+        blocked inside the call that raised it), so multiple pending rows for one run
+        mean a resume re-asked without the earlier row settling, and the earlier
+        deadline is the one still governing — the shorter answer of two truths.
+
+        Ownership is the run JOIN (§8.2), which is also what makes a child's wait
+        readable by its parent's principal: delegation keeps the thread, so the same
+        user owns both rows.
+        """
+        rid = as_entity_id(run_id)
+        user_id = principal.user_id
+        cols = f"i.{_INTERRUPT_COLUMNS.replace(', ', ', i.')}"
+
+        def op(conn) -> InterruptRecord | None:
+            row = conn.execute(
+                f"SELECT {cols} FROM interrupt i"
+                " JOIN run r ON r.id = i.run_id"
+                " WHERE i.run_id = ? AND r.user_id = ? AND i.status = ?"
+                " ORDER BY i.created_at, i.id LIMIT 1",
+                (rid, user_id, INTERRUPT_PENDING),
+            ).fetchone()
+            return _record(row) if row is not None else None
+
+        return await self._db.read(op)
+
     async def list(
         self,
         principal: Principal,
@@ -444,6 +480,52 @@ class InterruptRepo:
                 if cur.rowcount == 1:
                     expired.append(_record(row))
             return expired
+
+        return await self._db.write(op)
+
+    async def cancel_pending_for_runs(self, run_ids: Sequence[EntityId]) -> list[str]:
+        """CAS every ``pending`` wait of these runs to ``cancelled``; the ids cancelled.
+
+        The companion of :meth:`app.db.runs.RunRepo.reclaim_active` for the one state that
+        sweep no longer spares (T10.3): a **subagent's** parked approval. Its run is stamped
+        terminal with its subtree, and a ``pending`` row beside a terminal run is a card the
+        badge counts, a dialog can answer, and no waiter will ever adopt — the
+        "permanently awaiting" failure M4 named, wearing an approval button. ``cancelled`` is
+        the status for exactly that: the run stopped caring (§7's own words for the cancel
+        path), and unlike ``expired`` it does not claim a deadline was reached.
+
+        Process-level with no principal, for the same reason ``expire_overdue`` has none: the
+        boot sweep cannot know whose waits died with the previous process, and the §8.2 防呆
+        guard that covers that method names this one too. Ownership is not skipped — the rows
+        are selected *by run id*, and a run id came from the sweep's own reclaimed list.
+
+        One row at a time with ``status='pending'`` in the UPDATE, so an answer that raced the
+        sweep keeps its record and simply is not reported here: a ``resolved`` wait on a dead
+        run is a human decision that happened, which is a different fact from one that was
+        withdrawn.
+        """
+        ids = tuple(dict.fromkeys(as_entity_id(rid) for rid in run_ids))
+        if not ids:
+            return []
+        ts = now_iso()
+
+        def op(conn) -> list[str]:
+            marks = ", ".join("?" for _ in ids)
+            rows = conn.execute(
+                "SELECT id FROM interrupt"
+                f" WHERE status = ? AND run_id IN ({marks}) ORDER BY created_at, id",
+                (INTERRUPT_PENDING, *ids),
+            ).fetchall()
+            cancelled: list[str] = []
+            for row in rows:
+                cur = conn.execute(
+                    "UPDATE interrupt SET status = ?, resolved_at = ?"
+                    " WHERE id = ? AND status = ?",
+                    ("cancelled", ts, str(row["id"]), INTERRUPT_PENDING),
+                )
+                if cur.rowcount == 1:
+                    cancelled.append(str(row["id"]))
+            return cancelled
 
         return await self._db.write(op)
 

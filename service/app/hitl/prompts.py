@@ -510,7 +510,7 @@ def display_target(target: str | None) -> str | None:
     return target[:PROMPT_TARGET_MAX_CHARS] + _TARGET_MARKER.format(omitted=omitted)
 
 
-def permission_prompt(ask: PermissionAsk) -> PermissionPrompt:
+def permission_prompt(ask: PermissionAsk, *, remember: bool = True) -> PermissionPrompt:
     """One ``ask`` decision, as the question it asks.
 
     The single place the offer set is derived, because the two facts that decide it
@@ -525,9 +525,20 @@ def permission_prompt(ask: PermissionAsk) -> PermissionPrompt:
     Also the only place the target is bounded for display (:func:`display_target`) — the
     pattern grammar ran on the untruncated string, so what a ``session`` answer remembers
     is never the truncated spelling.
+
+    ``remember=False`` (T10.3) removes the offer **from the row** rather than from a
+    dialog: no ``grant_pattern`` is recorded and ``scopes`` is ``[once]`` alone. It is
+    used for a **subagent's** ask, because a session grant is keyed
+    ``(user, thread, generation)`` (:class:`app.permissions.grants.SessionGrant`) — so a
+    yes clicked on behalf of a delegated sub-task would widen the run that delegated it
+    and every later run of that conversation. That is §9 T10.3's "子被批时悄悄改写父",
+    and the defense is the same shape as every other authority rule here: make the
+    over-reach unrepresentable where the fact is written, so the answer side's existing
+    refusal (``PermissionApprovals.answer`` will not mint a grant for a prompt that
+    recorded no pattern) is the backstop rather than the only gate.
     """
     scopes: list[PermissionScope] = [BASE_SCOPE]
-    if ask.suggested_grant == "session":
+    if remember and ask.suggested_grant == "session":
         scopes.append("session")
     return PermissionPrompt(
         tool=ask.tool,
@@ -535,7 +546,7 @@ def permission_prompt(ask: PermissionAsk) -> PermissionPrompt:
         target=display_target(ask.target),
         mode=ask.mode,
         reason=ask.reason,
-        grant_pattern=ask.grant_pattern,
+        grant_pattern=ask.grant_pattern if remember else None,
         scopes=scopes,
     )
 

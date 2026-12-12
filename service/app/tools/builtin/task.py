@@ -170,12 +170,24 @@ class TaskReport:
     #: For a timeout, the bound that elapsed (seconds) — the number the operator's
     #: ``agents/<name>.md`` declares, which is the knob a wrong answer points at.
     limit_s: float | None = None
+    #: Milliseconds a **human** spent holding one of the child's approvals (T10.3). Reported
+    #: to the dispatcher as ``metadata["waited_ms"]``, which is the existing channel M8 built
+    #: for :meth:`app.tools.builtin.ask.run_question`: the call's duration keeps describing the
+    #: work, while this span is refunded to the parent's wall clock so that an approval nobody
+    #: read yet cannot be the reason the parent reports ``wall_clock_exceeded``. A child's own
+    #: thinking is *not* in this number — that is the parent spending its own budget, and
+    #: §8.10's per-run bound is one account, not two.
+    waited_ms: int = 0
 
     def __post_init__(self) -> None:
         if self.turns < 0:
             object.__setattr__(self, "turns", 0)
         if self.total_tokens < 0:
             object.__setattr__(self, "total_tokens", 0)
+        if self.waited_ms < 0:
+            # Same shape as the two above: a negative wait is not a fact to report, and the
+            # seam value is built from rows that outlived their author.
+            object.__setattr__(self, "waited_ms", 0)
         if self.agent.strip() != self.agent or not self.agent:
             # A blank name cannot be rendered legibly, and the channel is not the place a
             # fabricated name becomes a fact: degrade to the refusal shape.
@@ -343,10 +355,15 @@ def render_task_report(report: TaskReport) -> str:
 async def run_task(ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
     """Answer one ``task`` call: delegate, wait, report.
 
-    The wait is the call's whole work, and it is *not* reported as human time:
-    :attr:`app.tools.base.ToolOutcome.waited_ms` refunds spans a person spent thinking, and
-    a subagent spending three minutes is the parent run spending three minutes of its own
-    wall clock (§8.10's per-run budget is one account, not two).
+    The wait splits in two, and only one half is this call's work. A subagent spending three
+    minutes is the parent run spending three minutes of its own wall clock (§8.10's per-run
+    budget is one account, not two), so that time is *not* reported as human time. A subagent
+    parked on an approval the parent's human has not read yet is a different span: since
+    T10.3 a child may park that way, and :attr:`TaskReport.waited_ms` carries exactly that
+    much — nothing more — into ``metadata["waited_ms"]``, which is the field
+    :meth:`app.tools.dispatcher._settle` already refunds for ``ask_user`` (T8.3). The same
+    precedent, one level down, for the same reason: a wait nobody has answered must not be
+    billed to the run that asked the question.
     """
     channel = task_channel(ctx)
     if channel is None:
@@ -361,6 +378,10 @@ async def run_task(ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
         meta["subagent_run_id"] = report.run_id
     if report.code:
         meta["subagent_code"] = report.code
+    if report.waited_ms:
+        # Only when nonzero: ``_human_wait_ms`` reads the key's absence as "no refund", and an
+        # explicit ``0`` would say the same thing in a way a later reader has to re-derive.
+        meta["waited_ms"] = report.waited_ms
     if report.status == "completed":
         return ToolResult(ok=True, content=text, metadata=meta)
     # Which code the badge gets, and why that one:

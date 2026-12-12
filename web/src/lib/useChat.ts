@@ -47,7 +47,7 @@ import {
   steerThread,
 } from "@/lib/api";
 import { describe } from "@/lib/describe";
-import { emptyChat, isRunOver, reduce, runs } from "@/lib/reduce";
+import { emptyChat, foldedRuns, isRunOver, reduce, runs } from "@/lib/reduce";
 import type { ChatUiState, RunUi } from "@/lib/reduce";
 import { openEventStream } from "@/lib/sse";
 import type { EventStreamHandle, StreamStatus } from "@/lib/sse";
@@ -134,6 +134,9 @@ export interface ChatPanel {
   messages: MessageView[];
   historyTruncated: boolean;
   liveRuns: RunUi[];
+  /** Every run the fold holds, subagents included (T10.3) — the join set for the approval tray,
+   *  never the transcript. */
+  foldedRuns: RunUi[];
   status: PanelStatus;
   stream: StreamStatus | "idle";
   error: string | null;
@@ -518,6 +521,10 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
   // fresh array identity every render would throw that memo away for no reason. `chat` is a
   // new object exactly when an event landed, which is the only time this can change.
   const liveRuns = useMemo(() => runs(view.chat), [view.chat]);
+  // The fold *including* delegated runs (T10.3). Deliberately not `liveRuns`: the transcript
+  // renders the conversation the user is having, while this answers the other question — which
+  // runs belong to this thread — and a subagent's approval is a wait of this thread's.
+  const folded = useMemo(() => foldedRuns(view.chat), [view.chat]);
 
   return {
     thread: view.thread,
@@ -526,6 +533,7 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
     messages: view.messages,
     historyTruncated: view.historyTruncated,
     liveRuns,
+    foldedRuns: folded,
     status,
     stream: view.stream,
     error: view.error,

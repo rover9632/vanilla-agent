@@ -82,6 +82,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from app.agent.events import Event, EventType
+from app.agent.forward import joins_stream, owns_stream
 from app.core import clock as clock_mod
 from app.core.logging import get_logger, redact_secrets
 from app.core.principal import Principal
@@ -816,6 +817,13 @@ class EventHub:
         """Envelopes for one thread (or one run): gapless, duplicate-free, in cursor
         order, heartbeats skipped.
 
+        A **run-bound** stream is that run's own frames plus the frames of any run it
+        delegated to (T10.3, :func:`app.agent.forward.joins_stream`): a child's rows are
+        durable under the child's own ``run_id`` and carry ``source_run_id`` = the parent, so
+        joining them here is a predicate, not a copy. Its lifecycle, though, is decided only by
+        its own frames — a child finishing inside a still-running ``task`` call must not close
+        the parent's stream.
+
         §7's connection semantics, in one loop: start at ``Last-Event-ID`` (or
         ``?after=``), close the gap from the log, then follow live. Because both halves
         are the same loop, a reconnect cannot miss a row that was already delivered
@@ -953,10 +961,16 @@ class EventHub:
                     event = _to_event(row)
                     if event is None:
                         continue  # unreadable row: logged, cursor already advanced
-                    if bound and event.run_id != run_id:
+                    if bound and not joins_stream(event, run_id):
                         continue
                     yield event
                     if not end_at_terminal or not bound:
+                        continue
+                    # Only the bound run's *own* frames decide its lifecycle (T10.3): a
+                    # delegated run reaches its own terminal state inside a tool call that is
+                    # still running, and treating that as the parent's last frame would close
+                    # a stream whose answer is one sentence long and still being written.
+                    if not owns_stream(event, run_id):
                         continue
                     if event.type in STREAM_END_EVENTS:
                         return  # `run.finished`: nothing follows it (§4's order)

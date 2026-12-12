@@ -1339,6 +1339,54 @@ async def test_resume_refuses_an_archived_thread(db: SqliteDatabase) -> None:
     assert not result.started and result.reason == "thread_archived", result
 
 
+async def test_resume_refuses_a_run_that_belongs_to_another_run(
+    db: SqliteDatabase,
+) -> None:
+    """T10.3: only a root run is rebuilt here — and the refusal is the safe half of a rule.
+
+    Everything :meth:`RunAssembler.resume` reads to rebuild a run is the *user's* assembly:
+    the thread row's model and mode, the generation's whole registry, the code's persona, the
+    thread's history with subagent rows filtered out. A subagent is none of those; running its
+    row through this path would spend a real provider request under an authority its own
+    definition never granted, and every column of the result would still read plausibly.
+
+    The honest recovery already exists one level up: T8.2 re-dispatches a ``self_bounded``
+    ``task`` call from the parent, and the parent derives a fresh child. So the answer here is
+    ``subagent`` — the wait stays durable, the answer stays recorded, nothing runs.
+    """
+    h = Harness(db, scripts=["should never be asked"])
+    thread = await h.make_thread()
+    parent = await h.runs.create(
+        U1,
+        thread,
+        model=h.snap.settings.provider.model_name,
+        max_turns=5,
+        config_version=h.snap.version,
+    )
+    child = await h.runs.create(
+        U1,
+        thread,
+        model=h.snap.settings.provider.model_name,
+        max_turns=5,
+        config_version=h.snap.version,
+        parent_run_id=parent.id,
+        agent_name="reader",
+    )
+    await h.runs.set_status(U1, child.id, "awaiting_input")
+
+    result = await h.assembler.resume(U1, child.id)
+    assert not result.started and result.reason == "subagent", result
+    assert h.runner.live(child.id) is None
+    # Nothing was assembled at all: no lease, so no provider client built, so no request the
+    # refused child could have spent (the refusal sits before the acquire for that reason).
+    assert h.built == [], "a refused resume must not acquire a provider client"
+    # The parked child is still a row a later read can find; the parent is untouched.
+    parked = await h.runs.get(U1, child.id)
+    root = await h.runs.get(U1, parent.id)
+    assert parked is not None and root is not None
+    assert parked.status == "awaiting_input" and root.status == "pending"
+
+
 async def test_resume_reports_unwired_tools_instead_of_starting_a_hollow_run(
     db: SqliteDatabase,
 ) -> None:
