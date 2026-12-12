@@ -471,8 +471,9 @@ class _Builder:
                     source,
                     timeout_path,
                     f"{spec.name} bounds its own wait (ToolSpec.self_bounded), so "
-                    f"timeout_s {timeout} does not limit how long it can wait for a "
-                    "person; the HITL interrupt's own timeout is the deadline",
+                    f"timeout_s {timeout} does not limit how long it can wait; the "
+                    "deadline belongs to the wait (an interrupt row's timeout_at, or a "
+                    "subagent's own budget)",
                 )
             )
         size_v = _clamp(

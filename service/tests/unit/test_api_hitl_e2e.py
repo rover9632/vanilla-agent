@@ -1415,3 +1415,131 @@ async def test_a_plan_approval_survives_a_restart_and_is_re_applied(
 
 
 __all__ = []
+
+
+# ---------------------------------------------------------------------------
+# T10.2: a delegation is one approval, then a run of its own
+# ---------------------------------------------------------------------------
+
+
+async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
+    booted: tuple[FastAPI, Any], user: Session, provider: Scripts
+) -> None:
+    """§9 T10.2's acceptance row, on the shipped config and the shipped ``reader`` definition.
+
+    Three things are proved at once, and each is a different layer's promise:
+
+    * **a delegation costs approval** — ``kind=agent`` and not ``read_only``, so the engine
+      asks; the card names ``task(reader)`` because the permission target is the definition,
+      not the brief (an argument that changes every turn cannot be a rule's subject);
+    * **the child is a real run of its own** — its row carries ``parent_run_id``/``agent_name``
+      and it answers on the *definition's* prompt, with the *narrowed* tool set;
+    * **its answer reaches the parent as data** — the parent's next request carries one tool
+      result, wrapped ``<untrusted source="task">``: a subagent is the one tool whose output is
+      model prose written after reading untrusted input, so laundering it into an instruction
+      would be the cheapest pivot in the system (§8.5).
+
+    The narrowed surface is asserted against the shipped file: ``reader`` excludes the write and
+    exec tools and inherits everything else minus ``task`` — so ``bash`` must be gone for the
+    *definition's* reason while ``read_file`` survives, and no name may appear that the parent
+    was not offered.
+    """
+    _app, runtime = booted
+    thread_id = await _new_thread(user)
+    provider.queue(
+        call_turn(
+            "task",
+            json.dumps({"agent": "reader", "prompt": "where is the entrypoint?"}),
+            call_id="c0",
+        ),
+        ScriptedTurn.text("subagent: src/main.py:1"),
+        ScriptedTurn.text("then I will read it"),
+    )
+    posted = await user.post(f"/threads/{thread_id}/messages", json={"content": "go"})
+    assert posted.status_code == 202, posted.text
+    run_id = posted.json()["run_id"]
+
+    interrupts = await _pending(user)
+    deadline = 200
+    while not interrupts and deadline:
+        await _yield()
+        interrupts = await _pending(user)
+        deadline -= 1
+    assert interrupts, "a task call parked on no approval"
+    (ask,) = [i for i in interrupts if i["run_id"] == run_id]
+    prompt = PermissionPrompt.model_validate(ask["prompt"])
+    assert prompt.tool == "task" and prompt.kind == "agent"
+    assert prompt.target == "reader", "the card shows which definition is being invoked"
+
+    resolved = await resolve(user, ask["id"], decision="allow", scope="once")
+    assert resolved["delivered"] == "waiter", resolved
+    parent = await wait_status(user, run_id, "completed")
+    assert parent["status"] == "completed"
+
+    (child,) = await runtime.db.read(
+        lambda conn: [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, parent_run_id, agent_name, status, max_turns,"
+                " config_version FROM run WHERE parent_run_id = ?",
+                (run_id,),
+            )
+        ]
+    )
+    assert child["agent_name"] == "reader"
+    assert child["status"] == "completed"
+    # The definition's own budget, not the deployment default: reader.md says ten turns.
+    assert child["max_turns"] == 10
+    assert child["config_version"] == parent["config_version"]
+
+    rows = await rows_of(runtime, user, run_id)
+    assert [(r.tool_name, r.status, r.grant_scope) for r in rows] == [
+        ("task", "completed", "once")
+    ]
+    assert rows[0].permission_effect == "ask", "who asked / what it was worth (§6)"
+
+    requests = provider.client.requests
+    parents = [
+        r for r in requests if "You are vanilla-agent" in (r.messages[0].content or "")
+    ]
+    children = [r for r in requests if r not in parents]
+    assert len(parents) == 2 and len(children) == 1, requests
+
+    # The parent was told the subagents exist — and only because its catalog carries ``task``.
+    assert "Subagents available" in (parents[0].messages[0].content or "")
+    assert "reader" in (parents[0].messages[0].content or "")
+
+    child_request = children[0]
+    assert "你是只读检索子代理" in (child_request.messages[0].content or ""), (
+        "the definition's body is the child's system prompt"
+    )
+    assert [m.role for m in child_request.messages] == ["system", "user"]
+    assert child_request.messages[1].content == "where is the entrypoint?"
+    names = {tool.name for tool in child_request.tools}
+    assert "read_file" in names, "inherited from the parent"
+    assert "bash" not in names and "write_file" not in names, (
+        "the shipped definition excludes them"
+    )
+    assert "task" not in names, "an inherited surface drops task (§9)"
+    parent_names = {tool.name for tool in parents[0].tools}
+    assert names <= parent_names, "a child is never wider than the run that delegated"
+    assert "Subagents available" not in (child_request.messages[0].content or "")
+
+    tool_messages = [m for m in parents[1].messages if m.role == "tool"]
+    assert len(tool_messages) == 1
+    content = tool_messages[0].content or ""
+    assert content.startswith('<untrusted source="task"'), content[:60]
+    assert "subagent: src/main.py:1" in content
+    assert content.rstrip().endswith("</untrusted>")
+
+    # The thread's pointer stayed on the user's run, and the subagent's dialogue is readable
+    # under its own id (T10.3 forwards it into the parent's stream; T10.4 draws the tree).
+    detail = await user.get(f"/threads/{thread_id}")
+    assert detail.json()["last_run_id"] == run_id
+    events = await user.get(f"/runs/{child['id']}/events")
+    assert events.status_code == 200, events.text
+    assert events.json()["run_status"] == "completed"
+    assert [e["type"] for e in events.json()["events"]][:2] == [
+        "run.started",
+        "message.started",
+    ]

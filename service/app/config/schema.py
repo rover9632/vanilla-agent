@@ -526,7 +526,7 @@ class ToolCatalog(BaseModel):
     # the code for it exists: `ask_user` left this list in T8.3 and the plan-mode pair in
     # T8.4, which is that rule being exercised rather than described, and
     # `test_config_schema.py` is what proves it was never done ahead of a handler. Remaining:
-    # `todo_write` (M8), `task` (M10).
+    # `todo_write` (M8's later item); `task` left this list with T10.2's handler below.
     ask_user: ToolEntry = Field(default_factory=ToolEntry)
     # …and the plan-mode pair left with T8.4's handlers (``app/tools/builtin/plan.py``): the
     # runtime switch needs an entry, not just a mode.
@@ -537,7 +537,14 @@ class ToolCatalog(BaseModel):
     # catalog for the request actually carries the name, so flipping this is what
     # makes skills loadable rather than merely listed.
     skill_load: ToolEntry = Field(default_factory=ToolEntry)
-    task: ToolEntry = Field(default_factory=_unimplemented_entry)
+    # ``task`` left the unimplemented set with T10.2's handler
+    # (``app/tools/builtin/task.py`` + the derivation in ``app/agent/spawn.py``): the same
+    # change that put an implementation behind the name. Enabled by default because a
+    # deployment that defines subagents said so in a reviewed file; an operator who wants no
+    # delegation without deleting the definitions switches this bit off, and the prompt's
+    # agents section drops with it (``app.agent.context._agents_text``) rather than leaving the
+    # model promised a tool it cannot call.
+    task: ToolEntry = Field(default_factory=ToolEntry)
     todo_write: ToolEntry = Field(default_factory=_unimplemented_entry)
 
 

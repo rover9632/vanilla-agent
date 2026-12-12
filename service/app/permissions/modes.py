@@ -103,10 +103,20 @@ _PLAN_FLOOR_KINDS: Final[frozenset[str]] = frozenset({"write", "exec", "network"
 #: plan tools are ``kind=meta``, so a run born in ``plan`` can ask to leave it,
 #: and a run that left it can ask to come back). Re-checked as T8.4 landed — the
 #: list did not need to grow, and both tools are additionally ``read_only``, which
-#: the attribute table answers first. ``agent`` is NOT in it: a plan does not
-#: delegate (the sub-run's mode inheritance is T10.3's, until then: deny), and
-#: T10.3 must also decide whether a sub-run shares its parent's switched mode
-#: rather than silently rewriting the thread it was spawned in.
+#: the attribute table answers first.
+#:
+#: ``agent`` is NOT in it, and as of T10.2 that is an enforced answer rather than a
+#: placeholder: ``task`` exists, so a plan-mode run really can try to delegate, and the answer is
+#: deny. The reason is not "a subagent might write" — its surface is narrowed inside its
+#: parent's, and a child born into a switched-``plan`` thread inherits that switch, because the
+#: mode store is keyed by thread (see ``app/permissions/thread_modes.py``), so delegation cannot
+#: be a side door around the floor. The reason is that **planning is the one activity a
+#: delegation cannot substitute for**: a plan the agent did not reason through is not a plan the
+#: user is approving. T10.3 still owns the two questions this list cannot answer — whether a
+#: sub-run's *declared* mode should be overridden by its parent's switched mode
+#: (``app.subagents.index.resolve_agent`` leaves that door open on purpose), and where a child's
+#: own ``ask`` belongs once it can surface one (today it has no channel, so its side-effect call
+#: is a terminal refusal rather than a wait nobody was shown).
 _PLAN_OK_KINDS: Final[frozenset[str]] = frozenset({"meta", "interactive"})
 
 #: Which of the composition steps answered. ``rule`` is the only layer that
@@ -279,8 +289,8 @@ def _attribute_default(
         return PermissionEffect.ALLOW
     if mode is PermissionMode.PLAN:
         # Only non-floor kinds reach here (read is read_only; the floor took
-        # write/exec/network): meta/interactive are workspace-inert, agent
-        # is not delegated from a plan (T10.3 revisits).
+        # write/exec/network): meta/interactive are workspace-inert, and agent is
+        # not delegated from a plan (_PLAN_OK_KINDS's reason, enforced as of T10.2).
         return (
             PermissionEffect.ALLOW if kind in _PLAN_OK_KINDS else PermissionEffect.DENY
         )

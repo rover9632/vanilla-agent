@@ -45,7 +45,7 @@ TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
 
 #: The fourteen builtin tools this build implements, and which of them the shipped config
 #: leaves on. One group is off, for one reason: **no build has a handler for it yet**
-#: (`task` with M10, `todo_write` with M8's later items). Listing one
+#: (`task` landed with T10.2, `todo_write` with M8's later items). Listing one
 #: as enabled makes `config-check` clean and `GET /capabilities` promise a call the model can
 #: never make, so the schema default is disabled too and the capability arrives in the same
 #: change as its code — see ``test_config_schema.py``, which pins "disabled names == names
@@ -84,8 +84,11 @@ EXPECTED_ENABLED = {
     # T9.3: the handler and the enabled bit landed in the same change, which is the
     # rule ``test_config_schema.py`` guards from the other side.
     "skill_load",
+    # T10.2: the same rule again — the enabled bit and the handler (``task.py`` +
+    # ``app/agent/spawn.py``) landed in one change.
+    "task",
 }
-EXPECTED_DISABLED = {"task", "todo_write"}
+EXPECTED_DISABLED = {"todo_write"}
 
 
 def _frontmatter(path: Path) -> dict:

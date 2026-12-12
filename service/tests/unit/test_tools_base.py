@@ -944,6 +944,13 @@ CODE_PRODUCERS: dict[str, tuple[str, ...]] = {
     # pair joins it for the same reason and with the same reading — "this build cannot change
     # or approve a permission mode", not "this tool is broken".
     "hitl_unavailable": ("app.tools.builtin.ask", "app.tools.builtin.plan"),
+    # T10.2's ``task``: a delegation the deployment refused (nesting depth, or this run's
+    # children-in-flight cap) is a stopped call, not a broken tool — the distinction T13.7's
+    # audit drill asks for, and the reason ``handler_error`` would have been a lie here. The
+    # sibling refusals from the same tool deliberately do NOT mint new codes: an unknown name
+    # reuses ``args_invalid`` (``_exec``'s precedent for "only discoverable after resolution")
+    # and a timed-out child reuses ``timeout`` (``plan.py``'s precedent for an expired wait).
+    "subagent_budget": ("app.tools.builtin.task",),
 }
 
 

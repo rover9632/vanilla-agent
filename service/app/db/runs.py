@@ -31,7 +31,10 @@ failures cannot know whose they are. It is maintenance, not an API surface
 
 `create` also sets ``thread.last_run_id`` + bumps ``updated_at`` inside
 the same transaction (the thread's activity order stays truthful without
-callers remembering to touch it).
+callers remembering to touch it) — with one exception since T10.2: a row created
+with a ``parent_run_id`` bumps ``updated_at`` but does **not** take the pointer.
+"This thread's run" means the user's run; a subagent is a step inside it, not a
+turn of it, and it is reachable through its own ``run.parent_run_id``.
 """
 
 from __future__ import annotations
@@ -169,11 +172,24 @@ class RunRepo:
                     dumps(params),
                 ),
             )
-            conn.execute(
-                "UPDATE thread SET last_run_id = ?, updated_at = ?"
-                " WHERE id = ? AND user_id = ?",
-                (rid, ts, tid, user_id),
-            )
+            if prid is None:
+                conn.execute(
+                    "UPDATE thread SET last_run_id = ?, updated_at = ?"
+                    " WHERE id = ? AND user_id = ?",
+                    (rid, ts, tid, user_id),
+                )
+            else:
+                # A subagent run (T10.2) is activity on the thread but not *the thread's
+                # latest turn*: ``last_run_id`` is what a detail view and a reconnecting client
+                # read as "the run of this conversation", and pointing it at a child would make
+                # the user's own run unreachable by that pointer for as long as the delegation
+                # ran — while the child is already findable through ``run.parent_run_id`` and
+                # ``GET /runs/{id}``. ``updated_at`` is still bumped: the thread list's order
+                # genuinely changed.
+                conn.execute(
+                    "UPDATE thread SET updated_at = ? WHERE id = ? AND user_id = ?",
+                    (ts, tid, user_id),
+                )
             row = conn.execute(
                 f"SELECT {_RUN_COLUMNS} FROM run WHERE id = ?", (rid,)
             ).fetchone()
@@ -195,9 +211,23 @@ class RunRepo:
 
         return await self._db.read(op)
 
-    async def active_for(self, principal: Principal, thread_id: EntityId) -> Run | None:
+    async def active_for(
+        self, principal: Principal, thread_id: EntityId, *, root_only: bool = False
+    ) -> Run | None:
         """The thread's newest still-active run (§7's one-conversation-per-thread
         rule, asked by T5.2a before starting another).
+
+        ``root_only`` (T10.2) narrows the answer to runs the user started — those with no
+        ``parent_run_id`` — for the callers whose question is *"which conversation is this
+        thread having?"*: ``POST /threads/{id}/steer`` and the detail view's ``active_run``. A
+        live subagent shares its parent's thread by design, so without the filter the newest
+        active row would be the child: a user's note would be attached to a run that reads no
+        queue (:meth:`app.agent.spawn.SubagentSpawner._start` hands it ``steers=None``) and
+        would then sit in the transcript reading "queued" forever, while a panel binding its
+        stream would follow a subagent's dialogue instead of the user's.
+        :meth:`app.agent.assembly.RunAssembler.submit` deliberately keeps ``root_only=False``:
+        its question is "may this thread take another run at all", and a thread with a live
+        child answers no either way — a child is still a writer on this thread's history.
 
         Why the row is the right authority, even though invariant #4 warns that a
         ``running`` row is not proof of a live task: the question is not "is a task
@@ -215,11 +245,14 @@ class RunRepo:
         user_id = principal.user_id
         marks = ", ".join("?" for _ in RUN_ACTIVE)
         statuses = sorted(RUN_ACTIVE)
+        # ``parent_run_id IS NULL`` is the whole root filter: NULL-ness is exactly the fact the
+        # column stores, so there is no third state to write around.
+        roots = " AND parent_run_id IS NULL" if root_only else ""
 
         def op(conn) -> Run | None:
             row = conn.execute(
                 f"SELECT {_RUN_COLUMNS} FROM run"
-                f" WHERE thread_id = ? AND user_id = ? AND status IN ({marks})"
+                f" WHERE thread_id = ? AND user_id = ? AND status IN ({marks}){roots}"
                 # `id` is UUIDv7, so it orders by creation time: the tie-break makes
                 # "the newest active run" deterministic when two rows share a
                 # `started_at` (the clock is millisecond-granular), which matters only

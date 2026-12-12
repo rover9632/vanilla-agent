@@ -438,14 +438,16 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         SEARCH_TOOL_SPECS,
         SHELL_TOOL_SPECS,
         SKILL_TOOL_SPECS,
+        TASK_TOOL_SPECS,
     )
 
     names = [spec.name for spec in BUILTIN_TOOL_SPECS]
-    # Fourteen, after T9.3's ``skill_load``. The count is the assertion that matters, not the
-    # number: a new builtin has to be *stated* here, which is the same "a tool that joins the
-    # code must join the matrix" discipline ``test_permissions_modes`` enforces from the other
-    # side (and the reason ``_EXPECTED`` gains cells for both names in the same change).
-    assert len(names) == len(set(names)) == 14
+    # Fifteen, after T10.2's ``task`` (T9.3 added ``skill_load``). The count is the assertion
+    # that matters, not the number: a new builtin has to be *stated* here, which is the same "a
+    # tool that joins the code must join the matrix" discipline ``test_permissions_modes``
+    # enforces from the other side (and the reason ``_EXPECTED`` gains cells for both names in
+    # the same change).
+    assert len(names) == len(set(names)) == 15
     assert set(names) <= BUILTIN_TOOL_NAMES
     assert BUILTIN_TOOL_SPECS == (
         *FS_TOOL_SPECS,
@@ -455,40 +457,46 @@ def test_roster_has_no_duplicate_names_and_matches_the_catalog() -> None:
         *ASK_TOOL_SPECS,
         *PLAN_TOOL_SPECS,
         *SKILL_TOOL_SPECS,
+        *TASK_TOOL_SPECS,
     )
 
 
-def test_only_the_hitl_tools_declare_themselves_self_bounded() -> None:
+def test_only_the_waiting_tools_declare_themselves_self_bounded() -> None:
     """``self_bounded`` removes the dispatcher's execution timeout from a call (T8.3), so
     the set of tools carrying it is a security-relevant list, not a tuning knob: each one
-    must have a durable deadline of its own (an interrupt row's ``timeout_at``) or the run
-    has an unbounded handler.
+    must carry its own deadline (an interrupt row's ``timeout_at``, or — since T10.2 — a
+    subagent's budget clamped by its parent's remaining wall clock) or the run has an
+    unbounded handler.
 
-    Pinned by name rather than by inference because the honest question is *"who else
-    decided this"* — a future tool that grows the flag to dodge a slow-call budget would
-    otherwise arrive quietly, as a spec field nobody reviewed.
+    Pinned by name rather than by inference because the honest question is *"who else decided
+    this"* — a future tool that grows the flag to dodge a slow-call budget would otherwise
+    arrive quietly, as a spec field nobody reviewed.
     """
     from app.tools.builtin import BUILTIN_TOOL_SPECS
 
     bounded = {spec.name for spec in BUILTIN_TOOL_SPECS if spec.self_bounded}
-    assert bounded == {"ask_user", "exit_plan_mode"}, bounded
+    assert bounded == {"ask_user", "exit_plan_mode", "task"}, bounded
     # ``enter_plan_mode`` is deliberately NOT in the set: it waits for nobody (T8.4 makes the
     # narrowing direction free), so it has no interrupt row to be bounded by and the
     # dispatcher's ordinary execution timeout still applies to it. Adding the flag there would
     # give a microsecond handler an unbounded run.
-    # And each one is a tool whose wait a person answers, so it must never be
-    # concurrency-safe: two live questions for one run would be one badge for two dialogs.
     for spec in BUILTIN_TOOL_SPECS:
         if spec.self_bounded:
-            assert not spec.concurrency_safe, spec.name
             assert not spec.destructive, spec.name
+            # The two HITL waits must never be concurrency-safe: two live questions for one
+            # run would be one badge for two dialogs. ``task`` is the deliberate exception —
+            # its deadline comes from a *row it created* rather than from a person, and
+            # fanning out delegations is the feature (``app/agent/spawn.py``'s child cap is
+            # what bounds it, not the scheduler).
+            if spec.name != "task":
+                assert not spec.concurrency_safe, spec.name
 
 
 def test_capabilities_lists_exactly_the_implemented_builtins() -> None:
     """T6.8 deleted ``/capabilities``' tool table, so the row set is now derived from
     the specs: every builtin with a handler appears, and a name declared in
-    ``tools.yaml`` but not implemented anywhere (``task`` until M10, ``todo_write``
-    with M8's later items) does not. The old table showed all sixteen and promised six that could never
+    ``tools.yaml`` but not implemented anywhere (``todo_write``, with M8's later items —
+    ``task`` joined the implemented half with T10.2) does not. The old table showed all sixteen and promised six that could never
     run; ``ask_user`` left that list in T8.3."""
     from app.api.capabilities import implemented_tools
     from app.tools.builtin import BUILTIN_TOOL_SPECS
@@ -532,8 +540,11 @@ async def test_registry_with_the_shipped_config_offers_the_read_and_exec_tools()
         "list_dir",
         "read_file",
         "skill_load",
+        "task",
     )
     assert registry.unimplemented == ()
+    # ``task`` joins the list with T10.2 — enabled in the shipped config and implemented, so it
+    # appears here rather than in the "enabled but nobody implements it" branch below.
     # Zero findings, because since T6.8 the not-yet-implemented names default to
     # *disabled* in the schema (``app.config.schema._unimplemented_entry``): the shipped
     # config asks for these tools, gets them, and there is nothing to warn about — including
@@ -566,7 +577,9 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
                             "move_file",
                         )
                     },
-                    "task": {"enabled": True},  # M10 has not landed it
+                    # The one name still without a handler (M8's later item); `task` left this
+                    # set with T10.2, which is the same rule exercised from the other side.
+                    "todo_write": {"enabled": True},
                 }
             }
         )
@@ -578,7 +591,7 @@ def test_enabling_an_unimplemented_tool_is_reported_not_dropped() -> None:
     assert len(registry.issues) == 1, registry.issues
     message = registry.issues[0].message
     assert "no implementation registered" in message
-    assert "task" in message
+    assert "todo_write" in message
     for name in (spec.name for spec in BUILTIN_TOOL_SPECS):
         assert name not in message, name
 

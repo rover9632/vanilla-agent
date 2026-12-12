@@ -1,5 +1,15 @@
 """Run assembly (docs/plan.md T5.2a) — the one place a run comes into being.
 
+**Since T10.2 there are two entry points and one recipe.** :meth:`RunAssembler.submit`
+supervises a run the *user* started; :mod:`app.agent.spawn` supervises a run a *model* started
+by calling ``task``. The second does not duplicate the order below — it calls back into these
+helpers (`run_tools`, `child_context`, `retire_run`, `close_out`, `release_with_run`), which is
+why they are public: two copies of "create the row, then the spec, then start it, then release
+what was borrowed on refusal" is how a field that decides whether a call is audited drifts. What
+*majority* of this module's ordering rules apply to is still the user's entry point, and the
+differences a child introduces (no user row, no HITL channel, no steering queue, a narrowed
+catalog, a persona from a definition file) live in ``spawn.py`` and are stated there.
+
 T4.4's :func:`app.agent.loop.run_turns` is a procedure, T4.5's
 :class:`app.agent.runner.RunManager` owns its task, T5.1's
 :class:`app.agent.sse.EventHub` owns its events and T4.3's
@@ -134,6 +144,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from app.agent.context import (
+    AgentBrief,
     ContextBuilder,
     ContextError,
     SkillBrief,
@@ -151,6 +162,7 @@ from app.agent.loop import (
 from app.agent.model import ModelClient, ModelMessage, ModelToolCall
 from app.agent.openai_client import OpenAIModelClient
 from app.agent.runner import RunHandle, RunManager, RunSpec
+from app.agent.spawn import SubagentSpawner
 from app.agent.sse import EventHub
 from app.agent.steering import (
     MAX_QUEUED_STEERS,
@@ -769,6 +781,27 @@ def skill_briefs(snapshot: ConfigSnapshot) -> tuple[SkillBrief, ...]:
     )
 
 
+def agent_briefs(snapshot: ConfigSnapshot) -> tuple[AgentBrief, ...]:
+    """Project the snapshot's agent index into what a prompt may see (T10.2).
+
+    The twin of :func:`skill_briefs`, in the same place for the same reason:
+    :class:`app.agent.context.ContextBuilder` may not import the config-facing packages and
+    does no I/O, so a generation's index is turned into briefs by the layer that already holds
+    the generation. Two fields cross over — name and description — and deliberately not the
+    body (that is the child's system prompt, injected at its own birth by
+    :meth:`RunAssembler.child_context`), nor ``tools``/``model``/the budget (a delegation is
+    not allowed to know, let alone choose, what a definition grants: the point of
+    §8.5's "声明不授权" is that the definition and the engine answer that, not the caller).
+    """
+    return tuple(
+        AgentBrief(
+            name=entry.doc.name,
+            description=entry.doc.frontmatter.description,
+        )
+        for entry in snapshot.agents
+    )
+
+
 def build_context(
     snapshot: ConfigSnapshot,
     *,
@@ -777,6 +810,8 @@ def build_context(
     permission_mode: str | None = None,
     tools: Sequence[Any] = (),
     skills: Sequence[Any] = (),
+    agents: Sequence[Any] = (),
+    persona: str | None = None,
     clock: clock_mod.Clock | None = None,
     mode_source: Callable[[PermissionMode], PermissionMode] | None = None,
 ) -> ContextBuilder:
@@ -800,12 +835,20 @@ def build_context(
     asked for, and the source answers the different question of what is in force *per turn*.
     Keeping them separate is what lets ``params.permission_mode`` stay the promised mode
     while the rendered prompt follows a thread the user switched mid-run.
+
+    ``agents`` (T10.2) is the subagent index for the prompt's agents section, and ``persona``
+    is the text that section opens with — both exist for the spawn path, which supplies a
+    definition's body and index rather than the code constant. ``persona=None`` is *not*
+    "empty persona": :class:`app.agent.context.ContextBuilder` keeps the default, so the only
+    caller that can pass a body is the one that read it from a snapshot.
     """
     try:
         return ContextBuilder(
             snapshot,
             tools=tools,
             skills=skills,
+            agents=agents,
+            persona=persona,
             thread=ThreadParams(
                 model=model,
                 temperature=temperature,
@@ -1121,7 +1164,7 @@ class RunAssembler:
                     winner = message.run_id
                     if winner is not None:
                         lease.release()
-                        await self._retire(
+                        await self.retire_run(
                             principal,
                             run,
                             RunOutcome.CANCELLED,
@@ -1153,7 +1196,7 @@ class RunAssembler:
                 # because creating the user's workspace directory is a side effect
                 # that belongs after every request-visible refusal (an over-long
                 # history or an archived thread must not have created anything).
-                tools = await self._runner_tools(
+                tools = await self.run_tools(
                     principal,
                     thread.id,
                     run.id,
@@ -1199,8 +1242,8 @@ class RunAssembler:
                             "error_type": type(exc).__name__,
                         },
                     )
-                    await self._close_out(recorder, lease)
-                    await self._retire(
+                    await self.close_out(recorder, lease)
+                    await self.retire_run(
                         principal,
                         run,
                         RunOutcome.FAILED,
@@ -1214,7 +1257,7 @@ class RunAssembler:
                         started=False,
                         error_code=INTERNAL_ERROR,
                     )
-                self._release_with_run(handle, lease, recorder)
+                self.release_with_run(handle, lease, recorder)
                 return SubmittedRun(
                     run_id=run.id,
                     thread_id=thread.id,
@@ -1229,7 +1272,7 @@ class RunAssembler:
                 # and let the original exception propagate — it is the evidence.
                 lease.release()
                 if run is not None:
-                    await self._retire(
+                    await self.retire_run(
                         principal,
                         run,
                         RunOutcome.FAILED,
@@ -1313,7 +1356,11 @@ class RunAssembler:
                 },
             )
         async with self._gate.hold(thread.id):
-            active = await self._runs.active_for(principal, thread.id)
+            # ``root_only``: a note steers the conversation, and the conversation is the run the
+            # user started. Attaching it to a live subagent would write a row its run never
+            # reads (``steers=None``, see :meth:`app.agent.spawn.SubagentSpawner._start`) — the
+            # "queued forever" display §6.4 exists to prevent.
+            active = await self._runs.active_for(principal, thread.id, root_only=True)
             if active is None:
                 raise ConflictError(
                     "this thread has no run in progress to steer",
@@ -1470,7 +1517,7 @@ class RunAssembler:
                 tools=registry.catalog() if registry is not None else (),
             )
             if builder.params.model != run.model:
-                await self._retire(
+                await self.retire_run(
                     principal,
                     run,
                     RunOutcome.FAILED,
@@ -1505,7 +1552,7 @@ class RunAssembler:
                     await self._tool_calls.list_by_run(principal, run_id),
                     registry,
                 )
-                tools = await self._runner_tools(
+                tools = await self.run_tools(
                     principal,
                     run.thread_id,
                     run_id,
@@ -1567,8 +1614,8 @@ class RunAssembler:
                             "error_type": type(exc).__name__,
                         },
                     )
-                    await self._close_out(recorder, lease)
-                    await self._retire(
+                    await self.close_out(recorder, lease)
+                    await self.retire_run(
                         principal,
                         run,
                         RunOutcome.FAILED,
@@ -1583,8 +1630,8 @@ class RunAssembler:
                 # task is a lie a later reader trusts, so it is retired, the borrowed
                 # pieces are returned, and the exception keeps travelling — it is the
                 # evidence, and the next boot's sweep is only the backstop.
-                await self._close_out(recorder, lease)
-                await self._retire(
+                await self.close_out(recorder, lease)
+                await self.retire_run(
                     principal,
                     run,
                     RunOutcome.FAILED,
@@ -1592,7 +1639,7 @@ class RunAssembler:
                     why="resume failed",
                 )
                 raise
-            self._release_with_run(handle, lease, recorder)
+            self.release_with_run(handle, lease, recorder)
             return ResumedRun(
                 run_id,
                 run.thread_id,
@@ -1605,7 +1652,45 @@ class RunAssembler:
 
     # —— pieces ——
 
-    async def _runner_tools(
+    def subagent_channel(
+        self,
+        principal: Principal,
+        thread_id: str,
+        run_id: str,
+        snapshot: ConfigSnapshot,
+        registry: ToolRegistry,
+    ) -> SubagentSpawner:
+        """The ``task`` channel of one run (T10.2), built beside its dispatcher.
+
+        Here rather than at :meth:`submit`, because the channel needs the two facts that only
+        exist once a run is being wired — its own registry (a child's is *narrowed*, so the
+        channel must hold that one for its own children) and its resolved mode — and because
+        the same reason makes it unconditional: a run whose snapshot defines no subagent gets a
+        channel that refuses by name, which is the answer the model should read, not a tool
+        that quietly disappears from a catalog the generation already enabled.
+
+        The object is per run and holds no state beyond the children-in-flight count, so
+        nothing here needs a lock, a registry, or a cleanup step: when the run's task ends, its
+        counter becomes unreachable and dies with it.
+        """
+        return SubagentSpawner(
+            assembler=self,
+            runner=self._runner,
+            hub=self._hub,
+            runs=self._runs,
+            threads=self._threads,
+            messages=self._messages,
+            usage=self._usage,
+            clients=self._clients,
+            principal=principal,
+            thread_id=thread_id,
+            run_id=run_id,
+            snapshot=snapshot,
+            registry=registry,
+            clock=self._clock,
+        )
+
+    async def run_tools(
         self,
         principal: Principal,
         thread_id: str,
@@ -1614,8 +1699,28 @@ class RunAssembler:
         registry: ToolRegistry | None,
         mode: PermissionMode,
         resumed_calls: Mapping[str, int] | None = None,
+        *,
+        subagent: bool = False,
     ) -> ToolDispatcher | None:
         """This run's tool runner, or ``None`` when the build has no tool wiring.
+
+        ``subagent`` (T10.2) is the one thing a child's dispatcher does *not* get: the three
+        HITL channels stay unwired, so a child's ``ask`` is the dispatcher's terminal refusal
+        rather than a wait. It is a flag on the shared recipe rather than a second recipe
+        because everything else must stay identical — same gate construction from the run's
+        snapshot and mode, same workspace, same ``tool_call`` rows, same registry policy — and
+        the two failure modes of duplicating that are exactly the ones this file exists to
+        prevent (a call nobody can account for, and a gate that disagrees with the prompt).
+        The delegation channel itself is *not* dropped: a definition that asked for ``task``
+        gets its own spawner, and that is what ``MAX_SPAWN_DEPTH`` bounds.
+
+        **Public by design since T10.2**: it is the single recipe for "what a run's dispatcher
+        is" (registry, workspace, permission gate, channels), and a child run assembled by
+        :mod:`app.agent.spawn` must be wired by the same code as a user's run — two recipes
+        would drift on exactly the fields that decide whether a call is audited. That is also
+        why the spawn channel is built *here* rather than passed in: whichever run is being
+        wired gets its own, so nesting is this recipe applied one level down rather than a
+        second path that could forget a piece.
 
         Built per run and holding the run's snapshot: a ``SIGHUP`` between now and the
         first tool call changes nothing the model was already told, which is the whole
@@ -1672,10 +1777,64 @@ class RunAssembler:
             sandbox=self._sandbox,
             clock=self._clock,
             gate=gate,
-            approvals=self._approvals,
-            questions=self._questions,
-            plans=self._plans,
+            # T10.2: a child gets none of these. Surfacing a subagent's approval to the same
+            # user is the next milestone's row (``forward.py``), and until then a parked child
+            # would hold its parent's ``task`` call on a question no client has been shown —
+            # the dangling-wait state invariant #4 forbids. Fail closed instead, in words.
+            approvals=None if subagent else self._approvals,
+            questions=None if subagent else self._questions,
+            plans=None if subagent else self._plans,
+            # T10.2: whichever run is wired here gets its own delegation channel, holding
+            # *this* run's registry so a child's child inherits the narrowed surface rather
+            # than climbing back to what its parent was refused.
+            subagents=self.subagent_channel(
+                principal, thread_id, run_id, snapshot, registry
+            ),
             resumed_calls=resumed_calls,
+        )
+
+    def child_context(
+        self,
+        snapshot: ConfigSnapshot,
+        thread: Thread,
+        *,
+        model: str,
+        permission_mode: str,
+        persona: str,
+        tools: Sequence[Any] = (),
+    ) -> ContextBuilder:
+        """One subagent's builder (T10.2) — the same resolution, different authorities.
+
+        Beside :meth:`_context` rather than a parameterisation of it, because the two answer
+        the question *"what was this run promised?"* with different sources and collapsing them
+        would hide which one moved: a user's run takes its model, scalars and mode from the
+        **thread row**, while a child takes them from its **definition**
+        (:func:`app.subagents.index.resolve_agent`) and its persona from that file's body
+        instead of the code constant. What is *shared* is everything that must not be
+        reinvented per entry point — the skill index projection, the thread's live-mode clamp
+        (so a conversation switched into ``plan`` cannot be written through by a subagent), the
+        snapshot's scalars, and the one ``ContextError`` → ``InvalidRequestError`` translation
+        in :func:`build_context`.
+
+        ``temperature`` is not a parameter: §5 gives a definition no temperature, so the
+        generation's value is the child's value, and inventing a per-agent knob would be
+        asking for a config field nothing writes.
+        """
+        return build_context(
+            snapshot,
+            model=model,
+            temperature=None,
+            permission_mode=self._birth_mode(snapshot, thread, permission_mode),
+            tools=tools,
+            skills=skill_briefs(snapshot),
+            # The same index the parent sees, not an empty one: a definition that *did* ask for
+            # ``task`` gets a catalog that carries it, and then it needs names to call — the
+            # section's own gate (``app.agent.context._agents_text``) drops it for every child
+            # whose narrowed catalog does not, which is the ordinary case and leaves a note.
+            agents=agent_briefs(snapshot),
+            persona=persona,
+            clock=self._clock,
+            mode_source=self._mode_source(snapshot, thread),
         )
 
     def _context(
@@ -1703,6 +1862,30 @@ class RunAssembler:
         an override that this snapshot stopped offering is invisible here *and* to the gate —
         one refusal, two readers, no way for the prompt to describe a mode nothing enforces.
         """
+        return build_context(
+            snapshot,
+            model=thread.model,
+            temperature=thread.temperature,
+            permission_mode=self._birth_mode(snapshot, thread, thread.permission_mode),
+            tools=tools,
+            skills=skill_briefs(snapshot),
+            agents=agent_briefs(snapshot),
+            clock=self._clock,
+            mode_source=self._mode_source(snapshot, thread),
+        )
+
+    def _birth_mode(
+        self, snapshot: ConfigSnapshot, thread: Thread, fallback: str
+    ) -> str:
+        """The mode a run starts under: the thread's live override, else ``fallback``.
+
+        One method because there are now two callers with different fallbacks — a user's run
+        takes the thread row, a subagent takes what
+        :func:`app.subagents.index.resolve_agent` inherited — and the *override* rule must not
+        be written twice: it is the same clamp the gate and the prompt read per turn
+        (:func:`app.permissions.thread_modes.enforceable_mode`), and a version drift between
+        the two callers would give a child a birth mode nothing enforces.
+        """
         override = enforceable_mode(
             self._thread_modes,
             snapshot=snapshot,
@@ -1712,18 +1895,7 @@ class RunAssembler:
             user_id=str(thread.user_id),
             thread_id=thread.id,
         )
-        return build_context(
-            snapshot,
-            model=thread.model,
-            temperature=thread.temperature,
-            permission_mode=(
-                thread.permission_mode if override is None else override.value
-            ),
-            tools=tools,
-            skills=skill_briefs(snapshot),
-            clock=self._clock,
-            mode_source=self._mode_source(snapshot, thread),
-        )
+        return fallback if override is None else override.value
 
     def _mode_source(
         self, snapshot: ConfigSnapshot, thread: Thread
@@ -1756,7 +1928,17 @@ class RunAssembler:
         after_seq = 0
         for _ in range(MAX_HISTORY_PAGES):
             page = await self._messages.list(
-                principal, thread_id, after_seq=after_seq, limit=HISTORY_PAGE
+                principal,
+                thread_id,
+                after_seq=after_seq,
+                limit=HISTORY_PAGE,
+                # T10.2: a subagent's turns are the thread's record but not the thread's
+                # conversation. What the model is *told* is the history of runs the user
+                # started; what ``GET /threads/{id}/messages`` returns stays whole, because a
+                # row that exists and cannot be read is a fact the trace lost. The rule lives
+                # here, on the one read every entry point shares (``submit``, ``resume``), so
+                # there is no caller left to remember it.
+                root_runs_only=True,
             )
             if not page:
                 return rows
@@ -1773,7 +1955,7 @@ class RunAssembler:
             },
         )
 
-    async def _retire(
+    async def retire_run(
         self,
         principal: Principal,
         run: Run,
@@ -1834,7 +2016,7 @@ class RunAssembler:
                 extra={"error_type": type(exc).__name__},
             )
 
-    async def _close_out(self, recorder: Any, lease: ClientLease) -> None:
+    async def close_out(self, recorder: Any, lease: ClientLease) -> None:
         """Release the lease and drain the recorder (T5.1's abandoned-run path)."""
         lease.release()
         try:
@@ -1846,7 +2028,7 @@ class RunAssembler:
                 extra={"error_type": type(exc).__name__},
             )
 
-    def _release_with_run(
+    def release_with_run(
         self, handle: RunHandle, lease: ClientLease, recorder: Any
     ) -> None:
         """Release the client and the recorder when the run's task ends.
@@ -1908,6 +2090,9 @@ __all__ = [
     "ProviderClients",
     "ResumedRun",
     "RunAssembler",
+    "SteeredRun",
     "SubmittedRun",
+    "agent_briefs",
     "build_context",
+    "skill_briefs",
 ]

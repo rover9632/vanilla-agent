@@ -67,6 +67,11 @@ SHAPES: tuple[tuple[str, str, bool, bool, str | None], ...] = (
     # ``read_only`` is what makes it legal from inside plan mode too (planning with a
     # skill's procedure in view is the point of planning).
     ("skill_load", "read", True, False, "pdf-notes"),
+    # T10.2: delegating is a side effect — it spends money, and the child may write with
+    # whatever its definition allows — so it is NOT read_only. That single choice is what makes
+    # ``task`` ask in default mode, and what keeps a plan-mode run from delegating its way out
+    # of the floor (``_PLAN_OK_KINDS`` excludes ``agent``, with that reason written on it).
+    ("task", "agent", False, False, "reader"),
 )
 
 ALLOW_POLICY = PermissionsPolicy(disallow_bypass=False)
@@ -129,6 +134,9 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         # that had to be approved to ask for approval is a deadlock.
         "enter_plan_mode": ("allow", "attribute-default"),
         "exit_plan_mode": ("allow", "attribute-default"),
+        # T10.2: a delegation is a side effect (money spent, and a child that may write), so
+        # the user is asked — one card per subagent, the same posture as any other ask.
+        "task": ("ask", "attribute-default"),
     },
     PermissionMode.PLAN: {
         "read_file": ("allow", "attribute-default"),
@@ -155,6 +163,12 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         # plan could never leave it.
         "enter_plan_mode": ("allow", "attribute-default"),
         "exit_plan_mode": ("allow", "attribute-default"),
+        # NOT in ``_PLAN_OK_KINDS``: a plan does not delegate. The answer is ``deny`` from the
+        # attribute table rather than from ``plan-floor`` — the floor is MODE_NOTES' list of
+        # side-effect kinds (write/exec/network), and ``agent`` is a fourth thing, refused
+        # because planning is the one activity a subagent cannot substitute for. The layer
+        # difference is the point of pinning ``(effect, layer)`` instead of effect alone.
+        "task": ("deny", "attribute-default"),
     },
     PermissionMode.ACCEPT_EDITS: {
         "read_file": ("allow", "attribute-default"),
@@ -168,6 +182,9 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "move_file": ("ask", "attribute-default"),  # destroyer still asks
         "bash": ("ask", "attribute-default"),
         "http_fetch": ("ask", "attribute-default"),
+        # Pre-approving *edits* says nothing about delegating: a child runs whatever its
+        # definition allows, so the call itself still asks (T10.2).
+        "task": ("ask", "attribute-default"),
         "ask_user": ("allow", "attribute-default"),
         "enter_plan_mode": ("allow", "attribute-default"),
         "exit_plan_mode": ("allow", "attribute-default"),
@@ -185,6 +202,7 @@ _EXPECTED: dict[PermissionMode, dict[str, tuple[str, str]]] = {
         "bash": ("allow", "bypass"),
         "http_fetch": ("allow", "bypass"),
         "ask_user": ("allow", "bypass"),
+        "task": ("allow", "bypass"),
         "enter_plan_mode": ("allow", "bypass"),
         "exit_plan_mode": ("allow", "bypass"),
     },

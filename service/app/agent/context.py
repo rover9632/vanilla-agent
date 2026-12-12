@@ -30,12 +30,15 @@ their authorities do not exist yet: ``ToolSpec`` → ``ModelTool`` projection
 is T6.1's, the snapshot ``SkillIndex``/``AgentIndex`` fields are T9.2/T10.1's
 (§4), and the main-agent persona has no §5 config file (a persona is product
 voice, not capability, so it is a code constant under review rather than an
-operator knob — :class:`ContextBuilder`'s ``persona`` argument is the hook
-T10.1 uses for ``config/agents/<name>.md`` bodies). Each seam is shaped to be
-filled without changing this module: pass a sequence, and the sections light
-up. A grep-test in the T4.3 suite pins that nothing here reaches for a
-``config/`` path or an ``app.tools`` import, so those milestones extend the
-call sites instead of quietly re-plumbing this one.
+operator knob — :class:`ContextBuilder`'s ``persona`` argument is the hook T10.2
+uses to give a subagent ``config/agents/<name>.md``'s body as its own system
+prompt, which is the one place that constant is allowed to be replaced). Each
+seam is shaped to be filled without changing this module: pass a sequence, and
+the sections light up — and each index section is gated on the tool that reads it
+being in *this* request's catalog, so a narrowed subagent never gets promised a
+capability it cannot call. A grep-test in the T4.3 suite pins that nothing here
+reaches for a ``config/`` path or an ``app.tools`` import, so those milestones
+extend the call sites instead of quietly re-plumbing this one.
 
 Token estimation is an estimate
 -------------------------------
@@ -61,7 +64,7 @@ Deliberate gaps (each is a decision, not an oversight)
   ``max_result_bytes``, T13.3's governance), because truncating at read time
   would silently rewrite history differently on every reload.
 * **No prompt-cache / prefix-stability engineering.** Sections are ordered
-  stable-first (persona → environment → permissions → tools → skills →
+  stable-first (persona → environment → permissions → tools → skills → agents →
   untrusted rules) so a future cache breakpoint is an ordering fact rather
   than a refactor, but nothing here optimizes for it (§1.2: no provider-specific
   tuning beyond ADR-001's three fields).
@@ -144,6 +147,8 @@ PERMISSION_MODE_NOT_ALLOWED: Final = "permission_mode_not_allowed"
 PERMISSION_MODE_UNKNOWN: Final = "permission_mode_unknown"
 #: A :class:`SkillBrief` without the fields the index section needs.
 INVALID_SKILL_BRIEF: Final = "invalid_skill_brief"
+#: An :class:`AgentBrief` without the fields the index section needs (T10.2).
+INVALID_AGENT_BRIEF: Final = "invalid_agent_brief"
 #: An :class:`EnvironmentInfo` that would print a meaningless path.
 INVALID_ENVIRONMENT: Final = "invalid_environment"
 
@@ -485,6 +490,36 @@ class SkillBrief:
             raise ContextError(
                 INVALID_SKILL_BRIEF,
                 f"skill {self.slug!r} needs a non-empty description",
+            )
+
+
+@dataclass(frozen=True)
+class AgentBrief:
+    """One subagent's index entry — the T10.2 disclosure payload.
+
+    The twin of :class:`SkillBrief`, with one field fewer on purpose. A skill needs
+    ``when_to_use`` because choosing between forty procedures is a judgement about the task;
+    a subagent's ``description`` already says what it is for, and §5's
+    ``agents/<name>.md`` frontmatter carries no second sentence about it. What is
+    deliberately **not** here: the body (that is the child's own system prompt, injected when
+    the child is born — a parent has no business reading it), and the definition's
+    ``tools``/``model``/budget. The model is not told what a delegation grants, because
+    describing the grant invites it to shop for one, and §8.5's rule is that the definition
+    plus the permission engine answer that question.
+    """
+
+    name: str
+    description: str
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ContextError(
+                INVALID_AGENT_BRIEF, "a subagent brief needs a non-empty name"
+            )
+        if not self.description.strip():
+            raise ContextError(
+                INVALID_AGENT_BRIEF,
+                f"subagent {self.name!r} needs a non-empty description",
             )
 
 
@@ -1031,6 +1066,7 @@ class ContextBuilder:
         *,
         tools: Sequence[ModelTool] = (),
         skills: Sequence[SkillBrief] = (),
+        agents: Sequence[AgentBrief] = (),
         persona: str | None = None,
         thread: ThreadParams = ThreadParams(),
         environment: EnvironmentInfo | None = None,
@@ -1047,6 +1083,7 @@ class ContextBuilder:
         self._tool_notes = tuple(tool_notes)
         self._persona = DEFAULT_PERSONA if persona is None else persona
         self._skills = tuple(skills)
+        self._agents = tuple(agents)
         # Rendered with the run's instant, not the turn's: re-assembling to follow a mode
         # switch must change the ``permissions`` section and NOTHING else, or a diff of two
         # requests from one run would show a clock tick alongside the switch and a test
@@ -1073,6 +1110,7 @@ class ContextBuilder:
             persona=self._persona,
             tools=self._tools,
             skills=self._skills,
+            agents=self._agents,
             snapshot=self._snapshot,
             notes=notes,
             now=self._assembled_at,
@@ -1368,6 +1406,7 @@ def _assemble(
     persona: str,
     tools: Sequence[ModelTool],
     skills: Sequence[SkillBrief],
+    agents: Sequence[AgentBrief],
     snapshot: ConfigSnapshot,
     notes: list[str],
     now: datetime,
@@ -1393,6 +1432,9 @@ def _assemble(
     skill_text = _skills_text(snapshot, skills, {tool.name for tool in tools}, notes)
     if skill_text:
         sections.append(ContextSection("skills", skill_text))
+    agent_text = _agents_text(snapshot, agents, {tool.name for tool in tools}, notes)
+    if agent_text:
+        sections.append(ContextSection("agents", agent_text))
     sections.append(ContextSection("untrusted_content", UNTRUSTED_RULES))
 
     whole = [section for section in sections if section.text.strip()]
@@ -1499,5 +1541,52 @@ def _skills_text(
     lines.append(
         "Never guess a skill's contents from its name, and do not load one you "
         "do not intend to follow."
+    )
+    return "\n".join(lines)
+
+
+def _agents_text(
+    snapshot: ConfigSnapshot,
+    agents: Sequence[AgentBrief],
+    catalog_names: set[str],
+    notes: list[str],
+) -> str:
+    """The subagent index (T10.2), and only the index.
+
+    Same gate as :func:`_skills_text` for the same reason, one milestone later: the section
+    exists to make ``task`` callable, so it is rendered when **this request's catalog carries
+    the name**, not when ``tools.yaml`` merely enables it. A run whose tool set was narrowed
+    without ``task`` (a subagent whose definition did not ask for it —
+    :meth:`app.agent.spawn.SubagentSpawner._narrow`) would otherwise be told to delegate to a
+    tool it does not have, and would discover that as a tool-not-found every turn.
+
+    The description is third-party-adjacent text: a plugin's ``agents/<name>.md`` contributes
+    to this index (T10.1), so each line goes through :func:`_data_line` — first line,
+    truncated, control tags neutralised — exactly as the skill index and the tool catalog
+    lines do. Nothing else about a definition is shown: the body is the child's prompt, and
+    its tool list is a fact for whoever reviews the file, not an invitation to shop for
+    capability (§8.5).
+    """
+    if not agents:
+        return ""
+    if "task" not in catalog_names:
+        notes.append(
+            "agents_index_dropped:task_disabled"
+            if not snapshot.tools.tools.task.enabled
+            else "agents_index_dropped:task_not_in_catalog"
+        )
+        return ""
+    lines = [
+        (
+            f"Subagents available ({len(agents)}), by name. Call task to delegate one "
+            "self-contained job to one of them; it shares your workspace, sees nothing "
+            "else, and answers once."
+        )
+    ]
+    for agent in agents:
+        lines.append(f"- {agent.name}: {_data_line(agent.description)}")
+    lines.append(
+        "Delegate work that is bulky to do inline and that you can judge from the "
+        "report alone; do not invent a subagent that is not listed."
     )
     return "\n".join(lines)

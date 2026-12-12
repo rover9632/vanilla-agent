@@ -121,6 +121,7 @@ from app.tools.base import (
 )
 from app.tools.builtin.ask import QuestionChannel
 from app.tools.builtin.plan import PlanChannel
+from app.tools.builtin.task import TaskChannel
 from app.tools.registry import ToolRegistry
 from app.workspace.paths import WorkspacePaths
 
@@ -133,6 +134,7 @@ __all__ = [
     "PermissionAsk",
     "PlanChannel",
     "QuestionChannel",
+    "TaskChannel",
     "ToolDispatcher",
     "ToolGate",
     "truncate_text",
@@ -434,6 +436,7 @@ class ToolDispatcher:
         approvals: ApprovalChannel | None = None,
         questions: QuestionChannel | None = None,
         plans: PlanChannel | None = None,
+        subagents: TaskChannel | None = None,
         resumed_calls: Mapping[str, int] | None = None,
         clock: Clock | None = None,
     ) -> None:
@@ -466,6 +469,13 @@ class ToolDispatcher:
         #: no channel means nothing can switch or approve a mode, and the tools say so
         #: instead of reporting a switch they did not make.
         self._plans = plans
+        #: T10.2's delegation channel, handed to ``task`` through ``ctx`` exactly as
+        #: ``questions`` and ``plans`` are — protocol, not implementation, because
+        #: :mod:`app.tools` may not import the assembly layer. ``None`` means this dispatcher
+        #: was built outside the assembly (a harness), and ``task`` answers with a readable
+        #: refusal rather than inventing a child run nobody supervises: an unsupervised run
+        #: row is the one failure :mod:`app.agent.runner` cannot walk back.
+        self._subagents = subagents
         #: ``call_id`` -> the ``tool_call`` row already registered for it, for the
         #: calls a **resumed** run re-dispatches (T8.2's cross-restart path). Their
         #: rows exist and are ``pending``; :meth:`_start_row` therefore adopts them
@@ -662,6 +672,7 @@ class ToolDispatcher:
             # resumed run has nothing to read its answer back from.
             questions=self._questions,
             plans=self._plans,
+            subagents=self._subagents,
             tool_call_id=registered.row_id,
         )
 

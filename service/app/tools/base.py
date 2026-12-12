@@ -260,6 +260,8 @@ ToolFailure = Literal[
     "gate_error",
     # —— 接缝缺失（handler 需要的运行期协作者没接上；T8.3 的 ask_user）——
     "hitl_unavailable",
+    # —— 派生预算（T10.2 的 ``task``：一次派生本身花得起多少）——
+    "subagent_budget",
     # —— 执行阶段（dispatcher 自己的账）——
     "timeout",
     "handler_error",
@@ -457,6 +459,14 @@ class ToolContext:
     #: ``None``-means-deployment-fact reading as ``questions``: a plan tool with no channel
     #: cannot switch anything, and says so instead of reporting a switch it did not make.
     plans: object | None = None
+    #: T10.2's spawn channel (``task``): the seam a run delegates through. Same
+    #: ``object`` posture as ``sandbox``/``questions``/``plans`` — the protocol is
+    #: declared by its consumer (:class:`app.tools.builtin.task.TaskChannel`) because
+    #: the implementation needs the run-assembly machinery, and this layer may not
+    #: name it. ``None`` means this dispatcher was built outside
+    #: :meth:`app.agent.assembly.RunAssembler.submit`'s wiring; ``task`` then answers
+    #: with a readable refusal instead of inventing a child run nobody supervises.
+    subagents: object | None = None
     #: ``tool_call.id`` of this call's row, or ``None`` before/outside registration.
     tool_call_id: int | None = None
 
@@ -669,10 +679,12 @@ class ToolSpec:
 
     ``self_bounded`` says the handler carries its own durable deadline, so
     :meth:`app.tools.dispatcher.ToolDispatcher._invoke` must not wrap it in
-    :func:`asyncio.timeout`. It exists for the HITL tools whose execution *is*
-    waiting for a person — T8.3's ``ask_user`` and T8.4's ``exit_plan_mode``
-    (which is the only one of the plan pair that waits; entering plan mode asks
-    nobody) — and the two clocks cannot both be right:
+    :func:`asyncio.timeout`. It exists for the tools whose execution *is* a wait whose length
+    the dispatcher cannot know — the HITL pair that waits for a person (T8.3's ``ask_user``,
+    T8.4's ``exit_plan_mode``, which is the only one of the plan pair that waits; entering
+    plan mode asks nobody) and T10.2's ``task``, whose wait is a subagent's whole run, bounded
+    by that definition's own ``timeout_s`` clamped by the parent's remaining budget
+    (:mod:`app.agent.spawn`). In both cases the two clocks cannot both be right:
 
     * a human answer takes minutes, and :data:`app.config.schema.TOOL_TIMEOUT_S_HARD_MAX`
       (3600) over ``tools.yaml``'s 60s default would have to be raised per tool
@@ -684,13 +696,23 @@ class ToolSpec:
       already heading to a terminal state). The tool row would then read ``failed``
       while the run row stays ``awaiting_input`` until the next boot sweep.
 
-    With the flag set, the interrupt row's own ``timeout_at`` is the only deadline,
-    expiry arrives through the wait's clean ``TimeoutError`` path, and the sole
-    ``CancelledError`` left is a real cancel (invariant #3). The cost is stated
-    rather than hidden: a self-bounded handler that wedges *outside* its wait is
-    bounded only by the run's cancel and the shutdown drain. That is why the flag is
-    a code-review decision (a spec literal, never a config knob) and why
+    With the flag set, the durable deadline is the only one — an interrupt row's own
+    ``timeout_at``, or a child run's configured budget — expiry arrives through the wait's
+    clean ``TimeoutError`` path, and the sole ``CancelledError`` left is a real cancel
+    (invariant #3). The cost is stated rather than hidden: a self-bounded handler that wedges
+    *outside* its wait is bounded only by the run's cancel and the shutdown drain. That is why
+    the flag is a code-review decision (a spec literal, never a config knob) and why
     ``tests/unit/test_tools_ask_user.py`` pins which names may carry it.
+
+    One consequence the two uses do not share, because it is worth stating where a reader of
+    the resume path will look for it: a self-bounded row that is ``running`` when the process
+    dies is re-dispatched on a resume
+    (:func:`app.agent.assembly._parked_wait`), which for the HITL tools means adopting an
+    answer a human already gave, and for ``task`` means starting a *second* child run. That
+    is the right answer rather than an accident — the first child is provably dead, reclaimed
+    by the boot sweep, and a call that never gets an answer poisons every later request for
+    the thread — but it does mean a delegation whose child wrote files before the restart can
+    have them written again.
     """
 
     name: str

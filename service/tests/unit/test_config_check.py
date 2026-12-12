@@ -42,7 +42,8 @@ BIG_RAM = 128 * 1024**3
 #: rule in ``app/config/schema.py`` being enforced from the other side.
 _UNIMPLEMENTED_NAMES = frozenset(
     {
-        "task",
+        # `task` left this set with T10.2's handler; the comment above the definition is the
+        # rule that makes the list and the roster agree.
         "todo_write",
     }
 )

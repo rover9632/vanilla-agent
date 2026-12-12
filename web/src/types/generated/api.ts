@@ -494,6 +494,7 @@ export interface ToolCallOutcomePayload {
         | "denied"
         | "gate_error"
         | "hitl_unavailable"
+        | "subagent_budget"
         | "timeout"
         | "handler_error"
         | "dispatcher_error"

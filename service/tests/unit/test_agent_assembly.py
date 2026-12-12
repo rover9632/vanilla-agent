@@ -804,10 +804,16 @@ async def test_two_concurrent_submits_cannot_both_start_a_run(
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
-        async def active_for(self, principal: Principal, thread_id: Any) -> Any:
+        async def active_for(
+            self, principal: Principal, thread_id: Any, *, root_only: bool = False
+        ) -> Any:
             calls.append(thread_id)
             await release.wait()
-            return await self._inner.active_for(principal, thread_id)
+            # Forwarded, not dropped: `submit` asks the all-runs question and must keep getting
+            # the real answer through the double's passthrough.
+            return await self._inner.active_for(
+                principal, thread_id, root_only=root_only
+            )
 
     runs = SlowGuard(h.runs)
     h.runs = runs

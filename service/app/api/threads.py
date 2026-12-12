@@ -318,7 +318,12 @@ def build_router(
         if thread is None:
             raise NotFoundError("thread not found")
         active = (
-            await runs.active_for(principal, thread.id) if with_active_run else None
+            # ``root_only`` (T10.2): "what is this thread doing right now" is a question about
+            # the user's run. A live subagent is a step inside it, and pointing the panel at the
+            # child's run id would bind its stream to a dialogue the user is not having.
+            await runs.active_for(principal, thread.id, root_only=True)
+            if with_active_run
+            else None
         )
         return ThreadDetail(
             **thread_view(thread).model_dump(),

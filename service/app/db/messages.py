@@ -226,20 +226,47 @@ class MessageRepo:
         *,
         after_seq: int = 0,
         limit: int = 200,
+        root_runs_only: bool = False,
     ) -> list[Message]:
         """History in ``seq`` order (forward-paged: pass the last seq as
         ``after_seq``; foreign/missing thread yields ``[]``). Parts are
-        fetched in one grouped query — a snapshot read (§6 ordering)."""
+        fetched in one grouped query — a snapshot read (§6 ordering).
+
+        ``root_runs_only`` (T10.2) drops the rows a **subagent's** run wrote, keeping everything
+        belonging to the thread or to a run the user started — including a row with no
+        ``run_id``, and one whose run row is gone, because neither is evidence of a delegation
+        and a reader that silently loses unattributable rows is a reader nobody can debug.
+
+        The filter lives in SQL rather than in the caller because the caller *pages*: filtering
+        after a page of 200 would make ``MAX_HISTORY_PAGES`` count rows the run never receives,
+        so a thread whose subagents filled half its rows would be refused as "too long" or
+        truncated at a page boundary. The predicate is a correlated ``NOT EXISTS`` on
+        ``run``'s primary key — one index probe per row — and the alternative (denormalising
+        "is this a subagent row" onto ``message``) would be a second copy of a fact the run row
+        already owns."""
         if limit < 1:
             raise ValueError(f"limit must be >= 1 (got {limit})")
         tid = as_entity_id(thread_id)
         user_id = principal.user_id
 
+        # ``message.run_id`` is nullable and ``ON DELETE SET NULL`` (§6), so a row whose run row
+        # was deleted arrives here as NULL and keeps its place: the predicate asks "is this row's
+        # run provably a child", and the answer to a row that can no longer say is "keep it" —
+        # losing turns silently is the worse failure. (The same reasoning is why a
+        # thread's rows are filtered by the run's parentage rather than by a status or role:
+        # the one fact that distinguishes a subagent's dialogue is the row that linked it.)
+        roots = (
+            " AND (m.run_id IS NULL OR NOT EXISTS (SELECT 1 FROM run r"
+            " WHERE r.id = m.run_id AND r.parent_run_id IS NOT NULL))"
+            if root_runs_only
+            else ""
+        )
+
         def op(conn) -> list[Message]:
             rows = conn.execute(
                 f"SELECT m.{_MESSAGE_COLUMNS.replace(', ', ', m.')} FROM message m"
                 " JOIN thread t ON t.id = m.thread_id"
-                " WHERE m.thread_id = ? AND t.user_id = ? AND m.seq > ?"
+                f" WHERE m.thread_id = ? AND t.user_id = ? AND m.seq > ?{roots}"
                 " ORDER BY m.seq LIMIT ?",
                 (tid, user_id, after_seq, limit),
             ).fetchall()

@@ -371,13 +371,14 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
     client = provider.client
     assert len(client.requests) == 2, [r.summary() for r in client.requests]
     # Turn one had to be *told* the tool exists — the catalog projection T6.8 wired in.
-    # The negative half is `task`, not a write tool: which names are offered is the
-    # `enabled` bit, and the only builtins the shipped config still switches off are the
-    # ones with no handler behind them (`task`, `todo_write` — see `EXPECTED_DISABLED` in
-    # test_shipped_config.py). Offering one would promise the model a call that cannot run.
+    # The negative half is `todo_write`, not a write tool: which names are offered is the
+    # `enabled` bit, and the only builtin the shipped config still switches off is the one with
+    # no handler behind it (`EXPECTED_DISABLED` in test_shipped_config.py — `task` was the other
+    # until T10.2 gave it one). Offering that name would promise the model a call that cannot
+    # run, which is also why the prompt's agents section keys off the same catalog.
     names = [tool.name for tool in client.requests[0].tools]
-    assert "read_file" in names and "task" not in names, (
-        "the shipped config disables task, so it must not be offered"
+    assert "read_file" in names and "todo_write" not in names, (
+        "the shipped config disables todo_write, so it must not be offered"
     )
     second = client.requests[1]
     tool_messages = [m for m in second.messages if m.role == "tool"]

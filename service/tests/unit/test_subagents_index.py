@@ -356,14 +356,28 @@ def _names(path: Path) -> tuple[set[str], set[str]]:
 
 @pytest.mark.parametrize("package", ["api", "agent"])
 def test_runtime_layers_do_not_parse_agent_files_themselves(package: str) -> None:
-    """``app/api`` and ``app/agent`` may only read ``snapshot.agents``.
+    """``app/api`` and ``app/agent`` may only read ``snapshot.agents`` — and may
+    *resolve* what they find there.
 
-    The twin of T9.2's skill guard: "one scan per assembly" is only a fact while
-    nothing on the request path opens a file. T10.1 removed the last exception —
-    ``app.api.capabilities`` imported ``app.config.check.scan_agents``, which walked
-    ``config/agents/`` per request — so the ban is unconditional from here.
+    The twin of T9.2's skill guard, narrowed once in T10.2 and for a stated reason. What
+    stays banned is :mod:`app.subagents.defs`: the file-and-tree layer, the only place that
+    opens ``config/agents/<name>.md``. "One scan per assembly" is a fact only while nothing on
+    the request path reads a file, and T10.1 removed the last offender
+    (``app.api.capabilities`` calling ``check.scan_agents`` per request).
+
+    What is now allowed is :mod:`app.subagents.index` — ``resolve_agent``, a pure function of
+    ``(entry, snapshot)`` that touches no path. T10.1 wrote that function as the single author
+    of "what budget did this child get" precisely so its spawn path and a ``dump`` row could not
+    disagree, and banning the import from ``app/agent`` would have left only two ways to obey:
+    re-implement the inheritance in the spawn path (the second author, which is what the guard
+    family exists to forbid) or never honour a definition at all. The distinction the guard now
+    draws is therefore the one the package already draws — **parsing** belongs to the config
+    layer, **resolution** may be read by whoever holds a snapshot.
+
+    :func:`app.agent.spawn` is the importer, and the case below pins that it imports the index
+    and never the file layer, so the narrowing cannot quietly widen.
     """
-    banned = ("app.subagents.defs", "app.subagents.index")
+    banned = ("app.subagents.defs",)
     offenders = []
     for path in sorted((SERVICE_DIR / "app" / package).rglob("*.py")):
         hits = sorted(name for name in _imported(path) if name.startswith(banned))
@@ -401,3 +415,23 @@ def test_the_guard_is_not_vacuous() -> None:
     files = sorted((SERVICE_DIR / "app" / "permissions").rglob("*.py"))
     assert len(files) >= 4
     assert (SERVICE_DIR / "app" / "subagents" / "index.py").is_file()
+
+
+def test_the_spawn_path_reads_the_index_and_not_the_files() -> None:
+    """The narrowing the guard above depends on, pinned from the other side (T10.2).
+
+    Both halves matter, and only this case says the second one out loud: ``app/agent`` may
+    import ``app.subagents.index`` — that is what lets
+    :func:`app.subagents.index.resolve_agent` stay the one author of a definition's
+    inheritance — and it may not import ``app.subagents.defs``, so the *file* layer stays
+    unreachable from a live run. A future edit that swapped the import for a
+    ``Path.read_text`` of the same file would satisfy neither this test nor the intent, and
+    one that dropped the index import entirely would silently re-implement ``resolve_agent``.
+    """
+    source = (SERVICE_DIR / "app" / "agent" / "spawn.py").read_text(encoding="utf-8")
+    imported = _imported(SERVICE_DIR / "app" / "agent" / "spawn.py")
+    assert "app.subagents.index" in imported
+    assert not {n for n in imported if n.startswith("app.subagents.defs")}
+    # And the two calls that constitute "reads the snapshot, does not open a file".
+    assert "resolve_agent" in source
+    assert "snapshot.agents.get" in source

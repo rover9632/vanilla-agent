@@ -680,7 +680,7 @@ async def test_a_plugin_skill_is_judged_by_the_same_rule(tmp_path: Path) -> None
     vendor = repo / "config" / "plugins" / "pdf"
     (vendor / "skills" / "pdf-notes").mkdir(parents=True)
     (vendor / "skills" / "pdf-notes" / "SKILL.md").write_text(
-        "---\nname: pdf-notes\ndescription: d\nallowed_tools: [task]\n---\n\nbody\n",
+        "---\nname: pdf-notes\ndescription: d\nallowed_tools: [todo_write]\n---\n\nbody\n",
         encoding="utf-8",
     )
     write_skill(repo, "mine", "allowed_tools: [read_file]")
@@ -691,7 +691,7 @@ async def test_a_plugin_skill_is_judged_by_the_same_rule(tmp_path: Path) -> None
     assert len(errors) == 1  # the operator's own skill is fine and says nothing
     (hit,) = errors
     assert hit.source == "config/plugins/pdf/skills/pdf-notes/SKILL.md"
-    # `task` is enabled: false in the default catalog (no handler in this build), so
+    # `todo_write` is enabled: false in the default catalog (no handler in this build), so
     # the same message that covers a roster-off tool covers a never-on one.
     assert "config/tools.yaml disables" in hit.message
 
@@ -1268,7 +1268,7 @@ async def test_a_plugin_agent_is_judged_by_the_same_rule(tmp_path: Path) -> None
     vendor = repo / "config" / "plugins" / "pdf"
     (vendor / "agents").mkdir(parents=True)
     (vendor / "agents" / "pdf-reader.md").write_text(
-        "---\nname: pdf-reader\ndescription: d\ntools: [task]\n---\n\nbody\n",
+        "---\nname: pdf-reader\ndescription: d\ntools: [todo_write]\n---\n\nbody\n",
         encoding="utf-8",
     )
     write_agent(repo, "mine", "exclude_tools: [bash]")

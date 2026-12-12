@@ -31,6 +31,7 @@ from app.tools.builtin.plan import PLAN_TOOL_SPECS
 from app.tools.builtin.search import SEARCH_TOOL_SPECS
 from app.tools.builtin.shell import SHELL_TOOL_SPECS
 from app.tools.builtin.skill import SKILL_TOOL_SPECS
+from app.tools.builtin.task import TASK_TOOL_SPECS
 
 __all__ = [
     "ASK_TOOL_SPECS",
@@ -41,6 +42,7 @@ __all__ = [
     "SEARCH_TOOL_SPECS",
     "SHELL_TOOL_SPECS",
     "SKILL_TOOL_SPECS",
+    "TASK_TOOL_SPECS",
 ]
 
 #: Every builtin tool this build can serve, for the assembly that builds a registry
@@ -59,6 +61,8 @@ __all__ = [
 #: clock rather than the run's (T8.3). ``plan`` reaches the same person for a different
 #: effect: not an answer into this call's history, but a change to which rules the *next*
 #: calls are judged by — a permission-mode switch, offered as a choice they make (T8.4).
+#: ``task`` reaches neither a person nor a file: it reaches *another run*, through the
+#: spawn channel on ``ctx.subagents``, and its answer is that run's final text (§9 T10.2).
 BUILTIN_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     *FS_TOOL_SPECS,
     *SEARCH_TOOL_SPECS,
@@ -67,4 +71,5 @@ BUILTIN_TOOL_SPECS: Final[tuple[ToolSpec, ...]] = (
     *ASK_TOOL_SPECS,
     *PLAN_TOOL_SPECS,
     *SKILL_TOOL_SPECS,
+    *TASK_TOOL_SPECS,
 )

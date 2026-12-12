@@ -40,7 +40,7 @@
 | 启用某个内置工具（如 `write_file`） | `tools.yaml` 置 `enabled: true`；通常还要在 `permissions.yaml` 配它的审批规则。注意 `enabled` 只是授权——**该工具的实现未落地时它不会出现在模型可见的 catalog 里**（十个内置工具的实现与 loop 接线已在 T6.5–T6.8 落地；`config-check` 与装配两侧的 finding 同源），只会得到一条"enabled 但未实现"的 warning | T6.1（注册表 + 钳制 + namespace 冲突）、T6.5–T6.8（实现与接线）、T7.x（引擎） |
 | 一条新权限规则 | 只在 `permissions.yaml` 加——运行时永远写不了这里，**产品也不提供改权限的用户面**（用户只有 once/session/拒绝，没有永久档，也没有“照着改一下”这类指向）。运维要查“哪条规则拦了哪次调用”，读 `tool_call` 行的 `rule_source`（`file:line`）/`permission_effect`/`grant_scope` 三列或诊断 CLI——**这个出处指针不给用户看**（§13-D6、T7.6）。反过来 `note` 是对外文案：会被回灌进模型并显示在审批卡上，内部信息（主机名、事故号）请写 YAML 注释而不是 note。 | T7.1 grammar、T7.3 溯源、T7.4 grant、T7.6 受众 |
 | 一个新技能 | 新建 `skills/<slug>/SKILL.md`（可选同目录的 `references/…`），改完 `make config-check` 再 `kill -HUP <pid>` 才生效。**目录名 = slug = frontmatter 的 `name`**；正文 ≤16 KiB（超了拆成附属文件）、整文件读界 64 KiB、一个 slug 只能有一份文档；`allowed_tools`/`model` 的成员资格**在装配期校验**（T9.4）：越界 = boot 拒启动、reload 保留旧快照（与坏 YAML 同一扇门；插件贡献的技能同判，出口是 `plugins.yaml` 的 `enabled`），而被**不带 principal** 的 deny 规则整工具拦下只报 warning（服务照起）。**`allowed_tools` 是声明不是授权**：运行时能不能用某个工具只由 `permissions.yaml` 的规则与模式决定，权限引擎看不见技能。自检：`make config-check` 的摘要报 `N skill(s)`，`python -m app.config dump` 每条带出处（`operator` / `plugin:<name>`）与 `content_sha256`。**怎么写、评审清单、常见错**（含「附属文件能被读、不能在容器里执行」）一律见 `docs/skills.md` | T9.1（语法/身份/界/冲突）、T9.2（进快照）、T9.3（`skill_load`）、T9.4（引用完整性）、T9.5（`docs/skills.md`） |
-| 一个新子代理 | 新建 `agents/<name>.md`（文件名 = frontmatter 的 `name`，正文非空且 ≤8 KiB——正文是子 run 每一轮都要付的系统 prompt，不是只付一次的技能正文）。**装配期校验**（T10.1，与技能同一扇门）：`tools` 引用的工具必须在本代际启用、`exclude_tools` 至少要名字存在（两者严格度不同是有意的：白名单是声明、黑名单是护栏），`model` ∈ `provider.allowed_models`，`permission_mode` ∈ `settings.permissions.allowed_modes` 且不被 `policy.disallow_bypass` 拦下，`max_turns`/`timeout_s` ≤ `settings.limits`（子 run 就是一个 run，没有例外档）。越界 = boot 拒启动、reload 保留旧快照；省略的字段继承本代际的值。自检：`make config-check` 摘要报 `N agent(s)`，`python -m app.config dump` 每条带 `origin` 与 `content_sha256` | T10.1（进快照 + 引用完整性）、T10.2（`task` 派生子 run）、T10.3（事件转发与会话 mode 关系） |
+| 一个新子代理 | 新建 `agents/<name>.md`（文件名 = frontmatter 的 `name`，正文非空且 ≤8 KiB——正文是子 run 每一轮都要付的系统 prompt，不是只付一次的技能正文）。**装配期校验**（T10.1，与技能同一扇门）：`tools` 引用的工具必须在本代际启用、`exclude_tools` 至少要名字存在（两者严格度不同是有意的：白名单是声明、黑名单是护栏），`model` ∈ `provider.allowed_models`，`permission_mode` ∈ `settings.permissions.allowed_modes` 且不被 `policy.disallow_bypass` 拦下，`max_turns`/`timeout_s` ≤ `settings.limits`（子 run 就是一个 run，没有例外档）。越界 = boot 拒启动、reload 保留旧快照；省略的字段继承本代际的值。自检：`make config-check` 摘要报 `N agent(s)`，`python -m app.config dump` 每条带 `origin` 与 `content_sha256` | T10.1（进快照 + 引用完整性）、T10.2 已落地（`task` 派生子 run：正文即子的 system prompt、`tools` 省略=继承父面并去掉 `task`、`max_turns`/`timeout_s` 就是子的预算；深度与并发上限是代码常量，`app/agent/spawn.py` 的 `MAX_SPAWN_DEPTH`=2 / `MAX_CHILDREN_PER_RUN`=4）、T10.3（事件转发与会话 mode 关系） |
 | 一个 MCP server | `mcp.yaml` 加条目；secret 用 `${env:}`；名字会进 `mcp__<server>__<tool>` 命名空间，不得与现有冲突 | T11.1–T11.5 |
 | 一个 hook | `hooks.yaml` 加条目；command target 必须是本目录内、非 world-writable 的脚本（§8.7）；python callable 仅 trusted 插件 | T12.1–T12.3、T1.7 |
 | 一个插件 | 放入 `plugins/<name>/`，在 `plugins.yaml` 声明 enabled/trusted；资源同名冲突跨源报 error（T1.4） | T12.4–T12.6 |
@@ -91,7 +91,7 @@ principal := 精确串 | "前缀*" | "*后缀"     # 至多一个 *，且只能�
 | mode | 无规则命中时 | 与规则的关系 |
 |---|---|---|
 | `default` | `read_only` → allow；其余 → ask | 规则照常合成 |
-| `plan` | 副作用 kind（`write`/`exec`/`network`）→ **无条件 deny**（地板）；只读 → allow；meta/interactive（`todo_write`/`ask_user` 这类不动 workspace 的）→ allow；`task`（agent）→ deny（plan 不委托，T10.3 接管 mode 继承后重估） | 地板压过 allow 规则——"强制"的字面义；deny/ask 规则对读工具仍生效 |
+| `plan` | 副作用 kind（`write`/`exec`/`network`）→ **无条件 deny**（地板）；只读 → allow；meta/interactive（`todo_write`/`ask_user` 这类不动 workspace 的）→ allow；`task`（agent）→ deny（**T10.2 起这条真的会触发**：plan 不委托——「做计划」正是不该外包给子代理的那件事；而子 run 读的是同一张会话 mode 表，所以切进 plan 之后派生也拿不到写权限） | 地板压过 allow 规则——"强制"的字面义；deny/ask 规则对读工具仍生效 |
 | `acceptEdits` | 编辑（`kind=write` 且非 destructive，即 `write_file`/`edit_file`）→ allow；删除/移动/bash/网络 → ask | operator 显式 ask 规则 > 模式预批（规则是更近的操作员意见） |
 | `bypass` | allow（"allow without asking"） | **deny 规则仍硬**——deny 是操作员的"永不"，不是审批建议；ask 规则降级为 allow |
 
@@ -163,19 +163,21 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   `bypass` 被 `policy.disallow_bypass` 关死。界线在 `app/permissions/modes.py` 与工具自身的
   `read_only`/`destructive` 标记，不在本文件的 `enabled` 位上（把它关掉是运维动作，
   代价由 `test_shipped_config.py` 的评审集钉住：变更必须出现在有人读的 diff 里）；
-- 十四个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
-  `enter_plan_mode`/`exit_plan_mode` + T9.3 的 `skill_load`），模型可见的 catalog 由 `enabled`
-  位决定；剩下两个尚未实现的元工具（`task`/`todo_write`）在这里写着 `enabled: false`，且
-  **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
+- 十五个内置工具已接入 loop（T6.8 的十个 + T8.3 的 `ask_user` + T8.4 的
+  `enter_plan_mode`/`exit_plan_mode` + T9.3 的 `skill_load` + T10.2 的 `task`），模型可见的
+  catalog 由 `enabled` 位决定；剩下一个尚未实现的元工具（`todo_write`）在这里写着
+  `enabled: false`，且 **schema 缺省也是 disabled**（`app.config.schema._unimplemented_entry`）——
   带 `enabled: true` 会让 `config-check` 干净、`/capabilities` 承诺一个模型
   永远调不到的工具；实现落地的那个里程碑把对应行翻回来（T8.3 与 T8.4 都是这么做的，
   `test_config_schema.py` 钉住"默认关闭的名字 == 没有 handler 的名字"两侧一致）；
   **注意 plan 模式与这两个工具是一套东西**：`settings.yaml` 的 `allowed_modes` 含 `plan`
   而这里把工具关掉，等于给每个 plan 会话上一把只有重启才能开的锁；
-- `ask_user` 与 `exit_plan_mode` 是 **self-bounded** 工具（`app/tools/base.py` 的
-  `ToolSpec.self_bounded`）：它们的执行就是等人，截止由 `interrupt.timeout_at` 决定，
-  dispatcher 不给它们套 `tools.yaml` 的 `timeout_s`。在这里为它们写 `timeout_s` 不会界住
-  那次等待，registry 会为此报一条 warning——两个钟赛跑的坏处见 plan.md §9 T8.3/T8.4
+- `ask_user`、`exit_plan_mode` 与 `task` 是 **self-bounded** 工具（`app/tools/base.py` 的
+  `ToolSpec.self_bounded`）：前两个的执行就是等人，截止由 `interrupt.timeout_at` 决定；
+  `task` 的执行是**跑一条子 run**，截止 = `config/agents/<name>.md` 的 `timeout_s` 再对父 run 的
+  剩余墙钟取 min（`app/agent/spawn.py`），因为那个数在 `tools.yaml` 里表达不出来。三者都不套
+  `timeout_s`；在这里为它们写一个不会界住那次等待，registry 会报一条 warning——两个钟赛跑的
+  坏处见 plan.md §9 T8.3/T8.4
   （`enter_plan_mode` 不在此列：变严的方向不等人，它仍受普通执行预算约束）；
 - **权限引擎已接线（T7.3）且审批通道已开（T8.2）**：每条 run 的 dispatcher 带一个由本
   快照 + 线程模式构造的 `PermissionEngine`，`config/permissions.yaml` 的规则**真的在拦**
