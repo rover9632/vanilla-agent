@@ -35,6 +35,7 @@ from openai.types.chat import ChatCompletionChunk
 from pydantic import SecretStr
 
 from app.agent.model import (
+    ModelImagePart,
     ModelMessage,
     ModelRequest,
     ModelShapeError,
@@ -906,6 +907,62 @@ def test_message_projection_is_the_replay_contract() -> None:
         ],
     }
     assert messages[3] == {"role": "tool", "tool_call_id": "c1", "content": "3 matches"}
+
+
+def test_image_turns_take_the_list_shape_and_text_turns_stay_strings() -> None:
+    """T14.6's wire rule, both halves in one projection: a user turn WITH
+    images sends the Chat Completions list-of-parts shape (data URLs, in
+    order), and every text-only turn keeps the M4-pinned string shape —
+    the array form exists only when an image is present."""
+    png = ModelImagePart(data_base64="aGVsbG8=", media_type="image/png")
+    jpeg = ModelImagePart(data_base64="d29ybGQ=", media_type="image/jpeg")
+    messages = to_chat_messages(
+        req(
+            ModelMessage.user("compare these", [png, jpeg]),
+            ModelMessage.user("plain"),
+        )
+    )
+    assert messages[0] == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "compare these"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+            },
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/jpeg;base64,d29ybGQ="},
+            },
+        ],
+    }
+    assert messages[1] == {"role": "user", "content": "plain"}
+
+
+def test_an_image_only_turn_omits_the_empty_text_part() -> None:
+    """Some compatible gateways reject a zero-length text part; a turn whose
+    content is images alone needs no text entry at all."""
+    png = ModelImagePart(data_base64="aGVsbG8=", media_type="image/png")
+    messages = to_chat_messages(req(ModelMessage.user("", [png])))
+    assert messages[0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+    ]
+
+
+async def test_an_image_request_reaches_the_wire() -> None:
+    """End-to-end through the real SDK request path (the recorded-fixture
+    harness): what ``to_chat_messages`` decided is what ``create()`` sends."""
+    upstream = Upstream(recorded("prose_with_usage.jsonl"))
+    request = req(
+        ModelMessage.user("what is this", [ModelImagePart("aGVsbG8=", "image/png")])
+    )
+
+    await collect(upstream.client(), request)
+
+    assert upstream.requests[0]["messages"][-1]["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+    }
 
 
 async def test_tool_results_reach_the_wire_by_id() -> None:

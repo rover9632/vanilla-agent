@@ -28,6 +28,7 @@ import pytest
 from app.agent.model import (
     ModelClient,
     ModelEvent,
+    ModelImagePart,
     ModelMessage,
     ModelRequest,
     ModelRole,
@@ -598,6 +599,31 @@ def test_message_shapes() -> None:
         ModelMessage(ModelRole.ASSISTANT, content="x", tool_call_id="c1")
     with pytest.raises(ModelShapeError, match="system message cannot carry"):
         ModelMessage(ModelRole.SYSTEM, content="s", tool_call_id="c1")
+
+
+def test_image_part_shape_and_role_rules() -> None:
+    """T14.6: the narrow half of the multimodal gap. A part is base64 bytes +
+    the sniffed ``image/*`` label, both shape-checked where the value lives
+    (the transport embeds them in a data URL verbatim); and images ride USER
+    turns only — an assistant cannot produce bytes it did not produce, and a
+    tool result arrives as text."""
+    png = ModelImagePart(data_base64="aGVsbG8=", media_type="image/png")
+    assert ModelMessage.user("look", [png]).image_parts == (png,)
+    assert ModelMessage.user("plain").image_parts == ()
+
+    for bad_b64 in ("", "not base64!", "aGVsbG8===", "ab\ncd", "aGVsbG8=\n"):
+        with pytest.raises(ModelShapeError, match="base64"):
+            ModelImagePart(bad_b64, "image/png")
+    for bad_type in ("png", "text/plain", "image/", 'image/png;quote="', "IMAGE/PNG"):
+        with pytest.raises(ModelShapeError, match="image/"):
+            ModelImagePart("aGVsbG8=", bad_type)
+
+    with pytest.raises(ModelShapeError, match="cannot carry image parts"):
+        ModelMessage(ModelRole.SYSTEM, content="s", image_parts=(png,))
+    with pytest.raises(ModelShapeError, match="cannot carry image parts"):
+        ModelMessage(ModelRole.ASSISTANT, content="x", image_parts=(png,))
+    with pytest.raises(ModelShapeError, match="cannot carry image parts"):
+        ModelMessage(ModelRole.TOOL, content="o", tool_call_id="c1", image_parts=(png,))
 
 
 def test_model_tool_is_the_provider_projection() -> None:

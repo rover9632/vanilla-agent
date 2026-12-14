@@ -239,20 +239,59 @@ class ModelToolCall:
             raise ModelShapeError(f"tool call {self.id!r}: name must be non-empty")
 
 
+#: A bare base64 payload: the alphabet, with at most the two `=` of padding.
+#: Checked here because :mod:`app.agent.openai_client` embeds this string in
+#: a ``data:`` URL — the shape guarantee belongs next to the value, not in
+#: the transport that string-interpolates it.
+_BASE64_RE: Final = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+#: ``image/<subtype>`` with a plain subtype — no parameters (``;``-shapes), no
+#: emptiness. The transport writes it into the URL verbatim, so a media type
+#: containing a quote, a space or a slash-suffix would forge URL structure.
+_IMAGE_TYPE_RE: Final = re.compile(r"image/[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+@dataclass(frozen=True)
+class ModelImagePart:
+    """One raster image a user turn shows the model (T14.6/ADR-016).
+
+    The "no multimodal content" gap at the bottom of this file closes here,
+    **narrowly**: images ride user turns only, as base64 payloads + their
+    sniffed media type (T14.3's magic-bytes label is the only source that can
+    produce one). The transport renders a data URL; the estimate treats each
+    part as a fixed cost (:data:`app.agent.context.IMAGE_TOKEN_COST`) because
+    vision tokens follow provider tile math, never our character count — and
+    counting base64 as chars would make the estimate a function of an
+    encoding the model never sees.
+    """
+
+    data_base64: str
+    media_type: str
+
+    def __post_init__(self) -> None:
+        if not _BASE64_RE.fullmatch(self.data_base64):
+            raise ModelShapeError("image data_base64 is not a bare base64 payload")
+        if not _IMAGE_TYPE_RE.fullmatch(self.media_type):
+            raise ModelShapeError(
+                f"image media_type {self.media_type!r} is not image/<subtype>"
+            )
+
+
 @dataclass(frozen=True)
 class ModelMessage:
     """One message in the provider's view of the conversation.
 
-    Text-only by design (see "deliberate gaps" at the bottom of this file).
-    The four constructors are the shape-safe path; the direct one is kept
-    public because the DB read side (T4.3 rendering ``message_part`` rows)
-    needs to rebuild arbitrary roles from stored fields.
+    Text plus (user turns only) image parts — see :class:`ModelImagePart` and
+    the "deliberate gaps" note at the bottom of this file. The four
+    constructors are the shape-safe path; the direct one is kept public
+    because the DB read side (T4.3 rendering ``message_part`` rows) needs to
+    rebuild arbitrary roles from stored fields.
     """
 
     role: ModelRole
     content: str = ""
     tool_calls: tuple[ModelToolCall, ...] = ()
     tool_call_id: str | None = None
+    image_parts: tuple[ModelImagePart, ...] = ()
 
     # -- construction shorthands -------------------------------------------
 
@@ -261,8 +300,8 @@ class ModelMessage:
         return cls(ModelRole.SYSTEM, content=text)
 
     @classmethod
-    def user(cls, text: str) -> ModelMessage:
-        return cls(ModelRole.USER, content=text)
+    def user(cls, text: str, images: Sequence[ModelImagePart] = ()) -> ModelMessage:
+        return cls(ModelRole.USER, content=text, image_parts=tuple(images))
 
     @classmethod
     def assistant(
@@ -278,6 +317,13 @@ class ModelMessage:
     # -- invariants ---------------------------------------------------------
 
     def __post_init__(self) -> None:
+        if self.role is not ModelRole.USER and self.image_parts:
+            # Only a user turn can show an image: system text is ours, an
+            # assistant turn is what the model produced, and a tool result
+            # arrives as text (MCP image results normalize into text too,
+            # T11.3) — accepting images on any of them would teach the
+            # renderer to trust a second source for bytes.
+            raise ModelShapeError(f"{self.role} message cannot carry image parts")
         if self.role in (ModelRole.SYSTEM, ModelRole.USER):
             if self.tool_calls:
                 raise ModelShapeError(f"{self.role} message cannot carry tool_calls")
@@ -1089,12 +1135,15 @@ class ScriptedModelClient:
 #   provider-shaped parameter the loop should not branch on. When plan mode
 #   (T8.4) needs "no tools", it sends an empty ``tools`` tuple — expressible
 #   today.
-# * **No multimodal content.** ``ModelMessage.content`` is a string. v1's
-#   attachments (§7 ``POST /threads/{id}/messages``) are persisted as
-#   ``message_part`` rows and reach the model as text: ContextBuilder renders a
-#   path/label, and the agent reads the bytes with the file tools (ADR-006).
-#   Making ``content`` a sequence of parts is a deliberate breaking change for
-#   whichever milestone needs real image input, not a half-built option now.
+# * **Images on user turns only (T14.6/ADR-016).** ``ModelMessage.content``
+#   stays a string; :attr:`ModelMessage.image_parts` carries the raster half,
+#   and the classmethod's shape check refuses it on every other role. Attachments
+#   that do not qualify (non-images, over-cap, non-vision models) still reach the
+#   model as TEXT — ContextBuilder renders a ``<file path=…/>`` reference and the
+#   agent reads the bytes with the file tools (ADR-006). Deliberately *not* done:
+#   audio/video/document parts, images on assistant turns (an assistant cannot
+#   produce bytes it did not produce), and provider-URL images — a data URL from
+#   bytes we already hold is the only shape the OpenAI-compatible surface shares.
 # * **No per-request identity.** Nothing here knows a user, a thread or a run.
 #   Usage attribution, the §8.10 budget gates and event writing belong to the
 #   loop, the only single writer (invariant #1).

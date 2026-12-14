@@ -34,6 +34,7 @@ from app.agent.context import (
     CATALOG_LINE_CHARS,
     CHARS_PER_TOKEN,
     DEFAULT_PERSONA,
+    IMAGE_TOKEN_COST,
     INVALID_ENVIRONMENT,
     INVALID_SKILL_BRIEF,
     MCP_TOOL_PREFIX,
@@ -60,6 +61,7 @@ from app.agent.context import (
     wrap_untrusted,
 )
 from app.agent.model import (
+    ModelImagePart,
     ModelMessage,
     ModelRole,
     ModelShapeError,
@@ -1123,6 +1125,24 @@ def test_message_estimate_carries_a_fixed_cost() -> None:
     assert (
         estimate_message_tokens(ModelMessage.user("abcd")) == MESSAGE_TOKEN_OVERHEAD + 1
     )
+
+
+def test_image_estimates_are_per_part_not_per_base64_char() -> None:
+    """T14.6: the base64 payload must NOT leak into the watermark. Vision
+    cost follows the provider's tile math, not our encoding length — counting
+    characters would turn one upload into a compaction trigger and make the
+    estimate a function of a representation the model never reads."""
+    plain = ModelMessage.user("look")
+    small = ModelMessage.user("look", [ModelImagePart("a" * 100, "image/png")])
+    big = ModelMessage.user("look", [ModelImagePart("a" * 4_000_000, "image/png")])
+    two = ModelMessage.user(
+        "look",
+        [ModelImagePart("aaaa", "image/png"), ModelImagePart("bbbb", "image/gif")],
+    )
+    base = estimate_message_tokens(plain)
+    assert estimate_message_tokens(small) == estimate_message_tokens(big)
+    assert estimate_message_tokens(small) == base + IMAGE_TOKEN_COST
+    assert estimate_message_tokens(two) == base + 2 * IMAGE_TOKEN_COST
 
 
 def test_estimate_is_monotonic_under_growth() -> None:

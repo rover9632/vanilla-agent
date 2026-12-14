@@ -407,6 +407,15 @@ def to_chat_messages(req: ModelRequest) -> list[dict[str, Any]]:
     and the tool-result role keeps ``tool_call_id`` — both are what make T4.1's
     "arguments are JSON text, results are addressed by id" rules survive the
     round trip.
+
+    A user turn with images sends the Chat Completions **list-of-parts** shape
+    (``[{type:text},{type:image_url}…]``, T14.6): the array form exists only
+    when an image is present, so every text-only request on the wire is
+    byte-identical to what M4 pinned — a provider that mishandles list
+    content is never met by this deployment's default path. An empty text
+    channel is omitted rather than sent as a zero-length text part: some
+    compatible gateways reject empty text entries, and a message whose whole
+    content is images does not need one.
     """
     messages: list[dict[str, Any]] = []
     for message in req.messages:
@@ -423,6 +432,20 @@ def to_chat_messages(req: ModelRequest) -> list[dict[str, Any]]:
             "role": message.role.value,
             "content": message.content or None,
         }
+        if message.image_parts:
+            parts: list[dict[str, Any]] = []
+            if message.content:
+                parts.append({"type": "text", "text": message.content})
+            parts.extend(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{part.media_type};base64,{part.data_base64}",
+                    },
+                }
+                for part in message.image_parts
+            )
+            entry["content"] = parts
         if message.tool_calls:
             entry["tool_calls"] = [
                 {

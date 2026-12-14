@@ -167,6 +167,13 @@ CHARS_PER_TOKEN: Final = 4
 #: derived because T13.1 calibrates it against reported usage; it is not a
 #: claim about any tokenizer's real behaviour.
 MESSAGE_TOKEN_OVERHEAD: Final = 4
+#: One image part's fixed watermark cost (T14.6). The base64 payload is *not*
+#: text — counting it by chars/4 would make the estimate a function of an
+#: encoding the model never reads, and would blow the watermark on every
+#: upload. Real vision pricing follows the provider's tile math; 1024 is a
+#: mid-range constant (small-tile budget) that only ever feeds the watermark
+#: (T13.1 calibrates estimates against provider usage), never billing.
+IMAGE_TOKEN_COST: Final = 1024
 
 
 def _estimate_chars(chars: int) -> int:
@@ -181,7 +188,9 @@ def estimate_tokens(text: str) -> int:
 
 
 def estimate_message_tokens(message: ModelMessage) -> int:
-    """One history entry's cost: content plus its call names and argument text.
+    """One history entry's cost: content plus its call names and argument text,
+    plus :data:`IMAGE_TOKEN_COST` per image part (whose base64 is deliberately
+    NOT counted as characters — see the constant).
 
     Tool-call *arguments* count because they are sent back verbatim on every
     later turn — a large ``write_file`` payload is context weight for the rest
@@ -190,7 +199,8 @@ def estimate_message_tokens(message: ModelMessage) -> int:
     chars = len(message.content)
     for call in message.tool_calls:
         chars += len(call.name) + len(call.arguments)
-    return MESSAGE_TOKEN_OVERHEAD + _estimate_chars(chars)
+    images = len(message.image_parts) * IMAGE_TOKEN_COST
+    return MESSAGE_TOKEN_OVERHEAD + _estimate_chars(chars) + images
 
 
 def estimate_messages_tokens(messages: Sequence[ModelMessage]) -> int:

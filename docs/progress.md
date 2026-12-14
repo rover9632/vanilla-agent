@@ -26,9 +26,31 @@
 
 - **2026-12-14 r3.84**：**T14.5 ✅ —— 消息消费附件**。`AttachmentRef{attachment_id}`（extra=forbid）定形 body；`RunAssembler.submit` 撤 422 stub，顺序定死 **校验(6b)→append+parts(9)→consume(9a)**（重复/未知/跨 thread/超额全在建行前拒绝；重放路径在 consume 之前返回，untouched ids 由 TTL 过期——不需要 release 补偿方法，absorbing 语义原样保住）；开局轮改由 `render_history([message])` 渲染（纯文本逐字节不变，在世=重放成为构造事实）；`_file_tag` 认 `workdir_path` ⇒ 附件自本片起即对模型文本可用；`UnsupportedFieldError` 失去最后一个生产者（类留册，注册表不变）。见 §2 T14.5 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**69 / 92 TODO 完成**，下一项 **T14.6**（ModelMessage 结构化与 provider 线格式）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.85**：**T14.6 ✅ —— ModelMessage 图片通道与 Chat Completions list-parts**。`ModelImagePart{data_base64, media_type}`（base64 字符集 + `image/<subtype>` 双正则，是 data URL 插值前的最后一道形状门）；`ModelMessage.image_parts` 仅 USER 可携（`__post_init__` 拒绝其余三角色）；**成形偏离**：`content` 保持 `str` 而非改 parts 序列（计划原文），渲染器需要的恰是"一段文本 + N 张图"、`.content` 的几十处读者零波及。`to_chat_messages`：有图才发数组、空 text 段省略（部分兼容网关拒空 text part）、data URL 逐字段钉死；估算加 `IMAGE_TOKEN_COST=1024`/张（base64 永不按字符计）。见 §2 T14.6 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**70 / 92 TODO 完成**，下一项 **T14.7**（render_history 图片规则与清点段）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.6：ModelMessage 图片通道 —— 最小侵入的形状偏离
+
+- **任务要求**：§9 T14.6 行——`ModelMessage.content` 改 parts 序列、`to_chat_messages` 加 list-parts 分支（仅有图才发数组、纯 text 维持 string）、data URL 形状、ScriptedModelClient 可断言、估算不按 base64 字符计。验收：纯文本 wire 逐字节回归、混合 parts JSON 形状（MockTransport 钉）、Scripted e2e 绿。
+
+- **成形偏离（对本行计划文字）**：`content` **没有**改成 parts 序列——新增并列字段 `image_parts: tuple[ModelImagePart, ...] = ()`。理由：渲染器真正需要的形状是"一段文本 + N 张图"（文本仍是单一字符串、图是附加物），而 `.content` 是 loop、steering、估算、事件预览、几十条断言的共同读面——改它的类型是全仓波及的 breaking change，换来的表达力本片一行都用不上。"deliberate breaking change for whichever milestone needs real image input"（model.py 缺口注记原话）兑现的是**语义**（多模态进场），不必然是**那一种语法**。线格式与计划逐字一致。
+
+- **实现口径**：
+  - **`ModelImagePart` 的两条正则就是 data URL 的防注入**：`data_base64` 必须裸 base64（字母表 + ≤2 个 `=`，拒空白/拒非 base64 字符），`media_type` 必须 `image/<subtype>`（拒参数、拒引号、拒大小写伪造）——transport 把两个值**逐字符插进 URL 字符串**，形状门因此住在值旁边而不是 transport 里（与 `TOOL_NAME_PATTERN` 住 model.py 同一纪律）。
+  - **仅 USER 轮可携图**，`__post_init__` 在角色分支之外先行拒绝：system 是我们的文本、assistant 是模型自己的产出（它不能凭空产字节）、tool result 走文本通道（MCP image 结果归 T11.3 归一成文本）。允许第二个字节来源等于教渲染层信两处。
+  - **数组形只在有图时存在**：`content or None` 的老形状一字未动，既有全部 wire fixture（M4 钉的 chunk 录制、T4.2 的 MockTransport 逐字节比对）零改动通过——"兼容网关不会处理 list content"这个部署现实永远碰不到本服务的默认路径。**空 text 段省略**：有的 OpenAI 兼容网关拒空字符串 text part，纯图消息不需要它（有独立用例）。
+  - **估算**：`IMAGE_TOKEN_COST = 1024`/张固定值，`estimate_message_tokens` 在 chars/4 之外加项——base64 是编码不是文本，按字符计会让"一张上传"直接触发压缩水位，且让估算依赖一个模型从不以字符形式阅读的表示。1024 是对 small-tile 档的中间值猜测，只喂水位（T13.1 用真实 usage 校准的位置不变），从不参与计费口径。
+  - **model.py 底部"deliberate gaps"注记同步改口**：缺口从"无多模态"窄化为"仅 user 轮图片"，并写明刻意不做的三样（音频/视频/文档 parts、assistant 轮图片、provider-URL 图片——data URL 是 OpenAI 兼容面唯一共享的形状）。
+
+- **验证**：全仓 hermetic `make test` **3121 passed, 1 skipped**（基线 3116；+5 = model 形状 1、openai_client 线格式 3、context 估算 1）。关键用例：`test_image_part_shape_and_role_rules`（5 种坏 base64 × 5 种坏 media_type × 3 个角色拒绝逐一点名）；`test_image_turns_take_the_list_shape_and_text_turns_stay_strings`（**逐字典断言**混合消息的数组形 + 纯文本消息维持字符串形——两半在同一次投影里互为对照）；`test_an_image_only_turn_omits_the_empty_text_part`；`test_an_image_request_reaches_the_wire`（录制 fixture 的 MockTransport 走真 SDK create()，断言线上 JSON 的 image_url 字段）；`test_image_estimates_are_per_part_not_per_base64_char`（100 字节与 4 MiB 的 base64 估算相等、每张恰 +1024）。`make lint` 全绿（pyright 0 error——修掉一处 `**kwargs` 异构展开的类型错，改逐条显式构造）；config-check 0 error；`make gen-ts-check` **无漂移 550 行**（`ModelRequest`/`ModelMessage` 是内部 DTO，不进 WIRE——本片零线改动，前端无感）。
+
+- **交下去的账**：
+  - **T14.7（渲染规则）**：`ModelImagePart` 的生产者是它——从 `workdir_path` 读字节、`base64.b64encode`、`media_type` 直接取行上值（T14.3 的嗅探标签在这里第三次兑现价值：渲染层不需要再判类型，`image/*` 前缀即资格）；能力门（`snapshot.provider.image_models`）与 ≤3 上限都住渲染器，transport 与估算已就位、不需要再动。
+  - **ScriptedModelClient 断言面**：`requests` 持 `ModelRequest` 原样，测试直接读 `message.image_parts`——T14.9 的 e2e 断言"请求含 2 image parts"就是这条路径，不需要解线格式。
+  - **steering 注入仍纯文本**：`loop._inject_steers` 的 `ModelMessage.user(note.content)` 无图——§7 维持 steer 不接附件的既定口径，本片不动；T14.7 若给 user 行引入 images 参数，确认 steer 路径不受波及即可（它本来就走同一渲染器）。
 
 ### M14 T14.5：消息消费附件 —— 顺序即契约，行即真相
 
