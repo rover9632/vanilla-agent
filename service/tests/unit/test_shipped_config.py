@@ -197,6 +197,13 @@ async def test_default_posture_is_the_pinned_safest_one() -> None:
     assert PermissionMode.BYPASS not in snap.settings.permissions.allowed_modes
     assert snap.settings.sandbox.max_live_containers == 8  # §8.10b default
     assert snap.settings.limits.max_concurrent_runs == 1
+    # M14/ADR-016: the shipped image gate is closed — no model receives image
+    # parts until an operator names one (the default provider here is not a
+    # vision endpoint, and a 400 mid-run is not a config).
+    assert snap.settings.provider.image_models == []
+    att = snap.settings.attachments
+    assert att.max_file_bytes == 8 * 1024 * 1024 and att.max_per_message == 8
+    assert att.max_images_per_message == 3 and att.staged_ttl_s == 86_400.0
 
 
 async def test_tool_surface_is_the_reviewed_default_set() -> None:

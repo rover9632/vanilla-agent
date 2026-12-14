@@ -28,6 +28,7 @@ from app.config.schema import (
     TOOL_RESULT_BYTES_HARD_MAX,
     TOOL_TIMEOUT_S_HARD_MAX,
     AgentFrontmatter,
+    AttachmentsConfig,
     BashToolEntry,
     HookConfig,
     HookEntry,
@@ -96,6 +97,7 @@ MINIMAL_PAYLOADS: dict[type[BaseModel], dict[str, Any]] = {
     Settings: {"provider": dict(PROVIDER)},
     ProviderConfig: dict(PROVIDER),
     LimitsConfig: {},
+    AttachmentsConfig: {},
     SandboxConfig: {},
     RegistrationConfig: {},
     LoginConfig: {},
@@ -185,6 +187,7 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
     Settings: {
         "provider",
         "limits",
+        "attachments",
         "sandbox",
         "registration",
         "login",
@@ -200,6 +203,7 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "timeout_s",
         "retries",
         "allowed_models",
+        "image_models",
     },
     LimitsConfig: {
         "max_turns",
@@ -207,6 +211,12 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "max_concurrent_runs",
         "per_user_daily_tokens",
         "global_hourly_tokens",
+    },
+    AttachmentsConfig: {
+        "max_file_bytes",
+        "max_per_message",
+        "max_images_per_message",
+        "staged_ttl_s",
     },
     SandboxConfig: {
         "memory",
@@ -662,6 +672,60 @@ def test_provider_default_model_must_be_in_allowlist() -> None:
     assert ok.model_name == "vanilla-mini"
 
 
+def test_image_models_must_be_allowed_models() -> None:
+    """M14/ADR-016: the image gate states a capability about models the
+    deployment already allows — it may not conjure one. T14.7 renders against
+    ``thread.model``, which can only ever be an allowed model, so a name
+    outside the allow-set is a typo the operator should see at load time
+    rather than a silently dead entry."""
+    with pytest.raises(ValidationError) as excinfo:
+        parse(
+            ProviderConfig, image_models=["vanilla-vision"]
+        )  # allow-set absent → default model only
+    assert "image_models" in str(excinfo.value)
+    with pytest.raises(ValidationError):
+        parse(
+            ProviderConfig,
+            allowed_models=["vanilla-mini"],
+            image_models=["vanilla-mini", "ghost"],
+        )
+    ok = parse(
+        ProviderConfig,
+        allowed_models=["vanilla-mini", "vanilla-vision"],
+        image_models=["vanilla-vision"],
+    )
+    assert ok.image_models == ["vanilla-vision"]
+    # The empty default is a posture, not an oversight: shipping a
+    # permissive default would send base64 to endpoints that answer 400.
+    assert parse(ProviderConfig).image_models == []
+
+
+def test_attachments_block_defaults_and_bounds() -> None:
+    """M14/ADR-016 guardrail numbers: zero is not expressible (a disabled
+    image modality is ``image_models: []``, not a count; a zero TTL would
+    delete uploads out from under a paused composer)."""
+    defaults = parse(AttachmentsConfig)
+    assert (defaults.max_file_bytes, defaults.max_per_message) == (8 * 1024 * 1024, 8)
+    assert (defaults.max_images_per_message, defaults.staged_ttl_s) == (3, 86_400.0)
+    for field in ("max_file_bytes", "max_per_message", "max_images_per_message"):
+        for bad in (0, -1):
+            with pytest.raises(ValidationError):
+                parse(AttachmentsConfig, **{field: bad})
+    with pytest.raises(ValidationError):
+        parse(AttachmentsConfig, staged_ttl_s=0)
+    with pytest.raises(ValidationError):
+        parse(AttachmentsConfig, max_file_bytes="8m")  # strict: bytes are an int
+    custom = parse(
+        AttachmentsConfig,
+        max_file_bytes=1024,
+        max_per_message=2,
+        max_images_per_message=1,
+        staged_ttl_s=60,
+    )
+    assert (custom.max_file_bytes, custom.max_per_message) == (1024, 2)
+    assert (custom.max_images_per_message, custom.staged_ttl_s) == (1, 60.0)
+
+
 def test_settings_permissions_block_is_vocabulary_only() -> None:
     """T7.1 closed the default_mode double-write: settings.yaml owns the
     allow-set, permissions.yaml owns the default. A settings block that
@@ -864,6 +928,7 @@ def test_full_realistic_settings_document() -> None:
                 "timeout_s": 90,
                 "retries": 3,
                 "allowed_models": ["vanilla-mini", "vanilla-max"],
+                "image_models": ["vanilla-max"],
             },
             "limits": {
                 "max_turns": 40,
@@ -871,6 +936,7 @@ def test_full_realistic_settings_document() -> None:
                 "per_user_daily_tokens": 500_000,
                 "global_hourly_tokens": 4_000_000,
             },
+            "attachments": {"max_file_bytes": 2_000_000, "max_images_per_message": 2},
             "sandbox": {
                 "memory": "2g",
                 "cpus": 2,
@@ -896,6 +962,12 @@ def test_full_realistic_settings_document() -> None:
         PermissionMode.ACCEPT_EDITS,
     ]
     assert settings.provider.effective_allowed_models == ("vanilla-mini", "vanilla-max")
+    assert settings.provider.image_models == ["vanilla-max"]
+    # Partial sections: declared fields win, the rest keep documented defaults.
+    assert settings.attachments.max_file_bytes == 2_000_000
+    assert settings.attachments.max_images_per_message == 2
+    assert settings.attachments.max_per_message == 8
+    assert settings.attachments.staged_ttl_s == 86_400.0
 
 
 def test_full_realistic_capability_files() -> None:

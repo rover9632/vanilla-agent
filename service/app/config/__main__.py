@@ -214,8 +214,10 @@ def _report(snapshot: ConfigSnapshot) -> dict[str, Any]:
             "timeout_s": snapshot.settings.provider.timeout_s,
             "retries": snapshot.settings.provider.retries,
             "allowed_models": list(snapshot.settings.provider.effective_allowed_models),
+            "image_models": list(snapshot.settings.provider.image_models),
         },
         "limits": snapshot.settings.limits.model_dump(),
+        "attachments": snapshot.settings.attachments.model_dump(),
         "sandbox": snapshot.settings.sandbox.model_dump(),
         "registration": snapshot.settings.registration.model_dump(),
         "permissions": {

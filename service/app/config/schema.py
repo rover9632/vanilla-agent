@@ -264,6 +264,13 @@ class ProviderConfig(BaseModel):
     #: Allow-set validated against in §6 (`thread.model` must be a member).
     #: ``None`` means "just the default model" (see the validator below).
     allowed_models: list[NonEmptyStr] | None = None
+    #: M14 (ADR-016): which models accept image parts. A *capability*
+    #: statement, not a second allow-list — every member must already be an
+    #: allowed model (validator below), and the empty default means NO model
+    #: receives images. Declaring it is the whole point: a non-vision
+    #: OpenAI-compatible endpoint answers 400 to image parts, and burning a
+    #: real request to discover that is not configuration.
+    image_models: list[NonEmptyStr] = Field(default_factory=list)
 
     @field_validator("api_key")
     @classmethod
@@ -282,6 +289,20 @@ class ProviderConfig(BaseModel):
             raise ValueError(
                 "allowed_models must contain the default "
                 f"model_name {self.model_name!r}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _image_models_are_allowed_models(self) -> Self:
+        # Same-file reference: the image gate must not conjure a model the
+        # deployment never allowed (§6), or T14.7's rendering rule would ask
+        # "is this model vision-capable?" of a name no thread can even have.
+        allowed = self.effective_allowed_models
+        unknown = [m for m in self.image_models if m not in allowed]
+        if unknown:
+            raise ValueError(
+                "image_models must be a subset of allowed_models "
+                f"(plus model_name); unknown: {', '.join(repr(m) for m in unknown)}"
             )
         return self
 
@@ -407,6 +428,29 @@ class PermissionsDefaults(BaseModel):
     )
 
 
+class AttachmentsConfig(BaseModel):
+    """M14 (ADR-016) attachment guardrails — the first line against "disk is
+    the new abuse surface under open registration" (§12): staged uploads
+    burn no tokens, so bytes-per-file, files-per-message and a staged TTL are
+    what stand between an anonymous signupper and a full volume. Capability
+    parameters live here, not in env (T0.2 rule)."""
+
+    model_config = MODEL_CONFIG
+
+    #: Per-file upload ceiling, enforced before any byte lands (T14.3).
+    max_file_bytes: PositiveInt = 8 * 1024 * 1024
+    #: Per-message attachment ceiling (T14.5).
+    max_per_message: PositiveInt = 8
+    #: How many images of ONE user message enter the model's image modality,
+    #: first-uploaded wins (T14.7). This bounds images, it never enables
+    #: them — that switch is ``provider.image_models`` (empty = nobody), so
+    #: a zero here is not expressible on purpose.
+    max_images_per_message: PositiveInt = 3
+    #: Seconds an unconsumed staged upload may squat in the workspace before
+    #: the housekeeping sweep deletes file and row (T14.4).
+    staged_ttl_s: PositiveFloat = 86_400.0
+
+
 class Settings(BaseModel):
     """``settings.yaml`` root (§5). Only ``provider`` is mandatory; every
     other section documents its conservative defaults and may be omitted."""
@@ -415,6 +459,7 @@ class Settings(BaseModel):
 
     provider: ProviderConfig
     limits: LimitsConfig = Field(default_factory=LimitsConfig)
+    attachments: AttachmentsConfig = Field(default_factory=AttachmentsConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     registration: RegistrationConfig = Field(default_factory=RegistrationConfig)
     login: LoginConfig = Field(default_factory=LoginConfig)

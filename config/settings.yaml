@@ -19,6 +19,11 @@ provider:
   retries: 2
   # thread.model 必须落在这个集合里（§6）；缺省=只允许上面的默认模型。
   allowed_models: [deepseek-flash]
+  # 可进图片模态的模型名单（M14/ADR-016）：必须是 allowed_models 的子集，
+  # 空名单 = 谁都不发图（附件降级为"文件名 + /work 路径"文本行）。
+  # 深审这条而非默认全开：非视觉端点对 image parts 直接 400，拿真请求去
+  # 探测既烧钱又把配置问题变成运行时故障。接视觉模型时在这里点名 + reload。
+  image_models: []
 
 limits:
   # —— per-run（§8.10）——
@@ -29,6 +34,16 @@ limits:
   per_user_daily_tokens: 200000
   # —— 全局熔断（§8.10a）：单 key 架构下"各用户都不超限、合计烧穿账户"的闸门 ——
   global_hourly_tokens: 2000000
+
+attachments:
+  # M14/ADR-016：上传面的一线防线（开放注册下磁盘是不烧 token 的新滥用面，
+  # §12）。数值是通用缺省，部署时按磁盘预算复算（per-user 磁盘配额仍是
+  # TODO，归 T13.4 同族闸门）。max_images_per_message 只封顶图片张数，
+  # 开关是 provider.image_models（空名单 = 都不发）。
+  max_file_bytes: 8388608
+  max_per_message: 8
+  max_images_per_message: 3
+  staged_ttl_s: 86400
 
 sandbox:
   base_image: python:3.12-slim

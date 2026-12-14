@@ -270,6 +270,38 @@ def test_agent_model_and_mode_are_bounded(tmp_path: Path) -> None:
     assert any("allowed_models" in i.message for i in errs(issues))
 
 
+def test_image_models_outside_the_allow_set_reach_the_audit(tmp_path: Path) -> None:
+    """M14/ADR-016 reference integrity, single-file kind: image_models is a
+    capability statement about allowed models, so a name outside the allow-set
+    is refused at load (same door as the default-model rule) and shows up as
+    an error naming the field — an operator must not learn about it from a
+    provider 400 at chat time."""
+    tree = build_tree(
+        tmp_path,
+        {
+            "settings.yaml": SETTINGS_OK
+            + """
+  image_models: [ghost-vision]
+"""
+        },
+    )
+    hits = [i for i in errs(check(tree)) if "image_models" in i.message]
+    assert len(hits) == 1
+    assert hits[0].source == "config/settings.yaml"
+
+    # The clean form (a declared model) loads with zero findings.
+    tree_ok = build_tree(
+        tmp_path,
+        {
+            "settings.yaml": SETTINGS_OK
+            + """
+  image_models: [test-model]
+"""
+        },
+    )
+    assert check(tree_ok) == []
+
+
 def test_permission_rule_unknown_tool_segments_checked(tmp_path: Path) -> None:
     """Reference integrity for rules whose grammar is VALID but whose tool
     name does not resolve (T7.1 turned pattern SYNTAX into a load error, so
