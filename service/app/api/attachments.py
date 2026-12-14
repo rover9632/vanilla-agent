@@ -60,6 +60,7 @@ from app.core.errors import InvalidRequestError, NotFoundError, PayloadTooLargeE
 from app.core.ids import new_id
 from app.db.attachments import AttachmentRecord, AttachmentRepo
 from app.db.threads import ThreadRepo
+from app.workspace.attachments import ATTACHMENTS_DIR_NAME
 from app.workspace.paths import WorkspacePathError, WorkspacePaths, user_id_segment
 
 #: Stream chunk for the copy loop. 64 KiB is boring on purpose: it bounds
@@ -211,7 +212,9 @@ def build_router(
         # user_id_segment re-proves it as *this* call's path segment.
         aid = str(new_id())
         safe_name = _safe_basename(file.filename or "file")
-        relative = f"attachments/{user_id_segment(thread.id)}/{aid}/{safe_name}"
+        relative = (
+            f"{ATTACHMENTS_DIR_NAME}/{user_id_segment(thread.id)}/{aid}/{safe_name}"
+        )
         paths = WorkspacePaths.for_user(data_dir, principal.user_id)
 
         digest = hashlib.sha256()

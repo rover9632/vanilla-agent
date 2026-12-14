@@ -103,6 +103,7 @@ from app.permissions.grants import SessionGrantStore
 from app.permissions.thread_modes import ThreadModeStore
 from app.sandbox.base import sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
+from app.workspace.attachments import AttachmentHousekeeper, SweepReport
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -713,6 +714,23 @@ def _lifespan(
             # that only belongs on a running loop, and a probe-only process (the config
             # CLI, a test that never serves) must not leak one.
             sandbox.start_housekeeping()
+        # T14.4 (ADR-016): attachment reclaim — TTL expiry of staged uploads plus
+        # orphan-directory reconciliation (the crash window between "file written"
+        # and "row staged" that T14.3 cannot roll back from inside, and the
+        # user-deletion cascade that erases rows but not directories). The boot
+        # pass runs before the first request is served, then the loop mirrors the
+        # sandbox's: TTL-derived interval, errors logged not raised. It goes here
+        # rather than on Runtime for the same reason the repos do: it is a handle
+        # over the one DB + the live snapshot's TTL, not process identity.
+        attachments_hk = AttachmentHousekeeper(
+            data_dir=runtime.env.data_dir,
+            repo=AttachmentRepo(runtime.db),
+            get_ttl_s=lambda: runtime.store.current.settings.attachments.staged_ttl_s,
+        )
+        swept = await attachments_hk.sweep()
+        if swept != SweepReport():
+            log.info("attachments swept at boot: %s", swept)
+        attachments_hk.start_housekeeping()
         try:
             runtime.reloader.install()
         except (RuntimeError, ValueError, NotImplementedError) as exc:
@@ -726,6 +744,9 @@ def _lifespan(
             # rather than two that could disagree.
             if sandbox is not None:
                 await sandbox.stop_housekeeping()
+            # Same rule as the sandbox reaper above: it touches the DB and the
+            # workspace tree, so it must retire before either closes.
+            await attachments_hk.stop_housekeeping()
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
             # Order: settle per-run cleanup (a recorder's last flush must beat the

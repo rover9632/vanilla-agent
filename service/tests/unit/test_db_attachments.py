@@ -159,6 +159,19 @@ async def test_stage_validates_the_shape_before_the_db(env) -> None:
     assert await repo.list_for_thread(U1, "t1") == []
 
 
+async def test_statuses_by_id_is_the_reconciler_view(env) -> None:
+    """The maintenance read crosses users on purpose (the sweep has to), and
+    carries status — the finer question T14.4 asks ("discard this directory"
+    is true for a *discarded* row whose delete once failed, false for a
+    staged one mid-flight)."""
+    repo, _ = env
+    mine = await repo.stage(U1, "t1", **stage_kwargs())
+    theirs = await repo.stage(U2, "t2", **stage_kwargs(display_name="other.png"))
+    await repo.consume(U2, [theirs.id])
+    statuses = await repo.statuses_by_id()
+    assert statuses == {mine.id: ATTACHMENT_STAGED, theirs.id: ATTACHMENT_CONSUMED}
+
+
 async def test_get_reads_foreign_and_missing_as_absent(env) -> None:
     repo, _ = env
     rec = await repo.stage(U1, "t1", **stage_kwargs())
@@ -292,13 +305,17 @@ async def test_discard_expired_only_old_staged(env) -> None:
 def test_repo_method_signatures_are_principal_first_or_named_maintenance() -> None:
     """§8.2 防呆, restated for the new repo (the interrupts precedent): every
     user-facing method takes the Principal first and no user_id parameter;
-    the ONLY exception is the process-maintenance sweep, named here so a
-    future principal-less method has to be added to this list on purpose."""
-    exceptions = {"discard_expired"}
+    the ONLY exceptions are the two process-maintenance methods (the TTL
+    sweep and the orphan-reconciliation id set), named here so a future
+    principal-less method has to be added to this list on purpose."""
+    exceptions = {"discard_expired", "statuses_by_id"}
     for name, method in inspect.getmembers(AttachmentRepo, inspect.isfunction):
         if name.startswith("_"):
             continue
         params = list(inspect.signature(method).parameters)
+        if name == "statuses_by_id":
+            assert params == ["self"], name
+            continue
         if name in exceptions:
             assert params == ["self", "cutoff"], name
             continue

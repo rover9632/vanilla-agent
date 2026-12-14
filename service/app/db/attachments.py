@@ -387,6 +387,28 @@ class AttachmentRepo:
 
         return await self._db.write(op)
 
+    async def statuses_by_id(self) -> dict[str, str]:
+        """``{attachment_id: status}`` for every row, any status, any user.
+
+        Process-level maintenance with **no principal**, for the same reason
+        :meth:`discard_expired` has none and with the same non-leak boundary:
+        called only by the workspace reconciliation sweep (T14.4) inside the
+        process. The reconciler's question is finer than "does a row exist" —
+        a **discarded** row whose file survived a failed delete must be
+        retried, while a staged/consumed row's directory is someone's live
+        upload — so it needs the status, and nothing else: ids are opaque,
+        no owner/thread/bytes are returned, and the map cannot be turned
+        into a cross-user listing a caller could act on. The §8.2 防呆 test
+        names this method as the second sanctioned exception alongside
+        ``discard_expired``.
+        """
+        return await self._db.read(
+            lambda conn: {
+                str(row["id"]): str(row["status"])
+                for row in conn.execute("SELECT id, status FROM attachment")
+            }
+        )
+
 
 __all__ = [
     "ATTACHMENT_CONSUMED",

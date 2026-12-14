@@ -22,9 +22,31 @@
 
 - **2026-12-14 r3.82**：**T14.3 ✅ —— 上传/读取通道**。新 `app/api/attachments.py`：`POST /threads/{id}/attachments`（multipart，流式 64 KiB 计数 ⇒ 超限 **413 `payload_too_large`** 且**不留行不留文件**；magic bytes 定 `image/*`，白名单外自报退 `application/octet-stream`；先文件后行、每条失败路径回滚字节；id 预先 mint ⇒ `stage(attachment_id=)` 兑现）+ `GET /threads/{id}/attachments/{aid}`（`Content-Disposition: attachment`、`Cache-Control: private, no-cache`、越权/缺失/错配 thread 同一 404 形状）。`python-multipart` 升为 pyproject 直接依赖。新错误类 `PayloadTooLargeError`（注册表守卫进册）；`AttachmentView` 进 gen-ts（538→548）；写面 `WRITE_ROUTES` 进册。见 §2 T14.3 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**67 / 92 TODO 完成**，下一项 **T14.4**（staged 清理）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.83**：**T14.4 ✅ —— staged 清理与孤儿对账**。新 `app/workspace/attachments.py`：`AttachmentHousekeeper.sweep()` 两趟（行驱动 TTL 过期→删字节；目录驱动对账→收孤儿，新鲜度豁免护住进行中上传，discarded 行免等待重试）+ sandbox 同形循环（间隔 `max(60, min(ttl/2, 3600))`，lifespan 开机同步扫一次、stop 先于 DB 关闭）。`AttachmentRepo.statuses_by_id()`（进程级第二例外，§8.2 守卫名单同步）；布局常量 `ATTACHMENTS_DIR_NAME` 收归 workspace 层单一作者，端点改引它。见 §2 T14.4 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**68 / 92 TODO 完成**，下一项 **T14.5**（消息消费附件）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.4：staged 清理与孤儿对账 —— 两趟清扫，一个不变式
+
+- **任务要求**：§9 T14.4 行——开机 + 周期 housekeeping 调 `discard_expired` 清 TTL 未消费的附件（文件+行），删除失败只记日志不阻塞，复用 sandbox housekeeping 的循环形状；不建 per-user 磁盘配额。验收：TTL 回收、consumed 永不删、目录残片一并回收。
+
+- **实现口径**：
+  - **两趟而不是一个循环**：行驱动（`discard_expired` 的 CAS 决定哪些字节归本次删）与目录驱动（扫描磁盘找"没有可行"的目录）回答的是两个不同的问题——前者"谁的 TTL 到了"，后者"崩溃窗口/用户删除级联留下了什么"。合成一趟就需要"每目录反查行"的 N 次读，且把行状态机拖进文件系统遍历的错误处理里。
+  - **新鲜孤儿豁免是进行中上传的护身符**：T14.3 的写序"先文件后行"意味着每个上传都存在"目录已存在、行还要几毫秒"的窗口。孤儿只有在**内容 mtime 也过了 TTL** 时才回收——不是拍一个短宽限期，而是复用同一个 TTL：一个真有未来的上传不会晚于几毫秒被记账，一个等了整个 TTL 还没有行的目录永远不会有行了。mtime 取"目录与其直接内容较新者"，因为半写目录的 dir-mtime 可能旧于字节本身，守卫绝不能基于比字节更旧的证据开火。
+  - **discarded 行免等待重试**：行吸收（CAS 成功）先于删文件，所以"行已 discarded、文件还在"只可能是删失败——这类目录不需要新鲜度判断（TTL 已服完），下一趟直接 `rmtree`。这让删失败自愈而不是变成永久孤儿。
+  - **consumed 永不删**（验收那条负例是承重墙）：它的字节是用户拥有的 workspace 内容、它的行是 T14.7 清单的原料；按 mtime 的"老化"规则一旦覆盖 consumed 就把 ADR-016"文件跟随编辑"的承诺改成了"文件会被没收"。
+  - **`statuses_by_id()` 是第二个 principal-less 方法**，守卫名单点名收编并写明非泄漏边界：只回 `{id: status}`（无 owner/thread/字节信息），唯一读者是进程内对账。选"返回状态映射"而非"返回 id 集合"正是为了 discarded 重试那一半——集合答不了"这个目录能不能删"。
+  - **布局常量单一作者**：`ATTACHMENTS_DIR_NAME` 归 `app/workspace/attachments.py`，T14.3 端点的路径拼接改引它——写侧与扫侧漂移意味着清扫永远看不见真文件，这条线不能靠"两处都记得改"。
+  - **循环形状照抄 sandbox**（start 幂等 / stop 取消 / 间隔 `max(60, min(ttl/2, 3600))` / sweep 异常吞进日志），但**开机第一趟同步跑在 lifespan 里**（先于第一个请求）：上次进程遗留的孤儿在本次开机就该没了，不等到第一个 interval。测试用注入 `sleep` 驱动（sandbox 的 FakeClock 空转注释同样成立）。
+
+- **验证**：全仓 hermetic `make test` **3109 passed, 1 skipped**（基线 3094；`test_workspace_attachments.py` **14 例** + `test_db_attachments.py` `statuses_by_id` +1）。关键用例：过期 staged 行+字节+私有目录三连清（`expired/bytes_removed` 计数如实）；**consumed 老迈不动**（文件在、行在、报告全零）；新鲜孤儿豁免；老化孤儿连目录整体回收；discarded 残file 免等待重试；删失败 `errors` 计数且**不上抛**（行已 discarded，下趟自愈）；空 thread/area 目录塌缩；散文件与无 area 用户不误伤；loop 吞掉一次 `OSError` 后仍存活（"第二次 sleep 被到达"为证据）；间隔三档 3600/60/60。`make lint` 全绿（pyright 0 error）；`app/workspace/attachments.py` **97%**（4 miss = walk 中途目录消失的竞态支路，确定性测试造不出，留账不硬造）；config-check 0 error；gen-ts 无漂移 548 行（本片零线改动）。
+
+- **交下去的账**：
+  - **T14.9 部署文档**：开机 sweep 是同步 I/O——DATA_DIR 在网络盘上时 boot 会被目录遍历拖慢，`docs/deploy.md` 该提一句（或将来把首趟挪进循环第一次 sleep，一行改动，届时按实测定）。
+  - **mid-walk 竞态支路**（覆盖率那 4 行）：目录在 `iterdir` 与 `stat` 之间消失的 OSError 分支——要钉死它需要 FS 层注入缝隙，收益配不上复杂度，留作 T13.7 安全演练时可选项。
+  - 磁盘预算（per-user 总量告警）仍未建，账在 §12 与 T13.4，不动。
 
 ### M14 T14.3：上传/读取通道 —— 字节进 workspace，行跟着事实走
 
@@ -43,7 +65,7 @@
 - **验证**：全仓 hermetic `make test` **3094 passed, 1 skipped**（基线 3083；`test_api_attachments.py` **10 例** + `test_errors.py` RAISERS 参数 +1）。关键用例：超限 413 且 `list_for_thread == []` **与** attachments 目录为空（回滚双侧都要真）；四类 raster 签名逐一嗅探；谎报三连（PNG 字节报 text/plain ⇒ image/png；ZIP 报 text/plain ⇒ octet-stream；SVG 报 image/svg+xml ⇒ octet-stream）；恶意文件名五连（`../..`、Windows 路径、内部 `..`、dotfile、裸 `..`）断言到"路径分量永不为 `.`/`..` + 尾段全 `[A-Za-z0-9._-]`"；GET 字节/头往返一致；用户手删文件后 404 与陌生人同形；同字节两传两行（无去重，ADR-016）；无 CSRF ⇒ 403。`make lint` 全绿（ruff check/format、pyright **0 error**）；`make config-check` 0 error；`make gen-ts-check` **无漂移，548 行**（+10 = `AttachmentView`）。
 
 - **交下去的账**：
-  - **T14.4**：孤儿目录（"有文件无行"的崩溃窗口）靠"列 `attachments/<thread>/` − 列行"对账回收——本片只保证失败路径不留孤儿，不保证崩溃路径不留；`discard_expired` 的调用方删的是"记录里的 workdir_path 所在目录"整体。
+  - **T14.4**：孤儿目录（"有文件无行"的崩溃窗口）靠"列 `attachments/<thread>/` − 列行"对账回收——本片只保证失败路径不留孤儿，不保证崩溃路径不留；`discard_expired` 的调用方删的是"记录里的 workdir_path 所在目录"整体。（**r3.83 兑现**：对账带新鲜度豁免——本片"失败路径零孤儿"仍是崩溃窗口之外的那一半。）
   - **T14.5**：消息消费时 `max_per_message` 才执行（本片不设每 thread staged 上限，洪水由 TTL + 每文件大小封顶，§12 的磁盘预算账仍在部署复算里）；`unsupported_field` 的 422 撤除在 assembly 层，`app/api/messages.py` 头部那段"until M6"的 docstring 届时一起改口。
   - **若将来给附件做在线预览**：现在的数据面姿态是"永不 inline"（disposition 写死）；放开那一天要连带改缓存与类型策略，那是新的安全评审，不是删一行 header。
 
@@ -64,7 +86,7 @@
 
 - **交下去的账**：
   - **T14.3（上传端点）**：写序定死为**文件先、行后**（`stage` 失败 ⇒ 删除刚写的文件；崩溃窗口留下"有文件无行"的孤儿 ⇒ 目录对账归 T14.4，本表的 discard 扫描救不了它）；`attachment_id` 由端点预先 mint；`display_name` 与落盘 basename 的消毒规则在端点层做（repo 只挡空/超长/NUL）。
-  - **T14.4（清扫）**：`discard_expired` 返回记录后调用方负责删目录（含 `workdir_path` 所在 attachment 目录整体）；孤儿目录（无行的 `attachments/<thread>/<id>/`）需要"列目录 − 列行"的对账，这是它自己的一条用例；per-user 磁盘预算仍未建（§12 已记部署复核账）。
+  - **T14.4（清扫）**：`discard_expired` 返回记录后调用方负责删目录（含 `workdir_path` 所在 attachment 目录整体）；孤儿目录（无行的 `attachments/<thread>/<id>/`）需要"列目录 − 列行"的对账，这是它自己的一条用例；per-user 磁盘预算仍未建（§12 已记部署复核账）。（**r3.83 兑现**：两趟清扫 + 新鲜孤儿豁免 + discarded 免等待重试；磁盘预算仍留 T13.4 同族。）
   - **T14.5（消费）**：批量 `consume` 的异常语义就是端点的 400 映射表——`NotFoundError`→未知/跨用户（与不存在同形）、`ConflictError`→已被占；消息 part 写失败必须与 `consume` **同一个事务性期望**（跨 repo 的原子性做不到 ⇒ 顺序设计要补：先 consume+写 part 同事务不可行时，宁可 part 失败后把 consumed 行留在原地并在响应里如实报告，还是给 consume 加回滚补偿——T14.5 决定并写进记录）。
   - **T14.7（渲染）**：顺序读 `list_for_thread(staged/consumed 皆可)`，按 `(created_at,id)` 取前 N 张图片；`workdir_path` 是 `/work/` 拼接的唯一来源，别从 display_name 反推。
 
