@@ -38,6 +38,7 @@ export type ApiErrorCode =
   | "internal_error"
   | "invalid_request"
   | "not_found"
+  | "payload_too_large"
   | "permission_denied"
   | "provider_error"
   | "rate_limited"
@@ -48,6 +49,15 @@ export type ApiErrorCode =
 
 export interface ApiErrorEnvelope {
   error: ApiError;
+}
+
+export interface AttachmentView {
+  attachment_id: string;
+  thread_id: string;
+  display_name: string;
+  media_type: string;
+  size: number;
+  workdir_path: string;
 }
 
 export interface AuthUser {

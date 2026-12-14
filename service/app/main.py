@@ -63,6 +63,7 @@ from app.agent.assembly import (
 )
 from app.agent.runner import RunManager
 from app.agent.sse import EventHub
+from app.api.attachments import build_router as build_attachments_router
 from app.api.auth import build_router as build_auth_router
 from app.api.auth import login_policy, registration_policy
 from app.api.capabilities import build_router as build_capabilities_router
@@ -82,6 +83,7 @@ from app.core.errors import install_error_handlers
 from app.core.logging import RequestContextMiddleware, configure_logging
 from app.core.ratelimit import RateLimiter
 from app.db.artifacts import ArtifactStore
+from app.db.attachments import AttachmentRepo
 from app.db.audit import AuditAction, AuditRepo
 from app.db.event_log import EventLogRepo
 from app.db.interrupts import InterruptRepo
@@ -631,6 +633,19 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
         )
     )
     api.include_router(build_messages_router(threads, messages, runtime.assembler))
+    # T14.3's attachment pair. Limits are read per-request from the live
+    # snapshot generation (a reload changes the upload gate for the next
+    # request; ADR-011's per-generation posture) and the workspace root is
+    # this process's DATA_DIR — same anchor the file tools write against
+    # (ADR-006), so a staged upload is immediately tool-visible at /work.
+    api.include_router(
+        build_attachments_router(
+            threads,
+            AttachmentRepo(runtime.db),
+            data_dir=runtime.env.data_dir,
+            get_limits=lambda: runtime.store.current.settings.attachments,
+        )
+    )
     api.include_router(
         build_runs_router(runs, EventLogRepo(runtime.db), runtime.runner)
     )

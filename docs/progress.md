@@ -20,9 +20,32 @@
 
 - **2026-12-14 r3.81**：**T14.2 ✅ —— `attachment` 表 + repo（第 15 张表）**。`0002_attachments.sql`：status 闭集 `staged/consumed/discarded`、配对 CHECK `(status='consumed') = (consumed_at IS NOT NULL)`、sha256 **无 UNIQUE**（去重属 artifact store，ADR-016）、级联随 users、两条索引（thread 上传序 + staged 扫描）。`app/db/attachments.py`：`stage`（可预先指定 id——先文件后行）、`consume`（**单事务批量** CAS，失败回滚整批）、`get`/`list_for_thread`（`(created_at,id)` 升序＝"最先上传"唯一作者）、`discard_expired`（process-level，先标记后删文件的交接形状）。守卫：迁移测试从"v1/14 表"重钉为"v2/15 表"、seed/级联纳入 attachment、status 值集三方相等 + 拒绝插入三态；新 `test_db_attachments.py` 15 例（含 §8.2 签名的结构守卫）。architecture.md §表清单同步 15 张。见 §2 T14.2 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**66 / 92 TODO 完成**，下一项 **T14.3**（上传/读取通道）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.82**：**T14.3 ✅ —— 上传/读取通道**。新 `app/api/attachments.py`：`POST /threads/{id}/attachments`（multipart，流式 64 KiB 计数 ⇒ 超限 **413 `payload_too_large`** 且**不留行不留文件**；magic bytes 定 `image/*`，白名单外自报退 `application/octet-stream`；先文件后行、每条失败路径回滚字节；id 预先 mint ⇒ `stage(attachment_id=)` 兑现）+ `GET /threads/{id}/attachments/{aid}`（`Content-Disposition: attachment`、`Cache-Control: private, no-cache`、越权/缺失/错配 thread 同一 404 形状）。`python-multipart` 升为 pyproject 直接依赖。新错误类 `PayloadTooLargeError`（注册表守卫进册）；`AttachmentView` 进 gen-ts（538→548）；写面 `WRITE_ROUTES` 进册。见 §2 T14.3 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**67 / 92 TODO 完成**，下一项 **T14.4**（staged 清理）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.3：上传/读取通道 —— 字节进 workspace，行跟着事实走
+
+- **任务要求**：§9 T14.3 行——multipart 上传端点（属主校验、超限具名 413、magic bytes 嗅探、消毒文件名、T3.5 写入纪律）+ 读取端点；`python-multipart` 转直接依赖。验收：超限、嗅探对/自报误导、跨用户 404、恶意文件名只落消毒值、GET 字节与落盘一致，各有用例。
+
+- **实现口径**：
+  - **流式复制 + 计数**：64 KiB chunk 循环里累加并即时判限，超限抛 413——限的含义是"我们的写入被封顶"，不是"框架缓冲之后再看一眼"。httpx/Multipart 的 spool 与 §12 无关：留在原地的事实只有 workspace 那份，它由这条线封顶。
+  - **写序 = 文件先、行后，失败全部回滚字节**。行指空文件会骗清扫器（T14.4 按行删文件）与渲染（T14.7 按 path 读字节）；文件无行则是孤儿——两个方向不可对称，所以选**可回收的那个**（T14.4 的目录对账收孤儿）。413/400/stage 失败三条路径全部 `unlink + rmdir`（`_discard`，尽力而为）。
+  - **id 由端点预先 mint**，`stage(attachment_id=)`（T14.2 留的形参）在此兑现：路径内嵌 id（`attachments/<thread>/<id>/<name>`），行与字节共享一个地址；"先有路径还是先有 id"的鸡与蛋就此拆掉。PRIMARY KEY 兜住自撞（IntegrityError 直抛不粉饰）。
+  - **路径里没有用户字符串**：thread id 过 `user_id_segment` 再进路径（纵深，不信任 DB 里的历史形状）；文件名 `_safe_basename` 折叠为单段 `[A-Za-z0-9._-]`（反斜杠也算分隔符、前导点剥掉、空名退 `file`）。**display_name 是数据不是地址**：原样（剥控制字符、封顶）保存，让前端与模型清单认得出用户的文件。测试教训一条：multipart 解析器对 `filename` 的归约（反斜杠取 basename、正斜杠原样）不是本端点的契约，断言只钉"路径分量永不为 `.`/`..`"这一侧。
+  - **类型判定不信自报**：四条 raster 签名（png/jpeg/gif/webp 的 RIFF+WEBP 双段）嗅中才给 `image/*`——那是 T14.7 模态唯一信任的标签，客户端谎报 `image/png` 的文本字节只能落 octet-stream。自报可信白名单刻意窄：`text/*`（还要过 NUL 检验）+ json/pdf/xml 三个结构化文档；SVG **刻意不在**任何名单（文本携带脚本能力，连标签都不给）。
+  - **读取端点是数据面**：`Content-Disposition: attachment`（永不 inline 渲染存储类型，浏览器嗅探无从谈起）+ `Cache-Control: private, no-cache`（workspace 文件可变，ADR-016 的题中之义）；四种"查无此件"（无 thread / 无行 / 非属主 / 行在字节没了）同一 404 信封——§8.2 的 indistinguishability，最后那条正是 ADR-016 承诺"历史跟随文件"的读侧形状。
+  - **进册三处**：`PayloadTooLargeError`（413 新码，`test_errors.py` 的钉死注册表 + RAISERS 参数化同步）；`WRITE_ROUTES` 写面清单（该守卫的全部意义就是新写路由必须**有意识地**进册）；`AttachmentView` 进 gen-ts（前端 T14.8 的客户端类型第一天就是最终形状——§7 当年留 `attachments` 字段的同一逻辑）。
+  - **测试基建的坑记一笔**：`GET /auth/me` 是 CSRF 签发点（auth.py 的三处 `new_csrf_token` 之一），测试里"先查 /me 再写"会把 sign-in 时的 token 洗成 stale ⇒ 403 假故障；helper `who()` 现在每次从 cookie jar 重读。
+
+- **验证**：全仓 hermetic `make test` **3094 passed, 1 skipped**（基线 3083；`test_api_attachments.py` **10 例** + `test_errors.py` RAISERS 参数 +1）。关键用例：超限 413 且 `list_for_thread == []` **与** attachments 目录为空（回滚双侧都要真）；四类 raster 签名逐一嗅探；谎报三连（PNG 字节报 text/plain ⇒ image/png；ZIP 报 text/plain ⇒ octet-stream；SVG 报 image/svg+xml ⇒ octet-stream）；恶意文件名五连（`../..`、Windows 路径、内部 `..`、dotfile、裸 `..`）断言到"路径分量永不为 `.`/`..` + 尾段全 `[A-Za-z0-9._-]`"；GET 字节/头往返一致；用户手删文件后 404 与陌生人同形；同字节两传两行（无去重，ADR-016）；无 CSRF ⇒ 403。`make lint` 全绿（ruff check/format、pyright **0 error**）；`make config-check` 0 error；`make gen-ts-check` **无漂移，548 行**（+10 = `AttachmentView`）。
+
+- **交下去的账**：
+  - **T14.4**：孤儿目录（"有文件无行"的崩溃窗口）靠"列 `attachments/<thread>/` − 列行"对账回收——本片只保证失败路径不留孤儿，不保证崩溃路径不留；`discard_expired` 的调用方删的是"记录里的 workdir_path 所在目录"整体。
+  - **T14.5**：消息消费时 `max_per_message` 才执行（本片不设每 thread staged 上限，洪水由 TTL + 每文件大小封顶，§12 的磁盘预算账仍在部署复算里）；`unsupported_field` 的 422 撤除在 assembly 层，`app/api/messages.py` 头部那段"until M6"的 docstring 届时一起改口。
+  - **若将来给附件做在线预览**：现在的数据面姿态是"永不 inline"（disposition 写死）；放开那一天要连带改缓存与类型策略，那是新的安全评审，不是删一行 header。
 
 ### M14 T14.2：`attachment` 表 + repo —— 第 15 张表，M14 的账本
 

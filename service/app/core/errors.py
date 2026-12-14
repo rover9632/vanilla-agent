@@ -140,6 +140,18 @@ class NotFoundError(ClientError):
     http_status = 404
 
 
+class PayloadTooLargeError(ClientError):
+    """A request body over a documented byte limit (M14's upload gate,
+    §7/T14.3). 413 rather than 400 because the request is well-formed and
+    would *succeed* if smaller — the honest answer to "why did my file not
+    land" is a size fact, not a shape fact. ``details`` carries
+    ``{field, max_bytes, given_bytes}`` (given is a lower bound once the
+    stream is refused mid-flight, never a lie about a full read)."""
+
+    code = "payload_too_large"
+    http_status = 413
+
+
 class ConflictError(ClientError):
     """Current resource state forbids the action (duplicate idempotent
     submit, archived thread, ...)."""

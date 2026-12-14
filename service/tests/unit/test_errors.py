@@ -25,6 +25,7 @@ from app.core.errors import (
     ConflictError,
     InvalidRequestError,
     NotFoundError,
+    PayloadTooLargeError,
     PermissionDeniedError,
     ProviderError,
     RateLimitedError,
@@ -47,6 +48,10 @@ EXPECTED_REGISTRY: dict[str, tuple[str, int]] = {
     "PermissionDeniedError": ("permission_denied", 403),
     "NotFoundError": ("not_found", 404),
     "ConflictError": ("conflict", 409),
+    # T14.3: the upload gate's size refusal (M14/ADR-016) — a distinct status
+    # and code because "smaller would succeed" is neither a shape error nor
+    # a state conflict.
+    "PayloadTooLargeError": ("payload_too_large", 413),
     # T5.2a: a valid field this build cannot act on (§7 attachments). It shares 422
     # with the framework-synthesized `validation_failed` — legal, because the rule is
     # one *code* per status, not one status per code — and the distinct code is what
@@ -171,6 +176,10 @@ RAISERS: dict[str, AppError] = {
     "denied": PermissionDeniedError("csrf mismatch"),
     "missing": NotFoundError("no such thread", details={"kind": "thread"}),
     "conflict": ConflictError("already seen"),
+    "too_large": PayloadTooLargeError(
+        "file exceeds the upload limit",
+        details={"field": "file", "max_bytes": 8, "given_bytes": 9},
+    ),
     "limited": RateLimitedError("slow down", retry_after_s=12),
     "limited_inf": RateLimitedError("locked out", retry_after_s=float("inf")),
     "provider": ProviderError("model upstream failed"),

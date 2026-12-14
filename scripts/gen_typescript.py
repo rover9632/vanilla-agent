@@ -91,7 +91,15 @@ from app.agent.events import (
     ToolCallOutcomePayload,
     ToolCallStartedPayload,
 )
-from app.api import auth, capabilities, interrupts, messages, runs, threads
+from app.api import (
+    attachments,
+    auth,
+    capabilities,
+    interrupts,
+    messages,
+    runs,
+    threads,
+)
 from app.core.errors import VALIDATION_FAILED_CODE, AppError
 from app.hitl.interrupts import Interrupt
 from app.hitl.prompts import (
@@ -215,6 +223,10 @@ WIRE: tuple[Wire, ...] = (
     # run you are steering, and the server tells you what it is waiting on" is recorded.
     Wire(messages.SteerBody, "request"),
     Wire(messages.SteerAccepted, "response"),
+    # Attachments (T14.3): the staged-upload view. The POST body is multipart
+    # (not a generated type); this is the response the composer keeps and the
+    # message body later references by `attachment_id`.
+    Wire(attachments.AttachmentView, "response"),
     # Interrupts (T8.2): the badge page and the resolve pair.
     Wire(interrupts.InterruptPage, "response"),
     Wire(interrupts.ResolveBody, "request"),

@@ -869,6 +869,11 @@ WRITE_ROUTES: set[str] = {
     # still passes, and a route that could widen permissions would have to be a *second*
     # entry, not this one.
     "POST /threads/{thread_id}/steer",
+    # T14.3: staged upload. Writes an `attachment` row + workspace bytes and nothing
+    # else — no grant, no mode, no rule. The name carries none of the forbidden words
+    # the check below watches, so joining the write surface is a runtime-fact write,
+    # not a permissions-widening one.
+    "POST /threads/{thread_id}/attachments",
     "POST /runs/{run_id}/cancel",
     "POST /interrupts/{interrupt_id}/resolve",
 }
