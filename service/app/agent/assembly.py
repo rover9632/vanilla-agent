@@ -131,6 +131,7 @@ instead of surprising at the first ``read_file``.
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -144,9 +145,13 @@ from pathlib import Path
 from typing import Any, Final
 
 from app.agent.context import (
+    IMAGE_SKIP_NOT_VISION,
+    IMAGE_SKIP_OVER_CAP,
+    IMAGE_SKIP_READ_FAILED,
     AgentBrief,
     ContextBuilder,
     ContextError,
+    ImageDecision,
     SkillBrief,
     ThreadParams,
     render_history,
@@ -159,7 +164,7 @@ from app.agent.loop import (
     RunTarget,
     SteeredAdoption,
 )
-from app.agent.model import ModelClient, ModelMessage, ModelToolCall
+from app.agent.model import ModelClient, ModelImagePart, ModelMessage, ModelToolCall
 from app.agent.openai_client import OpenAIModelClient
 from app.agent.runner import RunHandle, RunManager, RunSpec
 from app.agent.spawn import SubagentSpawner
@@ -1343,6 +1348,30 @@ class RunAssembler:
                     registry,
                     builder.params.permission_mode,
                 )
+                # 9c. T14.7: the opening turn's image decisions — computed
+                # once here (this is the layer that may touch bytes and knows
+                # the run's snapshot), rendered by the SAME render_history
+                # the history went through, so "live turn equals its own
+                # replay" stays a construction, not a discipline.
+                opening = render_history(
+                    [message],
+                    image_decisions=await self._opening_image_decisions(
+                        principal,
+                        message.id,
+                        attachment_rows,
+                        model=builder.params.model,
+                        snapshot=snapshot,
+                    ),
+                )
+                if opening.dropped:
+                    # Degradations are facts about this run's context, not
+                    # failures: the manifest already told the model, the log
+                    # tells the operator.
+                    _logger.info(
+                        "opening-turn attachment notes: %s",
+                        ", ".join(opening.dropped),
+                        extra={"run_id": run.id, "codes": list(opening.dropped)},
+                    )
                 spec = RunSpec(
                     identity=RunTarget(
                         principal=principal, thread_id=thread.id, run_id=run.id
@@ -1364,17 +1393,14 @@ class RunAssembler:
                     ),
                     # The rows render to what is already stored, and the message this
                     # submit wrote is appended rather than re-read: one source of truth
-                    # for the conversation (the log) plus one explicit addition, so the
-                    # loop never needs a second read. Since T14.5 the addition renders
-                    # that same row through the history renderer (rather than a second
-                    # ModelMessage built beside it): text-only turns are byte-identical
-                    # to the old ``ModelMessage.user(content)``, and from here the
-                    # live-turn-equals-its-own-replay property is structural, which is
-                    # exactly where T14.7's attachment rules will hang.
-                    history=(
-                        *history.messages,
-                        *render_history([message]).messages,
-                    ),
+                    # for the conversation (the log) plus one explicit addition (9c), so
+                    # the loop never needs a second read. Since T14.5 the addition
+                    # renders that same row through the history renderer; since T14.7
+                    # it carries the image decisions — and a later re-render of this
+                    # very row (next run's history, a resume) has no decisions handed
+                    # to it, which is precisely ADR-016's "history does not re-mount
+                    # images" as a structural fact rather than a rule to remember.
+                    history=(*history.messages, *opening.messages),
                 )
                 # 10. hand it to the supervisor
                 try:
@@ -2106,6 +2132,106 @@ class RunAssembler:
             )
 
         return source
+
+    async def _opening_image_decisions(
+        self,
+        principal: Principal,
+        message_id: str,
+        attachment_rows: Sequence[AttachmentRecord],
+        *,
+        model: str,
+        snapshot: ConfigSnapshot,
+    ) -> dict[str, tuple[ImageDecision, ...]]:
+        """Which image attachments of the opening message enter the model's
+        image modality (T14.7/ADR-016) — decided here, rendered in
+        :mod:`app.agent.context`.
+
+        The assembly owns the decision because every input is an
+        assembly-side fact: the run's resolved model against the snapshot
+        generation it was born on (capability gate + cap, invariant #6), the
+        upload order (``(created_at, id)`` — ADR-016's "最先上传", which is
+        NOT the message's part order), and the bytes themselves (this is the
+        only layer allowed I/O; context.py is zero-I/O by AST guard).
+
+        Keyed by message id whenever the message carries ANY attachment — an
+        empty decision tuple still flips the renderer into manifest mode,
+        because a non-vision deployment still owes the model the 清点段.
+        Reads are best-effort by design: unreadable, vanished or grown-past-
+        cap bytes degrade to a ``read_failed`` decision and a text reference
+        — an attachment never fails a run.
+        """
+        if not attachment_rows:
+            return {}
+        image_rows = [
+            rec for rec in attachment_rows if rec.media_type.startswith("image/")
+        ]
+        if not image_rows:
+            return {message_id: ()}
+        gated = model in snapshot.settings.provider.image_models
+        cap = snapshot.settings.attachments.max_images_per_message
+        max_bytes = snapshot.settings.attachments.max_file_bytes
+        # Selection order is upload order; placement in the rendered message
+        # follows the part order — two orders, two owners, both pinned.
+        ranked = sorted(image_rows, key=lambda rec: (rec.created_at, rec.id))
+        chosen = {rec.id for rec in ranked[:cap]} if gated else frozenset()
+        paths = (
+            WorkspacePaths.for_user(self._data_dir, principal.user_id)
+            if self._data_dir is not None
+            else None
+        )
+        decisions: list[ImageDecision] = []
+        for rec in image_rows:
+            if not gated:
+                decisions.append(ImageDecision(rec.id, reason=IMAGE_SKIP_NOT_VISION))
+            elif rec.id not in chosen:
+                decisions.append(ImageDecision(rec.id, reason=IMAGE_SKIP_OVER_CAP))
+            else:
+                part = self._read_image_part(paths, rec, max_bytes)
+                decisions.append(
+                    ImageDecision(rec.id, part=part)
+                    if part is not None
+                    else ImageDecision(rec.id, reason=IMAGE_SKIP_READ_FAILED)
+                )
+        return {message_id: tuple(decisions)}
+
+    def _read_image_part(
+        self,
+        paths: WorkspacePaths | None,
+        rec: AttachmentRecord,
+        max_bytes: int,
+    ) -> ModelImagePart | None:
+        """Bytes → :class:`ModelImagePart`, or ``None`` (reason in the log).
+
+        The size re-check against the upload-time row matters because the
+        workspace is mutable (ADR-016): a file grown past the upload cap
+        between staging and sending is not a file this deployment agreed to
+        base64 into a provider request.
+        """
+        if paths is None:
+            _logger.warning("attachment %s: no data_dir wired, image skipped", rec.id)
+            return None
+        try:
+            target = paths.resolve(rec.workdir_path)
+            if not target.is_file():
+                raise FileNotFoundError(rec.workdir_path)
+            data = target.read_bytes()
+        except (OSError, ValueError) as exc:
+            # ValueError covers WorkspacePathError (its base): a recorded path
+            # that no longer resolves is the same fact as a missing file.
+            _logger.warning("attachment %s unreadable: %s", rec.id, exc)
+            return None
+        if len(data) > max_bytes:
+            _logger.warning(
+                "attachment %s grew past the upload cap (%d > %d), image skipped",
+                rec.id,
+                len(data),
+                max_bytes,
+            )
+            return None
+        return ModelImagePart(
+            data_base64=base64.b64encode(data).decode("ascii"),
+            media_type=rec.media_type,
+        )
 
     async def _history(self, principal: Principal, thread_id: str) -> list[Message]:
         """Every message row of the thread, paged forward.

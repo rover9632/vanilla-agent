@@ -369,14 +369,17 @@ async def test_a_message_consumes_its_references_and_records_parts(
     assert err["code"] == "invalid_request"
     assert err["details"]["reason"] == "attachment_consumed"
 
-    # The live turn told the model where the files are (text reference today;
-    # the image modality is T14.7 riding this same renderer).
+    # The live turn told the model where the files are: the shipped config
+    # gates no model for images (image_models=[]), so the manifest names the
+    # PNG's fate and both addresses — T14.7's text floor under the modality.
     request = provider.current.seen[-1]
     asked = [m for m in request.messages if m.role == "user"]
     content = asked[-1].content
+    assert asked[-1].image_parts == ()
     assert "compare these" in content
-    assert "<file path=" in content
+    assert "<attachments count=2>" in content
     assert "note.txt" in content and "photo.png" in content
+    assert "status=skipped_model_not_vision" in content
 
 
 async def test_a_replayed_message_does_not_double_consume(

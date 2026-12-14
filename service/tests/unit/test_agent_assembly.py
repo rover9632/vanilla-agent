@@ -28,6 +28,7 @@ until the process runs out of sockets.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
@@ -49,6 +50,7 @@ from app.agent.assembly import (
 )
 from app.agent.model import (
     ModelMessage,
+    ModelRole,
     ModelToolCall,
     ScriptedModelClient,
     ScriptedTurn,
@@ -123,18 +125,25 @@ def make_snapshot(
     allowed_models: list[str] | None = None,
     max_turns: int = 5,
     max_per_message: int | None = None,
+    image_models: list[str] | None = None,
+    max_images_per_message: int | None = None,
 ) -> ConfigSnapshot:
-    attachments: dict[str, int] = (
-        {} if max_per_message is None else {"max_per_message": max_per_message}
-    )
+    attachments: dict[str, int] = {}
+    if max_per_message is not None:
+        attachments["max_per_message"] = max_per_message
+    if max_images_per_message is not None:
+        attachments["max_images_per_message"] = max_images_per_message
+    provider: dict[str, Any] = {
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "sk-test-not-a-real-key",
+        "model_name": model,
+        "allowed_models": allowed_models,
+    }
+    if image_models is not None:
+        provider["image_models"] = image_models
     settings = Settings.model_validate(
         {
-            "provider": {
-                "base_url": "https://llm.example.com/v1",
-                "api_key": "sk-test-not-a-real-key",
-                "model_name": model,
-                "allowed_models": allowed_models,
-            },
+            "provider": provider,
             "limits": {"max_turns": max_turns},
             "attachments": attachments,
         }
@@ -192,11 +201,14 @@ class Harness:
         snapshot: ConfigSnapshot | None = None,
         scripts: Sequence[Any] = ("the answer",),
         client_class: type[TrackedScript] = TrackedScript,
+        data_dir: Path | None = None,
     ) -> None:
         self.db = database
         self.clock = FakeClock()
         self.snap = snapshot or make_snapshot()
         self.store = ConfigStore(self.snap)
+        #: T14.7: where attachment bytes live; only the image tests need it.
+        self.data_dir = data_dir
         self.scripts: list[Any] = list(scripts)
         self.client_class = client_class
         #: Scripts queued for the *next* generation the factory builds — a reload test
@@ -243,6 +255,7 @@ class Harness:
             clients=self.clients,
             clock=self.clock,
             attachments=self.attachments,
+            data_dir=self.data_dir,
         )
 
     def with_message_repo(self, messages: MessageRepo) -> RunAssembler:
@@ -1012,12 +1025,18 @@ async def test_attachments_are_consumed_parts_written_and_the_model_is_told(
     assert submitted.replayed is False
 
     asked = [m for m in h.built[0].requests[0].messages if m.role == "user"]
+    # T14.7 shape: the opening turn carries the 清点段 (this harness's
+    # snapshot gates no model for images, so the PNG's fate is named) — and
+    # it renders from the row through the history renderer, byte-pinned.
+    assert asked[-1].image_parts == ()
     assert asked[-1].content == (
         "look at these\n"
-        '<file path="attachments/x/aid-png/pic.png" name="pic.png" '
-        'media_type="image/png"/>\n'
-        '<file path="attachments/x/aid-md/n.md" name="n.md" '
-        'media_type="text/markdown"/>'
+        "<attachments count=2>\n"
+        '- name="pic.png" media="image/png" bytes=7'
+        ' path="attachments/x/aid-png/pic.png" status=skipped_model_not_vision\n'
+        '- name="n.md" media="text/markdown" bytes=7'
+        ' path="attachments/x/aid-md/n.md" status=file\n'
+        "</attachments>"
     ), "the opening turn renders from the row through the history renderer"
 
 
@@ -1101,6 +1120,157 @@ async def test_the_idempotent_replay_never_consumes_or_writes_parts_again(
     rec_after = await h.attachments.get(U1, rec.id)
     assert rec_after is not None and rec_after.status == ATTACHMENT_CONSUMED
     assert len(h.built[0].requests) == 1  # no provider request from a replay
+
+
+async def _stage_image(
+    h: Harness,
+    thread_id: str,
+    aid: str,
+    name: str,
+    data: bytes,
+    *,
+    media: str = "image/png",
+):
+    """Stage a row AND write the bytes where the endpoint would have (T14.3
+    order inverted is fine here: the sweep's freshness guard is not under
+    test, the render path is)."""
+    rec = await h.attachments.stage(
+        U1,
+        thread_id,
+        display_name=name,
+        media_type=media,
+        size=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+        workdir_path=f"attachments/{thread_id}/{aid}/{name}",
+        attachment_id=aid,
+    )
+    assert h.data_dir is not None, "image tests must build the harness with a data_dir"
+    target = h.data_dir / "workspaces" / "u1" / rec.workdir_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    return rec
+
+
+async def test_gated_images_reach_the_model_and_history_stays_text(
+    db: SqliteDatabase, tmp_path: Path
+) -> None:
+    """T14.7's two rulings in one arc: the opening turn carries the bytes as
+    image parts (plus the manifest, injected ones included); the NEXT run
+    re-renders those very rows as text-only `<file>` references — history
+    never re-mounts images, and that is structural (no decisions are handed
+    to a history render), not a rule somebody remembered."""
+    h = Harness(
+        db,
+        snapshot=make_snapshot(image_models=["m"]),
+        scripts=("one", "two"),
+        data_dir=tmp_path / "data",
+    )
+    tid = await h.make_thread()
+    a = await _stage_image(h, tid, "img-a", "a.png", b"AAA")
+    b = await _stage_image(h, tid, "img-b", "b.png", b"BBB")
+
+    first = await h.submit("look", attachments=[a.id, b.id])
+    await h.finish(first)
+    opening = h.built[0].requests[0].messages[-1]
+    assert [p.data_base64 for p in opening.image_parts] == [
+        base64.b64encode(b"AAA").decode(),
+        base64.b64encode(b"BBB").decode(),
+    ]
+    assert all(p.media_type == "image/png" for p in opening.image_parts)
+    assert opening.content.count("status=injected") == 2
+
+    second = await h.submit("and?")
+    await h.finish(second)
+    # the first run's lease release closed its client (T5.2a: 归零才 aclose),
+    # so the second run speaks through a fresh one
+    users = [m for m in h.built[-1].requests[0].messages if m.role is ModelRole.USER]
+    assert len(users) == 2
+    assert not users[0].image_parts  # the image-bearing row, re-rendered: text only
+    assert '<file path="attachments/' in users[0].content
+    assert "<attachments count=" not in users[0].content  # no manifest on history
+    assert users[1].content == "and?"
+
+
+async def test_a_non_vision_model_gets_the_manifest_only(
+    db: SqliteDatabase, tmp_path: Path
+) -> None:
+    """The capability gate (ADR-016 ruling ②): the default deployment has an
+    empty image_models list, so bytes are never read, no image parts exist,
+    and the manifest — the model's only channel — says exactly why."""
+    h = Harness(db, scripts=("ok",), data_dir=tmp_path / "data")
+    tid = await h.make_thread()
+    a = await _stage_image(h, tid, "img-x", "x.png", b"XXX")
+
+    submitted = await h.submit("look", attachments=[a.id])
+    await h.finish(submitted)
+    opening = h.built[0].requests[0].messages[-1]
+    assert opening.image_parts == ()
+    assert "status=skipped_model_not_vision" in opening.content
+    assert 'path="attachments/' in opening.content  # the address survives
+
+
+async def test_the_cap_picks_by_upload_order_not_part_order(
+    db: SqliteDatabase, tmp_path: Path
+) -> None:
+    """ADR-016 ruling ①: "最多3张最先上传" — with cap=1 the FIRST-uploaded
+    image wins even when the caller lists the newer one first; the loser's
+    manifest line names the cap. Placement follows part order, selection
+    follows (created_at, id): two orders, two owners."""
+    h = Harness(
+        db,
+        snapshot=make_snapshot(image_models=["m"], max_images_per_message=1),
+        scripts=("ok",),
+        data_dir=tmp_path / "data",
+    )
+    tid = await h.make_thread()
+    older = await _stage_image(h, tid, "img-old", "old.png", b"OLD")
+    newer = await _stage_image(h, tid, "img-new", "new.png", b"NEW")
+
+    submitted = await h.submit("look", attachments=[newer.id, older.id])
+    await h.finish(submitted)
+    opening = h.built[0].requests[0].messages[-1]
+    assert [p.data_base64 for p in opening.image_parts] == [
+        base64.b64encode(b"OLD").decode()
+    ]
+    # manifest order follows the message's part order: newer first
+    lines = [ln for ln in opening.content.splitlines() if ln.startswith("- ")]
+    assert (
+        lines[0].startswith('- name="new.png"') and "skipped_over_image_cap" in lines[0]
+    )
+    assert lines[1].startswith('- name="old.png"') and "status=injected" in lines[1]
+
+
+async def test_a_missing_file_degrades_and_the_run_still_happens(
+    db: SqliteDatabase, tmp_path: Path
+) -> None:
+    """An attachment must never fail a run: bytes gone (user edited their
+    workspace — ADR-016's admitted mutability) degrade to a text line with
+    an honest status, and the run completes normally."""
+    h = Harness(
+        db,
+        snapshot=make_snapshot(image_models=["m"]),
+        scripts=("ok",),
+        data_dir=tmp_path / "data",
+    )
+    tid = await h.make_thread()
+    rec = await h.attachments.stage(
+        U1,
+        tid,
+        display_name="ghost.png",
+        media_type="image/png",
+        size=3,
+        sha256="ab" * 32,
+        workdir_path=f"attachments/{tid}/img-g/ghost.png",
+        attachment_id="img-g",
+    )
+    # deliberately no file on disk
+    submitted = await h.submit("look", attachments=[rec.id])
+    await h.finish(submitted)
+    opening = h.built[0].requests[0].messages[-1]
+    assert opening.image_parts == ()
+    assert "status=skipped_read_failed" in opening.content
+    run_row = await h.runs.get(U1, submitted.run_id)
+    assert run_row is not None and run_row.status == "completed"
 
 
 async def test_an_assembler_without_the_ledger_refuses_attachments_loudly(

@@ -89,6 +89,7 @@ from typing import Any, Final, Protocol
 
 from app.agent.model import (
     MCP_TOOL_PREFIX,
+    ModelImagePart,
     ModelMessage,
     ModelRequest,
     ModelRole,
@@ -247,10 +248,21 @@ UNTRUSTED_TAG: Final = "untrusted"
 def _attr(value: object) -> str:
     """An XML-ish attribute value: quoted, and never able to close the tag it
     is inside (content is data, §8.5 — it must not be able to end its own
-    quarantine or forge a sibling attribute)."""
+    quarantine or forge a sibling attribute).
+
+    ``<`` is escaped too (T14.7): quoting alone keeps the *attribute*
+    structure, but a filename carrying a literal ``</attachments>`` would
+    still read as a tag closing to the one parser that matters — the model —
+    so tag-shaped bytes cannot survive inside any attribute this module
+    writes (``<file …/>`` lines, the manifest, ``<untrusted source=…>``)."""
     text = value if isinstance(value, str) else _json_text(value)
     return (
-        '"' + text.replace("&", "&amp;").replace('"', "&quot;").replace("\n", " ") + '"'
+        '"'
+        + text.replace("&", "&amp;")
+        .replace('"', "&quot;")
+        .replace("<", "&lt;")
+        .replace("\n", " ")
+        + '"'
     )
 
 
@@ -726,6 +738,145 @@ def _file_tag(part: HistoryPartLike) -> str:
     return "<file " + " ".join(attrs) + "/>"
 
 
+# --- T14.7: the image-modality vocabulary (ADR-016's two rulings) --------------
+
+#: Skip reasons an assembler may attach to an image decision. The renderer
+#: maps each to a manifest status; adding one means adding both halves here
+#: (the vocabulary has a single home — this module renders it, the assembly
+#: produces it).
+IMAGE_SKIP_OVER_CAP: Final = "over_cap"
+IMAGE_SKIP_NOT_VISION: Final = "model_not_vision"
+IMAGE_SKIP_READ_FAILED: Final = "read_failed"
+IMAGE_SKIP_REASONS: Final = frozenset(
+    {IMAGE_SKIP_OVER_CAP, IMAGE_SKIP_NOT_VISION, IMAGE_SKIP_READ_FAILED}
+)
+
+#: Manifest statuses (model-visible words; pinned byte-for-byte by tests).
+IMAGE_STATUS_INJECTED: Final = "injected"
+IMAGE_STATUS_OVER_CAP: Final = "skipped_over_image_cap"
+IMAGE_STATUS_NOT_VISION: Final = "skipped_model_not_vision"
+IMAGE_STATUS_READ_FAILED: Final = "skipped_read_failed"
+IMAGE_STATUS_FILE: Final = "file"
+_STATUS_BY_REASON: Final = {
+    IMAGE_SKIP_OVER_CAP: IMAGE_STATUS_OVER_CAP,
+    IMAGE_SKIP_NOT_VISION: IMAGE_STATUS_NOT_VISION,
+    IMAGE_SKIP_READ_FAILED: IMAGE_STATUS_READ_FAILED,
+}
+
+
+@dataclass(frozen=True)
+class ImageDecision:
+    """One image attachment's fate in the opening turn, decided by the
+    assembly (which owns the snapshot, the bytes and the upload order) and
+    *rendered* here (which owns every model-visible word).
+
+    Exactly one of :attr:`part` / :attr:`reason` is set: an injected image
+    carries its bytes, a skipped one carries a member of
+    :data:`IMAGE_SKIP_REASONS`. The split keeps this module I/O-free (the AST
+    guard) while keeping the manifest template — the thing tests pin and the
+    model reads — single-authored.
+    """
+
+    attachment_id: str
+    part: ModelImagePart | None = None
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.part is None) == (self.reason is None):
+            raise ValueError("an image decision carries exactly one of part/reason")
+        if self.reason is not None and self.reason not in IMAGE_SKIP_REASONS:
+            raise ValueError(
+                f"unknown image skip reason {self.reason!r}"
+                f" (want {sorted(IMAGE_SKIP_REASONS)})"
+            )
+
+    @property
+    def status(self) -> str:
+        if self.part is not None:
+            return IMAGE_STATUS_INJECTED
+        assert self.reason is not None  # __post_init__ guarantees one side
+        return _STATUS_BY_REASON[self.reason]
+
+
+def _manifest_line(payload: Mapping[str, Any], status: str) -> str:
+    """One inventory line (ADR-016's 清点段): the model sees pixels but not
+    names or paths, so *every* attachment of the opening message is listed —
+    injected ones too — with the address the file tools take. Values ride
+    :func:`_attr` (quoted, tag-closing neutralized): a filename is user data,
+    and data must not be able to forge manifest structure."""
+    name = payload.get("name")
+    media = payload.get("media_type")
+    path = payload.get("workdir_path") or payload.get("path")
+    size = payload.get("size")
+    fields = [
+        f"name={_attr(name if isinstance(name, str) and name else 'unnamed')}",
+        f"media={_attr(media if isinstance(media, str) and media else 'unknown')}",
+        f"bytes={size if isinstance(size, int) and not isinstance(size, bool) else '?'}",
+        f"path={_attr(path if isinstance(path, str) and path else '?')}",
+        f"status={status}",
+    ]
+    return "- " + " ".join(fields)
+
+
+def _render_opening_user(
+    row: HistoryRowLike,
+    decisions: Sequence[ImageDecision],
+    dropped: list[str],
+) -> tuple[list[str], list[ModelImagePart]]:
+    """The opening user turn of a submit that carries attachments.
+
+    Text first, then ONE manifest block listing every attachment with its
+    fate — including the injected images, because the model sees their pixels
+    but not their names or paths, and the manifest is where it learns what to
+    hand ``read_file`` next turn. Placement of injected images follows the
+    message's part order (the caller's stated intent); *selection* of which
+    images were injected at all was the assembly's, in upload order — the two
+    orders are different facts with different owners (ADR-016).
+    """
+    by_id = {decision.attachment_id: decision for decision in decisions}
+    text_chunks: list[str] = []
+    manifest: list[str] = []
+    images: list[ModelImagePart] = []
+    skipped: dict[str, int] = {}
+    for part in row.parts:
+        if part.type == "text":
+            text = _payload_text(part.payload, "text", "content")
+            if text:
+                text_chunks.append(text)
+        elif part.type == "thinking":
+            continue
+        elif part.type in ("image", "file"):
+            payload = part.payload
+            aid = payload.get("attachment_id")
+            decision = by_id.get(aid) if isinstance(aid, str) else None
+            if decision is None:
+                # A non-image part needs no decision; an image part without
+                # one is an assembly bug — degrade to a text reference and
+                # say so in the codes rather than guessing bytes we lack.
+                if part.type == "image":
+                    dropped.append("user:image:undecided")
+                status = IMAGE_STATUS_FILE
+            else:
+                status = decision.status
+                if decision.part is not None:
+                    images.append(decision.part)
+                else:
+                    reason = decision.reason or "?"
+                    skipped[reason] = skipped.get(reason, 0) + 1
+            manifest.append(_manifest_line(payload, status))
+        else:
+            dropped.append(f"user:{part.type}")
+    for reason, count in sorted(skipped.items()):
+        dropped.append(f"images_skipped:{reason}:{count}")
+    if manifest:
+        text_chunks.append(
+            f"<attachments count={len(manifest)}>\n"
+            + "\n".join(manifest)
+            + "\n</attachments>"
+        )
+    return text_chunks, images
+
+
 def _tool_call_of(payload: Mapping[str, Any]) -> ModelToolCall | None:
     """The call as the model wrote it, or ``None`` if unidentifiable.
 
@@ -746,7 +897,11 @@ def _tool_call_of(payload: Mapping[str, Any]) -> ModelToolCall | None:
     return ModelToolCall(id=call_id, name=name, arguments=arguments)
 
 
-def render_history(rows: Sequence[HistoryRowLike]) -> HistoryRender:
+def render_history(
+    rows: Sequence[HistoryRowLike],
+    *,
+    image_decisions: Mapping[str, Sequence[ImageDecision]] | None = None,
+) -> HistoryRender:
     """Turn stored rows into provider messages.
 
     Rules, each pinned by a test:
@@ -765,6 +920,17 @@ def render_history(rows: Sequence[HistoryRowLike]) -> HistoryRender:
       rather than being repaired here — the loop (T4.4) owns that decision,
       because only it knows whether the gap came from a cancellation, an
       interrupt, or our own bug.
+    * **attachments (T14.7, ADR-016)**: a user row *named* in
+      ``image_decisions`` — the opening message of the submit being assembled,
+      the only turn that may carry image parts — renders its attachment parts
+      as the 清点段 manifest (every attachment, injected or not, with its
+      fate) plus the injected images as :class:`ModelImagePart`s. Any OTHER
+      user row (history turns, steers, a resume re-render) keeps the T4.1
+      text-only rule: ``<file …/>`` lines and no bytes — history does not
+      re-mount images, so its cost stays bounded no matter how many pictures
+      the thread has seen. Which images were chosen, and why the rest were
+      not, is the caller's decision (:class:`ImageDecision`); this function
+      only renders decisions it is handed, byte-identically every time.
     """
     messages: list[ModelMessage] = []
     dropped: list[str] = []
@@ -775,6 +941,7 @@ def render_history(rows: Sequence[HistoryRowLike]) -> HistoryRender:
         kind: str,
         content: str,
         calls: Sequence[ModelToolCall] = (),
+        images: Sequence[ModelImagePart] = (),
     ) -> None:
         """Build one message *inside* the guard.
 
@@ -785,7 +952,12 @@ def render_history(rows: Sequence[HistoryRowLike]) -> HistoryRender:
         """
         try:
             messages.append(
-                ModelMessage(role, content=content, tool_calls=tuple(calls))
+                ModelMessage(
+                    role,
+                    content=content,
+                    tool_calls=tuple(calls),
+                    image_parts=tuple(images),
+                )
             )
         except ModelShapeError:
             dropped.append(f"{kind}:invalid")
@@ -826,24 +998,40 @@ def render_history(rows: Sequence[HistoryRowLike]) -> HistoryRender:
                 else:
                     dropped.append(f"tool:{part.type}")
         elif role == "user":
-            chunks: list[str] = []
-            for part in row.parts:
-                if part.type == "text":
-                    text = _payload_text(part.payload, "text", "content")
-                    if text:
-                        chunks.append(text)
-                elif part.type in ("image", "file"):
-                    tag = _file_tag(part)
-                    if tag:
-                        chunks.append(tag)
+            decisions = None
+            if image_decisions is not None:
+                # ``id`` is on the DB row but deliberately NOT on the structural
+                # protocol: history renders never name a row, and getattr keeps
+                # the hand-built test rows (and any future caller) working.
+                row_id = getattr(row, "id", None)
+                if row_id is not None:
+                    decisions = image_decisions.get(str(row_id))
+            images: list[ModelImagePart] = []
+            if decisions is None:
+                # The historical shape (T4.1): attachments are text references
+                # and nothing else. Every user row that is not the opening
+                # message of the submit being assembled lands here — history
+                # never re-mounts images (ADR-016's per-turn ruling).
+                chunks: list[str] = []
+                for part in row.parts:
+                    if part.type == "text":
+                        text = _payload_text(part.payload, "text", "content")
+                        if text:
+                            chunks.append(text)
+                    elif part.type in ("image", "file"):
+                        tag = _file_tag(part)
+                        if tag:
+                            chunks.append(tag)
+                        else:
+                            dropped.append(f"user:{part.type}:unlabelled")
+                    elif part.type == "thinking":
+                        continue
                     else:
-                        dropped.append(f"user:{part.type}:unlabelled")
-                elif part.type == "thinking":
-                    continue
-                else:
-                    dropped.append(f"user:{part.type}")
-            if chunks:
-                emit(ModelRole.USER, "user", "\n".join(chunks))
+                        dropped.append(f"user:{part.type}")
+            else:
+                chunks, images = _render_opening_user(row, decisions, dropped)
+            if chunks or images:
+                emit(ModelRole.USER, "user", "\n".join(chunks), images=images)
         elif role == "system":
             chunks = [
                 text

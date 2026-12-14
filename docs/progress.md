@@ -28,9 +28,32 @@
 
 - **2026-12-14 r3.85**：**T14.6 ✅ —— ModelMessage 图片通道与 Chat Completions list-parts**。`ModelImagePart{data_base64, media_type}`（base64 字符集 + `image/<subtype>` 双正则，是 data URL 插值前的最后一道形状门）；`ModelMessage.image_parts` 仅 USER 可携（`__post_init__` 拒绝其余三角色）；**成形偏离**：`content` 保持 `str` 而非改 parts 序列（计划原文），渲染器需要的恰是"一段文本 + N 张图"、`.content` 的几十处读者零波及。`to_chat_messages`：有图才发数组、空 text 段省略（部分兼容网关拒空 text part）、data URL 逐字段钉死；估算加 `IMAGE_TOKEN_COST=1024`/张（base64 永不按字符计）。见 §2 T14.6 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**70 / 92 TODO 完成**，下一项 **T14.7**（render_history 图片规则与清点段）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.86**：**T14.7 ✅ —— render_history 图片规则与清点段**。决定与渲染分居两层：`ImageDecision`（XOR：part/reason 恰一）词汇与清单模板住 context.py，装配层 `_opening_image_decisions` 独占事实判断（能力门×出生快照、`(created_at,id)` 选取前 N、字节读取 + 超限复检、缺文件降级 `read_failed` 绝不 fail run）。`render_history` 增 `image_decisions`（按 message id 键控）：**无 decisions 的行一律 T4.1 文本形**——历史/steer/resume 不重挂图片自此是构造事实。`_attr` 补 `<` 转义（三处属性共享的防逃逸收口）。见 §2 T14.7 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**71 / 92 TODO 完成**，下一项 **T14.8**（前端上传与转录渲染）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.7：render_history 图片规则 —— 决定与渲染分居，历史不重挂成构造事实
+
+- **任务要求**：§9 T14.7 行——ADR-016 两条口径 + 清点段的落点：本次 user 消息按 `(created_at,id)` 取前 `max_images_per_message` 张进模态（能力门 `image_models`），落选与所有历史回合一律 `_file_tag` 文本行；带附件必附清点段（含已进模态的图片——像素不带名字和路径）；字节读取失败降级 + note 码、绝不 fail run；在世开局轮与重放共用同一渲染器（逐字节守卫）。验收：3 张界限与上传序、清单逐条去向、敌意文件名不逃出结构、顺序一致性、缺失降级、逐字节守卫。
+
+- **实现口径**：
+  - **决定与渲染分居两层**：`ImageDecision{attachment_id, part|reason}`（XOR 形状，`__post_init__` 钉死）与清单模板住 context.py（渲染词汇的既有作者）；装配层 `_opening_image_decisions` 做全部**事实判断**——能力门与上限读 run 出生快照（invariant #6）、选取序 `(created_at,id)`、字节读取、超限复检。context.py 的零 I/O AST 守卫因此一字未动：渲染器只渲染 handed decisions，从不伸手拿字节。
+  - **历史不重挂是构造事实，不是纪律**：`render_history(rows, image_decisions=…)` 按 message id 键控；只有 submit 为开局行传入 decisions，任何其它渲染（下一 run 的历史、steer、resume 重建）拿不到键 ⇒ 自动落回 T4.1 的 `<file>` 文本形。"忘了不重挂"这种事故在形状上不可表达（T14.5 把开局轮并进同一渲染器正是为这一步铺路）。
+  - **两个序，两个主人**：选取序 = 上传序（`(created_at,id)`，ADR-016 的"最先上传"）；清单与 parts 的排布序 = 消息 part 序（调用者意图，T14.5 已定）。用例专门构造"caller 把新图排前面"证明 cap=1 时进的仍是旧图、而清单首行仍是新图。
+  - **降级矩阵齐**：`model_not_vision`（门关）/ `over_cap`（超张）/ `read_failed`（文件没了、路径失效、或**上传后长大超过 max_file_bytes**——workspace 可变是 ADR-016 的前提，复检挡住"staged 时 8 MiB、发送时 800 MiB"的 base64 炸弹）；三者各有清单 status 词与 `images_skipped:<reason>:<N>` dropped 码（进 notes 通道），外加 `user:image:undecided`（装配漏决定的 bug 哨兵——降级为 file 行而不是猜）。
+  - **`_attr` 补 `<` 转义**：清单把用户文件名带进模型可见文本，引号转义只保属性结构、不保标签结构——敌意名里的字面 `</attachments>` 对"唯一的解析者（模型）"仍是结构。转义加在 `_attr`（属性转义唯一作者）⇒ `<file>`、清单、`<untrusted source=…>` 三处同时收紧；既有钉死字节不含 `<`，零回归。
+  - **清单形态**：`<attachments count=N>` 头 + 每项 `- name=… media=… bytes=… path=… status=…` + 尾——含 injected 项（模型看得见像素、看不见地址，清单是它下轮调 `read_file` 的唯一地址来源）；path 用 workspace 相对形（文件工具收的就是这个）。
+  - **开局渲染的 dropped 码进日志**（run 上下文的事实，不是失败）：`opening-turn attachment notes` 一条 INFO，带 codes 与 run_id——params_json 的 notes 通道属于 build()，开局渲染不经它，日志是诚实的落点。
+
+- **验证**：全仓 hermetic `make test` **3132 passed, 1 skipped**（基线 3121；+11 = context 渲染 7 例 + assembly 端到端 4 例）。关键用例：`test_opening_row_renders_manifest_and_injected_images`（清单**逐字节**断言，含 injected/over_cap/file 三种 status 同场）；`test_history_rows_never_re_mount_images`（同一行无 decisions ⇒ `<file>` 三连 + 零 image parts）；`test_gated_images_reach_the_model_and_history_stays_text`（真 bytes 进 `image_parts`、base64 对账；**第二个 run** 的历史里同一行退回文本形、无清单——端到端的"构造事实"证明）；`test_the_cap_picks_by_upload_order_not_part_order`（两个序各自钉死）；`test_a_missing_file_degrades_and_the_run_still_happens`（run 照常 completed）；`test_a_hostile_filename_cannot_break_the_manifest_structure`（引号/换行/`</attachments>`/`<system>` 全灭）；`test_image_decision_is_xor_and_closed`；确定性双渲染相等。T14.5 的两处旧断言随形态改口（开局轮 content 从 `<file>` 行变清单——同一渲染器的输出演进，非行为回归）。覆盖率：context **99%**、assembly **95%**（§10 门过）。`make lint` 全绿（pyright 0 error）；config-check 0 error；gen-ts **550 行无漂移**（渲染层不进线协议，前端零改动——它的活是 T14.8）。
+
+- **交下去的账**：
+  - **T14.8（前端）**：转录要渲染 `image`/`file` part（payload 五键已在 `MessagePartView.payload` 里，缩略图走 `GET /threads/{id}/attachments/{aid}`）；清单文本只进模型不进 UI——UI 的事实源是 parts，不是渲染文本。
+  - **T14.9（e2e）**：验收行"断言请求含 2 image parts"现在可写——`provider.seen` 的 `ModelRequest.messages[-1].image_parts` 直接断言（T14.6 已备好观测面）；出厂配置 `image_models=[]`，e2e 需要自带 config 树（T9.3 skill e2e 的先例）或断言降级形。
+  - **steering 注入口**（`loop._inject_steers` 的 `ModelMessage.user(note.content)`）仍纯文本——steer 无附件是 §7 口径；若未来放开，decisions 键控形状已支持按 message id 扩展。
+  - **`IMAGE_TOKEN_COST` 与清单文本的水位账**：清单每行约 30 token 级、图片每张 1024——T13.1 校准估算时这两项一起对表。
 
 ### M14 T14.6：ModelMessage 图片通道 —— 最小侵入的形状偏离
 
