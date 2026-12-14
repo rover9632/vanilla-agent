@@ -108,7 +108,7 @@ reload 触发方式：**`kill -HUP <pid>` 或重启**。没有 HTTP reload 端�
 
 ## 5. 数据模型边界
 
-SQLite（WAL + `busy_timeout` + 单写者 executor，ADR-003），手写迁移、stdlib `sqlite3`，14 张表。**只存运行时事实**（users/sessions/workspace/thread/message/message_part/run/event_log/tool_call/interrupt/artifact/usage/compaction/audit_log）；不存在任何配置类表、不存在 at-rest 加密主密钥。表级列清单见 plan §6。
+SQLite（WAL + `busy_timeout` + 单写者 executor，ADR-003），手写迁移、stdlib `sqlite3`，15 张表（0002 起）。**只存运行时事实**（users/sessions/workspace/thread/message/message_part/run/event_log/tool_call/interrupt/artifact/attachment/usage/compaction/audit_log）；不存在任何配置类表、不存在 at-rest 加密主密钥。表级列清单见 plan §6。
 
 关键语义：
 - `event_log.id` = 全局游标（SSE `Last-Event-ID`）；`(run_id, seq)` 提供 run 内重放。

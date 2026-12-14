@@ -18,9 +18,32 @@
 
 - **2026-12-14 r3.80**：**T14.1 ✅ —— M14 开工（配置面）**。`ProviderConfig.image_models`（缺省 `[]` = 谁都不发图）带同文件引用完整性校验器（⊆ `effective_allowed_models`，与"默认模型必须在名单里"同一扇门、装载即拒）；新 `AttachmentsConfig` 节（`max_file_bytes` 8 MiB / `max_per_message` 8 / `max_images_per_message` 3 / `staged_ttl_s` 86400，界全走 PositiveInt/PositiveFloat，0 刻意不可表达）；`Settings` 挂 `attachments`；`report` 审计面同步。出厂 `settings.yaml` 显式写出两节并注理由。无运行时消费者（按计划）。见 §2 T14.1 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**65 / 92 TODO 完成**，下一项 **T14.2**（`attachment` 表 + repo）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.81**：**T14.2 ✅ —— `attachment` 表 + repo（第 15 张表）**。`0002_attachments.sql`：status 闭集 `staged/consumed/discarded`、配对 CHECK `(status='consumed') = (consumed_at IS NOT NULL)`、sha256 **无 UNIQUE**（去重属 artifact store，ADR-016）、级联随 users、两条索引（thread 上传序 + staged 扫描）。`app/db/attachments.py`：`stage`（可预先指定 id——先文件后行）、`consume`（**单事务批量** CAS，失败回滚整批）、`get`/`list_for_thread`（`(created_at,id)` 升序＝"最先上传"唯一作者）、`discard_expired`（process-level，先标记后删文件的交接形状）。守卫：迁移测试从"v1/14 表"重钉为"v2/15 表"、seed/级联纳入 attachment、status 值集三方相等 + 拒绝插入三态；新 `test_db_attachments.py` 15 例（含 §8.2 签名的结构守卫）。architecture.md §表清单同步 15 张。见 §2 T14.2 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**66 / 92 TODO 完成**，下一项 **T14.3**（上传/读取通道）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.2：`attachment` 表 + repo —— 第 15 张表，M14 的账本
+
+- **任务要求**：§9 T14.2 行——迁移新 `attachment` 表（列见 §6）+ `app/db/attachments.py`（`stage`/`consume` CAS/`get`/`list_for_thread`/`discard_expired`）；结构守卫把 status 值集在 DDL CHECK 与 repo 常量两侧钉成相等。验收：生命周期 CAS、`(created_at,id)` 排序稳定、过期清理不误伤 consumed。
+
+- **实现口径**：
+  - **0002 是新文件，不是改 0001**——迁移历史不可变是 T2.2 立过的门（gap/删除/重命名全炸），守卫测试随之从"空库→v1、applied=[0001]"重钉为"空库→v2、applied=[0001,0002]"（`to_version == 1` 的三处硬编码逐一改口：inventory、repeat-noop、pool 端到端）。
+  - **DDL 里钉住的两条 repo 语义**：① 配对 CHECK `(status='consumed') = (consumed_at IS NOT NULL)`（interrupt.resolved_at 的先例——"何时被消费"只存在于 consumed 行上，别处出现它是伪事实）；② `sha256` **没有** UNIQUE——去重是 artifact store 的语义（内容寻址、全局共享），附件的语义是"这个用户这个 thread 的这份文件"；两个用户上传同字节必须都能落行（有用例钉住"同 sha 两行合法"）。
+  - **`consume` 是单事务批量 CAS**，这是本片最重要的形状：T14.5 的一条消息消费它的整列附件，逐条提交会出现"前两条已 consumed、第三条失败"的半消费——用户的字节被一条错误响应扣住且无法重试。批量 + 回滚让"半消费"在形状上不可表示（有直接用例：第三条撞自己 ⇒ 前两条仍是 staged）。CAS 谓词 `status='staged'` 照抄 M8 的吸收态纪律：重复消费是 ConflictError（ loser 不改写赢家的 `consumed_at`，有用例），批内重复 id 在第二次经过时撞上自己的 consumed 行 ⇒ 同一场冲突，一个事务内可见。
+  - **`stage` 收可选 `attachment_id`**：落盘路径内嵌 attachment id（`attachments/<thread>/<id>/<name>`），而写文件在记行**之前**（行指空文件是谎，孤儿文件是残片——前者更糟）；若 id 只能由 repo 生成，调用方就永远无法先算出路径。预取 id 把"一个 id 一个地址"还给调用方，PRIMARY KEY 兜住 replay 自己半写的 bug（IntegrityError 直抛，不粉饰）。
+  - **读面只有一个顺序作者**：`list_for_thread` 升序 `(created_at, id)`——§6 那句"最先上传"的读法自此住在这条 SQL 里，T14.7 取前 N 张、T14.5 校验引用顺序都读它；越权 thread 一律空表（user_id 列直接谓词 + thread 谓词，§8.2 的 absent）。
+  - **`discard_expired(cutoff)` 无 principal**，照抄 `InterruptRepo.expire_overdue` 的既有例外理由（清扫者不知道是谁的 composer 半途而废）；返回的记录带 `workdir_path`，交接形状定死为**先标记后删文件**（行吸收 discarded 后再不会有两个清扫者抢同一行；删文件失败只是日志，T14.4 落地）。lexicographic ISO 比较的一秒级不精确与 `expire_overdue` 同款成文（日级 TTL 上是噪声）。
+  - **§8.2 防呆本片自带**：一条签名守卫枚举 repo 公开方法——除点名豁免的 `discard_expired` 外必须 principal-first 且无 `user_id` 形参；将来加无 principal 的方法必须显式进豁免名单。
+
+- **验证**：全仓 hermetic `make test` **3083 passed, 1 skipped**（基线 3067；新文件 `test_db_attachments.py` **13 例** + `test_db_migrate.py` **净 +3**——status 值集相等、分区、闭合集/配对/无去重三拒一例；另 seed 与级联两例内部纳入第 15 张表，不加行数）。关键用例：`test_consume_batch_is_all_or_nothing`（回滚那半是本片的承重墙）、`test_consume_is_cas_and_absorbing`（赢家 `consumed_at` 不被败者改写 + 批内自撞）、`test_discard_expired_only_old_staged`（等值 cutoff 的包含边界、consumed 不误伤、absorbing 不重复认领）、`test_stage_honors_a_precalled_id_and_unique_catches_replay`、`test_stage_validates_the_shape_before_the_db`（15 种坏形：NUL/前后空白/大写 sha/bool size/绝对路径/`..` 段各点名）、`test_repo_method_signatures_are_principal_first_or_named_maintenance`。迁移守卫三向钉死：DDL CHECK == `ATTACHMENT_STATUSES`、分区不相交、`status='queued'` 插入被拒 + 配对 CHECK 两种伪形被拒。`app/db/attachments.py` **99% 语句覆盖**（138 语句 miss 1——`consume` 事务内 `rowcount != 1` 的防御分支，单写者下设计不可达，与既有 repo 的 assert 同类）。`make lint` 全绿（ruff check/format、pyright **0 error**）；`make config-check` 0 error（本片不动配置）；`make gen-ts-check` 无漂移 538 行（repo 层无线改动）。`docs/architecture.md` 表清单同步 15 张。
+
+- **交下去的账**：
+  - **T14.3（上传端点）**：写序定死为**文件先、行后**（`stage` 失败 ⇒ 删除刚写的文件；崩溃窗口留下"有文件无行"的孤儿 ⇒ 目录对账归 T14.4，本表的 discard 扫描救不了它）；`attachment_id` 由端点预先 mint；`display_name` 与落盘 basename 的消毒规则在端点层做（repo 只挡空/超长/NUL）。
+  - **T14.4（清扫）**：`discard_expired` 返回记录后调用方负责删目录（含 `workdir_path` 所在 attachment 目录整体）；孤儿目录（无行的 `attachments/<thread>/<id>/`）需要"列目录 − 列行"的对账，这是它自己的一条用例；per-user 磁盘预算仍未建（§12 已记部署复核账）。
+  - **T14.5（消费）**：批量 `consume` 的异常语义就是端点的 400 映射表——`NotFoundError`→未知/跨用户（与不存在同形）、`ConflictError`→已被占；消息 part 写失败必须与 `consume` **同一个事务性期望**（跨 repo 的原子性做不到 ⇒ 顺序设计要补：先 consume+写 part 同事务不可行时，宁可 part 失败后把 consumed 行留在原地并在响应里如实报告，还是给 consume 加回滚补偿——T14.5 决定并写进记录）。
+  - **T14.7（渲染）**：顺序读 `list_for_thread(staged/consumed 皆可)`，按 `(created_at,id)` 取前 N 张图片；`workdir_path` 是 `/work/` 拼接的唯一来源，别从 display_name 反推。
 
 ### M14 T14.1：配置面 —— `image_models` 能力门与 `attachments` 限额节
 

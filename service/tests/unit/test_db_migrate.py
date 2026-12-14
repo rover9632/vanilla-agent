@@ -2,8 +2,9 @@
 
 Three gates from the plan's verification column, plus the schema's own
 semantics:
-* empty DB -> v1 (and the inventory is *exactly* the 14 tables of §6 — no
-  registry/config tables, no role/admin leftovers);
+* empty DB -> v2 (and the inventory is *exactly* the 15 tables of §6 — no
+  registry/config tables, no role/admin leftovers; 0002 adds M14's
+  `attachment`, so this file pins the sequence, not just the first file);
 * re-running does nothing and breaks nothing (idempotent);
 * a missing file is a loud, named error (gap, deletion, rename all
   covered), and a failed migration leaves the schema untouched.
@@ -20,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from app.core.clock import DEFAULT_FAKE_START, FakeClock
+from app.db import attachments as attachment_repo
 from app.db import interrupts, tool_calls
 from app.db import runs as run
 from app.db.interrupts import (
@@ -35,7 +37,8 @@ from app.db.migrate import (
 )
 from app.db.sqlite import SqliteDatabase, open_connection
 
-# plan §6, verbatim: 14 runtime-fact tables; schema_version is the runner's.
+# plan §6, verbatim: 15 runtime-fact tables (attachment joined with M14/
+# ADR-016); schema_version is the runner's.
 EXPECTED_TABLES = frozenset(
     {
         "users",
@@ -49,6 +52,7 @@ EXPECTED_TABLES = frozenset(
         "tool_call",
         "interrupt",
         "artifact",
+        "attachment",
         "usage",
         "compaction",
         "audit_log",
@@ -104,20 +108,20 @@ def tables(conn: sqlite3.Connection) -> set[str]:
 # --- the plan §9 verification column -------------------------------------------
 
 
-def test_empty_db_migrates_to_v1_with_exactly_14_tables(db_path: Path) -> None:
+def test_empty_db_migrates_to_v2_with_exactly_15_tables(db_path: Path) -> None:
     report = migrate_database(db_path)  # real migrations dir
     assert report.from_version == 0
-    assert report.to_version == 1
-    assert [f.label for f in report.applied] == ["0001_init"]
+    assert report.to_version == 2
+    assert [f.label for f in report.applied] == ["0001_init", "0002_attachments"]
     conn = open_connection(db_path)
     try:
         assert tables(conn) == set(EXPECTED_TABLES)
-        assert current_version(conn) == 1
+        assert current_version(conn) == 2
         rows = conn.execute("SELECT version, name FROM schema_version").fetchall()
-        assert [tuple(r) for r in rows] == [(1, "init")]
+        assert [tuple(r) for r in rows] == [(1, "init"), (2, "attachments")]
         # applied_at is a real ISO timestamp from app.core.clock.
         applied_at = conn.execute(
-            "SELECT applied_at FROM schema_version WHERE version=1"
+            "SELECT applied_at FROM schema_version WHERE version=2"
         ).fetchone()[0]
         datetime.fromisoformat(applied_at).astimezone(UTC)  # parses
     finally:
@@ -151,10 +155,10 @@ def test_repeat_run_is_a_noop(db_path: Path) -> None:
         conn.close()
     second = migrate_database(db_path)
     assert second.up_to_date
-    assert second.from_version == 1 and second.to_version == 1
+    assert second.from_version == 2 and second.to_version == 2
     conn = open_connection(db_path)
     try:
-        assert conn.execute("SELECT count(*) FROM schema_version").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM schema_version").fetchone()[0] == 2
         assert conn.execute("SELECT count(*) FROM users").fetchone()[0] == 1
     finally:
         conn.close()
@@ -388,7 +392,7 @@ def conn1(db_path: Path) -> Iterator[sqlite3.Connection]:
 
 
 def test_seed_every_table(conn1: sqlite3.Connection) -> None:
-    """One minimal row in each of the 14 tables — proves the DDL is not
+    """One minimal row in each of the 15 tables — proves the DDL is not
     just parseable but coherent (FK order, required columns, defaults)."""
     ts = "2026-01-01T00:00:00+00:00"
     conn1.execute("BEGIN")
@@ -447,6 +451,13 @@ def test_seed_every_table(conn1: sqlite3.Connection) -> None:
             "INSERT INTO interrupt(id, run_id, type, prompt_json, created_at, timeout_at)"
             " VALUES ('i1','r1','permission','{}',?,?)",
             (ts, ts),
+        )
+        conn1.execute(
+            "INSERT INTO attachment(id, user_id, thread_id, display_name, media_type,"
+            " size, sha256, workdir_path, status, created_at)"
+            " VALUES ('at1','u1','t1','note.txt','text/plain',3,?,"
+            " 'attachments/t1/at1/note.txt','staged',?)",
+            ("ab" * 32, ts),
         )
         conn1.execute(
             "INSERT INTO usage(user_id, run_id, thread_id, model, in_tok, out_tok,"
@@ -591,6 +602,13 @@ def test_fk_enforcement_and_cascade(conn1: sqlite3.Connection) -> None:
         "INSERT INTO audit_log(user_id, ts, action) VALUES ('u1',?,'login')",
         (ts,),
     )
+    conn1.execute(
+        "INSERT INTO attachment(id, user_id, thread_id, display_name, media_type,"
+        " size, sha256, workdir_path, status, created_at) VALUES"
+        " ('at1','u1','t1','f.txt','text/plain',1,?, 'attachments/t1/at1/f.txt',"
+        " 'staged',?)",
+        ("ab" * 32, ts),
+    )
     conn1.execute("DELETE FROM users WHERE id='u1'")
     # 用户抹除 = 运行时数据全清（级联链贯通）……
     for table in (
@@ -599,6 +617,7 @@ def test_fk_enforcement_and_cascade(conn1: sqlite3.Connection) -> None:
         "message",
         "message_part",
         "event_log",
+        "attachment",
     ):
         assert conn1.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0, table
     # ……唯独审计留存（SET NULL，安全证据不随账号消失）。
@@ -660,7 +679,7 @@ async def test_migrated_db_drives_the_pool(db_path: Path) -> None:
     """T5.2 lifespan order end-to-end: migrate first (own connection),
     then the SqliteDatabase pool reads/writes the same file."""
     report = migrate_database(db_path)
-    assert report.to_version == 1
+    assert report.to_version == 2
     db = SqliteDatabase.open(db_path)
     try:
         ts = "2026-01-01T00:00:00+00:00"
@@ -782,3 +801,87 @@ def test_interrupt_repo_sets_partition_the_status_set() -> None:
     partition holds."""
     assert INTERRUPT_PENDING not in INTERRUPT_TERMINAL
     assert {INTERRUPT_PENDING} | INTERRUPT_TERMINAL == INTERRUPT_STATUSES
+
+
+# --- attachment.status vs the repo sets (T14.2, ADR-016) -------------------------
+
+
+def _seed_user_thread(conn: sqlite3.Connection) -> None:
+    ts = "2026-01-01T00:00:00+00:00"
+    conn.execute(
+        "INSERT INTO users(id, email, pw_hash, pw_alg, max_concurrent_runs,"
+        " daily_token_budget, created_at) VALUES ('ur','ur@x.test','h','s',1,10,?)",
+        (ts,),
+    )
+    conn.execute(
+        "INSERT INTO thread(id, user_id, model, permission_mode, created_at,"
+        " updated_at) VALUES ('tr','ur','m','default',?,?)",
+        (ts, ts),
+    )
+
+
+def _insert_attachment(
+    conn: sqlite3.Connection, aid: str, *, status: str, consumed_at: str | None
+) -> None:
+    ts = "2026-01-01T00:00:00+00:00"
+    conn.execute(
+        "INSERT INTO attachment(id, user_id, thread_id, display_name, media_type,"
+        " size, sha256, workdir_path, status, created_at, consumed_at)"
+        " VALUES (?, 'ur', 'tr', 'f.txt', 'text/plain', 1, ?, 'attachments/tr/f.txt',"
+        " ?, ?, ?)",
+        (aid, "ab" * 32, status, ts, consumed_at),
+    )
+
+
+def test_attachment_status_check_equals_the_repo_sets(
+    conn1: sqlite3.Connection,
+) -> None:
+    """The lifecycle T14.2 starts writing is the one 0002 froze: one open
+    status, two absorbing ones. Every terminal write in the repo is a CAS on
+    ``status='staged'``, so a DDL-only or code-only value would silently
+    change which rows are claimable — the interrupt/tool_call guarantee,
+    restated for the 15th table."""
+    ddl = conn1.execute(
+        "SELECT sql FROM sqlite_master WHERE name='attachment'"
+    ).fetchone()[0]
+    match = _I_STATUS_CHECK_RE.search(ddl)
+    assert match, "the attachment.status CHECK is not parseable — schema drift by hand"
+    declared = set(re.findall(r"'([a-z_]+)'", match.group(1)))
+    assert declared == attachment_repo.ATTACHMENT_STATUSES, (
+        f"DDL allows {sorted(declared)} but the repo allows"
+        f" {sorted(attachment_repo.ATTACHMENT_STATUSES)}"
+    )
+
+
+def test_attachment_repo_sets_partition_the_status_set() -> None:
+    assert attachment_repo.ATTACHMENT_STAGED not in attachment_repo.ATTACHMENT_TERMINAL
+    assert {
+        attachment_repo.ATTACHMENT_STAGED
+    } | attachment_repo.ATTACHMENT_TERMINAL == attachment_repo.ATTACHMENT_STATUSES
+
+
+def test_attachment_status_is_closed_and_pairing_enforced(
+    conn1: sqlite3.Connection,
+) -> None:
+    """Three refusals, each the negative image of a repo promise: the status
+    set is closed; ``consumed_at`` exists exactly for consumed rows (the
+    interrupt.resolved_at pairing discipline); and there is deliberately NO
+    UNIQUE on sha256 — dedup across users would resurrect the artifact-store
+    collision ADR-016 exists to avoid, so two identical uploads must pass."""
+    _seed_user_thread(conn1)
+    with pytest.raises(sqlite3.IntegrityError, match="status IN"):
+        _insert_attachment(conn1, "a0", status="queued", consumed_at=None)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_attachment(conn1, "a1", status="consumed", consumed_at=None)
+    with pytest.raises(sqlite3.IntegrityError):
+        _insert_attachment(
+            conn1,
+            "a2",
+            status="staged",
+            consumed_at="2026-01-02T00:00:00+00:00",
+        )
+    _insert_attachment(conn1, "a3", status="staged", consumed_at=None)
+    _insert_attachment(conn1, "a4", status="staged", consumed_at=None)  # same sha256
+    assert (
+        conn1.execute("SELECT count(*) FROM attachment").fetchone()[0] == 2
+    )  # the two rejected pairs never landed
