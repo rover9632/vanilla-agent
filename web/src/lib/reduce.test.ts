@@ -960,4 +960,76 @@ describe("folding a delegation (T10.3)", () => {
     expect(runs(state)[0].status).toBe("running");
     expect(foldedRuns(state)[1].status).toBe("cancelled");
   });
+
+  // T10.4a: rule 2's second half. A tool card is closed by its own outcome frame; when
+  // that frame is *lost* (a dropped append, a replay gap), the run's terminal frame must
+  // still settle it — a card reading "running" under a finished run is the stuck-task
+  // symptom this whole block fixes. Scoped to the run that ended.
+  it("settles an orphaned streaming tool card at the run's terminal frame", () => {
+    const state = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      parent(2, "message.started", { turn: 0 }),
+      parent(3, "tool_call.started", {
+        index: 0,
+        call_id: "call-task",
+        name: "task",
+      }),
+      // ... and NO `tool_call.completed` frame ever: the run just ends.
+      parent(4, "run.finished", { status: "completed" }),
+    );
+    const card = runs(state)[0].bubbles[0].toolCalls[0];
+    expect(card.status).toBe("completed");
+  });
+
+  it("settles open cards inside CLOSED bubbles too, and maps the terminal's kind", () => {
+    // The realistic lost-frame shape: the turn's message row persisted (bubble closed)
+    // while the tool's outcome frame did not arrive.
+    const cancelled = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      parent(2, "message.started", { turn: 0 }),
+      parent(3, "tool_call.started", {
+        index: 0,
+        call_id: "call-x",
+        name: "task",
+      }),
+      parent(4, "message.completed", { status: "ok", message_id: "m1" }),
+      parent(5, "run.cancelled", { status: "cancelled" }),
+    );
+    const open = cancelled.runs["root"].bubbles[0].toolCalls[0];
+    expect(open.status).toBe("cancelled");
+
+    const failed = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      parent(2, "tool_call.started", {
+        index: 0,
+        call_id: "call-x",
+        name: "bash",
+      }),
+      parent(3, "run.failed", { status: "failed" }),
+    );
+    expect(failed.runs["root"].bubbles[0].toolCalls[0].status).toBe("failed");
+  });
+
+  it("does not settle a still-live sibling run's cards from the parent's terminal", () => {
+    const state = fold(
+      parent(1, "run.started", { model: "gpt-x" }),
+      parent(2, "tool_call.started", {
+        index: 0,
+        call_id: "call-task",
+        name: "task",
+      }),
+      child(1, "run.started", { model: "gpt-x" }),
+      child(2, "message.started", { turn: 0 }),
+      child(3, "tool_call.started", {
+        index: 0,
+        call_id: "call-k",
+        name: "grep",
+      }),
+      // The parent ends (its own outcome frame lost); the child keeps working.
+      parent(4, "run.finished", { status: "completed" }),
+    );
+    expect(runs(state)[0].bubbles[0].toolCalls[0].status).toBe("completed");
+    const kid = foldedRuns(state).find((r) => r.runId === "child");
+    expect(kid?.bubbles[0].toolCalls[0].status).toBe("streaming");
+  });
 });

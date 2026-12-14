@@ -156,9 +156,10 @@ export interface InterruptUi {
  *  Folded from the parent's own `subagent.started`/`subagent.finished` frames — both are
  *  authored by the *parent*, because the child's frames are its own to write (§3
  *  invariant #1: one writer per `seq` series). The child's frames arrive on this same
- *  stream carrying `source_run_id`, which is how the two are joined; T10.4's trace panel
- *  draws the tree from this record, so it holds what a card needs and nothing a row
- *  already answers (`GET /runs/{id}` is the source for turns and tokens).
+ *  stream carrying `source_run_id`, which is how the two are joined. This record is the
+ *  LIVE half of the nesting `lib/transcript.ts` draws under each `task` card (T10.4a);
+ *  the durable half is the parent's tool row header, because event rows will be
+ *  retention-trimmed (T13.5) and this fold only exists while a stream fed it.
  */
 export interface DelegationUi {
   /** The child run's id — the value its frames carry in `source_run_id`. */
@@ -767,7 +768,18 @@ function applyToRun(run: RunUi, event: Event): RunUi {
                 bubble.abortedReason ?? terminal.errorCode ?? terminal.status,
             },
       );
-      return { ...base, status: terminal.status, terminal, bubbles };
+      // Rule 2's second half (T10.4a): a tool call is closed by its own outcome frame,
+      // and a *lost* outcome would otherwise leave the card reading "running" on a run
+      // that is over. The terminal's own type says which sentence to close it with:
+      // a finished run answered its calls (the history refetch will pair them), a
+      // cancelled one stopped them, a failed one broke them. Scoped to this run by
+      // construction — a child's terminal frame lands on the child's RunUi, never here.
+      return {
+        ...base,
+        status: terminal.status,
+        terminal,
+        bubbles: settleOpenToolCalls(bubbles, openCallStatus(event.type)),
+      };
     }
     case "subagent.started": {
       // The parent's own frame about a child (T10.3): a delegation opened. Recorded rather
@@ -892,6 +904,32 @@ function fallbackTerminalStatus(type: EventType): RunStatus {
   if (type === "run.finished") return "completed";
   if (type === "run.cancelled") return "cancelled";
   return "failed";
+}
+
+/** What a still-`streaming` tool card becomes when this run's terminal frame lands
+ *  (rule 2's second half above). `denied` is unreachable here on purpose: a denial has
+ *  an outcome frame (`tool_call.failed{status:"denied"}`), so a card that never saw one
+ *  was not denied — it was orphaned by a lost frame. */
+function openCallStatus(type: EventType): ToolCallUi["status"] {
+  if (type === "run.finished") return "completed";
+  if (type === "run.cancelled") return "cancelled";
+  return "failed";
+}
+
+function settleOpenToolCalls(
+  bubbles: BubbleUi[],
+  status: ToolCallUi["status"],
+): BubbleUi[] {
+  return bubbles.map((bubble) =>
+    bubble.toolCalls.some((call) => call.status === "streaming")
+      ? {
+          ...bubble,
+          toolCalls: bubble.toolCalls.map((call) =>
+            call.status === "streaming" ? { ...call, status } : call,
+          ),
+        }
+      : bubble,
+  );
 }
 
 function newBubble(

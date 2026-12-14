@@ -298,6 +298,185 @@ describe("openEventStream", () => {
     });
   });
 
+  // T10.4a regression: a parent-bound stream also carries a delegated child's frames,
+  // and the transport must mirror the server's `owns_stream` — only the BOUND run's
+  // terminal ends this reader. Before this fix a child's `run.finished` (which arrives
+  // while the parent is still mid-`task`) hung the reader up early: the parent's own
+  // `tool_call.completed`, final answer and `run.finished` never reached the panel, so
+  // the task card sat on "running" and the stop button never left.
+  it("ignores a delegated run's terminal frames when deciding to stop", () => {
+    resetClocks();
+    const events: Event[] = [];
+    const stream = [
+      makeEvent({
+        runId: "root",
+        type: "run.started",
+        payload: { model: "m" },
+      }),
+      makeEvent({
+        runId: "child",
+        sourceRunId: "root",
+        type: "run.finished",
+        payload: { status: "completed" },
+      }),
+      makeEvent({
+        runId: "root",
+        type: "tool_call.completed",
+        payload: { call_id: "c0", name: "task", status: "completed" },
+      }),
+      makeEvent({
+        runId: "root",
+        type: "run.finished",
+        payload: { status: "completed" },
+      }),
+    ];
+    const statuses: StreamStatus[] = [];
+    const { fetchImpl, urls } = fakeFetch([
+      streamResponse(stream.map(encodeFrame)),
+    ]);
+    const handle = openEventStream({
+      threadId: "t",
+      runId: "root",
+      onEvent: (event) => events.push(event),
+      onStatus: (status) => statuses.push(status),
+      fetchImpl,
+      armStall: noStall,
+    });
+    return handle.done.then(() => {
+      // The child's run.finished is delivered but does NOT close the reader.
+      expect(events.map((e) => `${e.run_id}:${e.type}`)).toEqual([
+        "root:run.started",
+        "child:run.finished",
+        "root:tool_call.completed",
+        "root:run.finished",
+      ]);
+      expect(urls).toHaveLength(1);
+      expect(handle.sawTerminal()).toBe(true);
+      expect(statuses).toEqual(["open", "closed"]);
+    });
+  });
+
+  it("waits for the error frame that follows the bound run's failed terminal", () => {
+    resetClocks();
+    const events: Event[] = [];
+    const stream = [
+      makeEvent({
+        runId: "root",
+        type: "run.started",
+        payload: { model: "m" },
+      }),
+      makeEvent({
+        runId: "root",
+        type: "run.failed",
+        payload: { status: "failed" },
+      }),
+      makeEvent({
+        runId: "root",
+        type: "error",
+        payload: { code: "provider_error", message: "x" },
+      }),
+      // Would have been lost twice over before: the reader stopped at the terminal.
+      makeEvent({
+        runId: "root",
+        type: "run.status",
+        payload: { status: "failed" },
+      }),
+    ];
+    const { fetchImpl, urls } = fakeFetch([
+      streamResponse(stream.map(encodeFrame)),
+    ]);
+    const handle = openEventStream({
+      threadId: "t",
+      runId: "root",
+      onEvent: (event) => events.push(event),
+      fetchImpl,
+      armStall: noStall,
+    });
+    return handle.done.then(() => {
+      expect(events.map((e) => e.type)).toEqual([
+        "run.started",
+        "run.failed",
+        "error",
+      ]);
+      expect(urls).toHaveLength(1);
+      expect(handle.sawTerminal()).toBe(true);
+    });
+  });
+
+  it("treats a clean close after the bound terminal without an error as finished", () => {
+    resetClocks();
+    // A server (or proxy) that closes right after `run.cancelled`, never sending the
+    // `error` frame: the reader must stop rather than reconnect forever hunting it.
+    const stream = [
+      makeEvent({
+        runId: "root",
+        type: "run.cancelled",
+        payload: { status: "cancelled" },
+      }),
+    ];
+    const statuses: StreamStatus[] = [];
+    const { fetchImpl, urls } = fakeFetch([
+      streamResponse(stream.map(encodeFrame)),
+    ]);
+    const handle = openEventStream({
+      threadId: "t",
+      runId: "root",
+      onEvent: () => {},
+      onStatus: (status) => statuses.push(status),
+      fetchImpl,
+      armStall: noStall,
+    });
+    return handle.done.then(() => {
+      expect(urls).toHaveLength(1);
+      expect(statuses).toEqual(["open", "closed"]);
+    });
+  });
+
+  it("reconnects when a run-bound stream cuts after only a child has terminated", () => {
+    resetClocks();
+    const first = [
+      makeEvent({
+        runId: "root",
+        type: "run.started",
+        payload: { model: "m" },
+      }),
+      makeEvent({
+        runId: "child",
+        sourceRunId: "root",
+        type: "run.finished",
+        payload: { status: "completed" },
+      }),
+    ];
+    const second = [
+      makeEvent({
+        runId: "root",
+        type: "run.finished",
+        payload: { status: "completed" },
+      }),
+    ];
+    const { fetchImpl, urls } = fakeFetch([
+      streamResponse(first.map(encodeFrame)),
+      streamResponse(second.map(encodeFrame)),
+    ]);
+    const { sleep } = fakeSleep();
+    const events: Event[] = [];
+    const handle = openEventStream({
+      threadId: "t",
+      runId: "root",
+      onEvent: (event) => events.push(event),
+      fetchImpl,
+      sleep,
+      armStall: noStall,
+    });
+    return handle.done.then(() => {
+      // The first body ended without the ROOT's terminal → the run is still live → retry.
+      expect(urls).toHaveLength(2);
+      expect(
+        events.some((e) => e.run_id === "root" && e.type === "run.finished"),
+      ).toBe(true);
+    });
+  });
+
   it("reconnects from the cursor when a thread-bound stream is cut short", () => {
     resetClocks();
     const events: Event[] = [];

@@ -52,6 +52,14 @@ const TERMINAL_EVENTS: ReadonlySet<string> = new Set([
   "run.cancelled",
 ]);
 
+/** `app/agent/sse.py`'s `STREAM_END_EVENTS`: `run.finished` is the last frame of its
+ *  run, but a failed/cancelled run is followed by an `error` frame carrying the why —
+ *  the reader must stop at the terminal event for the first and wait for `error` past
+ *  the second. (Both halves of this used to be just `isTerminalEvent`, which hung the
+ *  reader up on the reason — the §7 rule the server already implements and T10.3's
+ *  delegation frames made observable.) */
+const STREAM_END_EVENTS: ReadonlySet<string> = new Set(["run.finished"]);
+
 export function isTerminalEvent(type: string): boolean {
   return TERMINAL_EVENTS.has(type);
 }
@@ -361,6 +369,8 @@ export function openEventStream(
 
   let cursor = options.after ?? 0;
   let terminal = false;
+  /** The bound run reached `run.failed`/`run.cancelled`; its `error` frame may follow. */
+  let awaitingError = false;
   let serverRetryMs: number | null = null;
   let attempt = 0;
   let closed = options.signal?.aborted ?? false;
@@ -412,7 +422,25 @@ export function openEventStream(
     }
     const event = parsed.event;
     cursor = Math.max(cursor, event.cursor);
-    if (isTerminalEvent(event.type)) terminal = true;
+    // Only frames the *bound run* wrote itself decide this stream's lifecycle — the
+    // client mirror of `app/agent/sse.py`'s `owns_stream` (T10.3). A parent-bound stream
+    // also carries a delegated child's frames (they join by `source_run_id`), and a
+    // child that finishes first is not a reason to stop listening: stopping here would
+    // cut the parent's own tail — its `tool_call.completed`, its final answer, its own
+    // `run.finished` — off the wire, which the panel renders as a task card stuck on
+    // "running" and a composer that never stops offering `stop`. A bound run's
+    // failed/cancelled terminal is *also* not its last frame: §7 sends an `error` frame
+    // after it carrying the reason, so the reader waits for that before hanging up.
+    const owned = options.runId === undefined || event.run_id === options.runId;
+    if (owned) {
+      if (STREAM_END_EVENTS.has(event.type)) {
+        terminal = true;
+      } else if (isTerminalEvent(event.type)) {
+        awaitingError = true;
+      } else if (event.type === "error" && awaitingError) {
+        terminal = true;
+      }
+    }
     // Progress of any kind refills the budget: a stream that ran for an hour and then
     // dropped deserves the same ten attempts a fresh one does.
     attempt = 0;
@@ -480,7 +508,10 @@ export function openEventStream(
           // difference between "the answer is complete" and a bubble stuck open.
           for (const message of frames.end()) applyMessage(message);
           if (frames.retryMs !== null) serverRetryMs = frames.retryMs;
-          return { kind: terminal ? "finished" : "retry" };
+          // A clean close with the bound run already failed/cancelled counts as
+          // finished even if its `error` frame never came — the terminal itself was
+          // dispatched, and a reconnect would only replay an absent frame forever.
+          return { kind: terminal || awaitingError ? "finished" : "retry" };
         }
         // Bytes arrived, so the connection is alive: the watchdog is off while the
         // frames are dispatched and re-armed after. A consumer that takes a long time

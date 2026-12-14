@@ -328,3 +328,110 @@ describe("tool cards", () => {
     expect(live).not.toContain("characters");
   });
 });
+
+// —— T10.4a: the subagent block, one level inside the task card ————————————————
+describe("subagent blocks inside task cards", () => {
+  const childRunId = "01a27047-d951-7308-b01f-d9a21474e231";
+  const messages = (): MessageView[] => [
+    makeMessage({
+      role: "assistant",
+      runId: "run-1",
+      parts: [
+        makePart("tool_call", {
+          id: "call-task",
+          name: "task",
+          arguments: '{"agent":"worker"}',
+        }),
+      ],
+    }),
+    makeMessage({
+      role: "assistant",
+      runId: childRunId,
+      parts: [makePart("text", { text: "counted 12 functions" })],
+    }),
+    makeMessage({
+      role: "tool",
+      runId: "run-1",
+      parts: [
+        makePart("tool_result", {
+          call_id: "call-task",
+          name: "task",
+          content: `# subagent worker (turns=3, tokens=1200, run=${childRunId}) — completed.\n\n12 test functions`,
+          ok: true,
+        }),
+      ],
+    }),
+  ];
+
+  it("renders the nested block with agent, state, and turn/tool counts", () => {
+    const html = render(buildTranscript(messages(), [])[0]);
+    expect(html).toContain("subagent · worker");
+    expect(html).toContain("done");
+    expect(html).toContain("3 turns");
+    // The child's own dialogue is inside the card, one indent deeper.
+    expect(html).toContain("counted 12 functions");
+  });
+
+  it("a completed subagent's block is shut; a running one is open", () => {
+    const done = render(buildTranscript(messages(), [])[0]);
+    // The *outer* tool card is completed too, so no `<details open` anywhere here.
+    expect(done).not.toContain("<details open");
+
+    const parent = makeRunUi({
+      runId: "run-1",
+      bubbles: [],
+      delegations: {
+        [childRunId]: {
+          runId: childRunId,
+          agent: "worker",
+          callId: "call-task",
+          depth: 1,
+          status: "running",
+          code: null,
+        },
+      },
+    });
+    const child = makeRunUi({
+      runId: childRunId,
+      parentRunId: "run-1",
+      status: "running",
+      terminal: null,
+      bubbles: [
+        makeBubbleUi({
+          runId: childRunId,
+          key: `${childRunId}:1`,
+          text: "grep-ing now",
+          status: "open",
+        }),
+      ],
+    });
+    // Mid-run view: only the call row exists; the fold carries the child.
+    const running = render(
+      buildTranscript([messages()[0]], [parent], [parent, child])[0],
+    );
+    expect(running).toContain("running");
+    expect(running).toContain("grep-ing now");
+    expect(running).toContain("<details open");
+  });
+
+  it("a failed subagent's block stays open with its state word", () => {
+    const failed = [
+      messages()[0],
+      makeMessage({
+        role: "tool",
+        runId: "run-1",
+        parts: [
+          makePart("tool_result", {
+            call_id: "call-task",
+            name: "task",
+            content: `# subagent worker (turns=8, run=${childRunId}) — timed out after its own limit, so it produced no final answer.`,
+            ok: false,
+          }),
+        ],
+      }),
+    ];
+    const html = render(buildTranscript(failed, [])[0]);
+    expect(html).toContain("timed out");
+    expect(html).toContain("<details open");
+  });
+});

@@ -161,9 +161,13 @@ async def test_shipped_skills_are_in_the_snapshot_index() -> None:
         assert entry.doc.frontmatter.allowed_tools  # narrows the surface, never widens
 
 
-#: The shipped subagent definitions (T10.1's roster: one example that demonstrates the
-#: narrow-by-exclusion shape, since `tools` and `exclude_tools` cannot both appear).
-SHIPPED_AGENTS = ("reader",)
+#: The shipped subagent definitions (T10.1's roster, plus T10.4a's second example): the
+#: two shapes a definition can take, one per file — `reader` narrows by EXCLUSION and
+#: declares the plan floor, `worker` omits the toolset (inherit-minus-task) and runs in
+#: the default mode, so the manual delegation demo has an agent that can act. `tools`
+#: and `exclude_tools` cannot both appear, so two files is the minimum that keeps both
+#: shapes load-bearing.
+SHIPPED_AGENTS = ("reader", "worker")
 
 
 async def test_shipped_agents_are_in_the_snapshot_index() -> None:
@@ -290,7 +294,8 @@ async def test_example_skill_and_agent_exist_and_stay_in_bounds() -> None:
     skill_files = sorted(CONFIG_DIR.glob("skills/*/SKILL.md"))
     agent_files = sorted(CONFIG_DIR.glob("agents/*.md"))
     assert {p.parent.name for p in skill_files} == set(SHIPPED_SKILLS)
-    assert len(agent_files) == 1
+    assert {p.stem for p in agent_files} == set(SHIPPED_AGENTS)
+    assert len(agent_files) == len(SHIPPED_AGENTS)
 
     snap = await snapshot()
     enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(snap.tools.tools, n).enabled}
@@ -312,21 +317,25 @@ async def test_example_skill_and_agent_exist_and_stay_in_bounds() -> None:
     # model outside allowed_models, a forbidden mode or a budget past settings.limits
     # would make the shipped config unbootable, exactly like the widening-skill case
     # above). Stated here so a failure names the agents/*.md, not the door.
-    entry = snap.agents.get(agent_files[0].stem)
-    assert entry is not None
-    assert entry.origin == "operator"
-    agent = entry.doc.frontmatter
-    assert set(agent.exclude_tools or ()) <= BUILTIN_TOOL_NAMES
-    assert (
-        agent.permission_mode is None
-        or agent.permission_mode in snap.settings.permissions.allowed_modes
-    )
-    assert agent.max_turns is None or agent.max_turns <= snap.settings.limits.max_turns
-    assert (
-        agent.timeout_s is None or agent.timeout_s <= snap.settings.limits.wall_clock_s
-    )
-    assert entry.doc.body_bytes <= MAX_AGENT_BODY_BYTES
-    assert entry.doc.body.strip(), "the shipped example's body is its prompt"
+    for path in agent_files:
+        entry = snap.agents.get(path.stem)
+        assert entry is not None, path
+        assert entry.origin == "operator"
+        agent = entry.doc.frontmatter
+        assert set(agent.exclude_tools or ()) <= BUILTIN_TOOL_NAMES
+        assert (
+            agent.permission_mode is None
+            or agent.permission_mode in snap.settings.permissions.allowed_modes
+        )
+        assert (
+            agent.max_turns is None or agent.max_turns <= snap.settings.limits.max_turns
+        )
+        assert (
+            agent.timeout_s is None
+            or agent.timeout_s <= snap.settings.limits.wall_clock_s
+        )
+        assert entry.doc.body_bytes <= MAX_AGENT_BODY_BYTES
+        assert entry.doc.body.strip(), "the shipped example's body is its prompt"
 
 
 #: Every shipped example carries the fields docs/skills.md tells an author to carry, so a

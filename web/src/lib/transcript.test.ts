@@ -639,3 +639,468 @@ describe("steering notes (T8.6)", () => {
     expect(kinds).toEqual(["plain", "turns", "plain", "turns"]);
   });
 });
+
+// —— T10.4a: subagent rows nest inside the task card (transcript rule 4) —————————
+describe("subagent rows nest inside the task card (T10.4a)", () => {
+  /** The parent's assistant row holding one `task` call. */
+  function taskCallRow(runId = "run-1", callId = "call-task"): MessageView {
+    return makeMessage({
+      role: "assistant",
+      runId,
+      parts: [
+        makePart("tool_call", {
+          id: callId,
+          name: "task",
+          arguments: '{"agent":"worker","prompt":"count the tests"}',
+        }),
+      ],
+    });
+  }
+
+  /** The parent's `role='tool'` row for that call — `_facts`' header first, as
+   *  `app/tools/builtin/task.py` writes it. */
+  function taskResultRow(
+    childRunId: string,
+    init: {
+      runId?: string;
+      callId?: string;
+      name?: string | null;
+      ok?: boolean;
+      head?: string | null;
+      id?: string;
+    } = {},
+  ): MessageView {
+    const head =
+      init.head === null
+        ? "some other answer"
+        : `# subagent worker (turns=3, tokens=1200, run=${childRunId}) — completed.`;
+    return makeMessage({
+      role: "tool",
+      runId: init.runId ?? "run-1",
+      id: init.id,
+      parts: [
+        makePart("tool_result", {
+          call_id: init.callId ?? "call-task",
+          ...(init.name === null ? {} : { name: init.name ?? "task" }),
+          content: `${head}\n\nthe child's report`,
+          ok: init.ok ?? true,
+        }),
+      ],
+    });
+  }
+
+  function childTurn(childRunId: string): MessageView {
+    return makeMessage({
+      role: "assistant",
+      runId: childRunId,
+      parts: [
+        makePart("thinking", { text: "let me grep" }),
+        makePart("tool_call", {
+          id: "call-kid-tool",
+          name: "grep",
+          arguments: '{"pattern":"def test_"}',
+        }),
+      ],
+    });
+  }
+
+  const childGrepResult = (childRunId: string): MessageView =>
+    makeMessage({
+      role: "tool",
+      runId: childRunId,
+      parts: [
+        makePart("tool_result", {
+          call_id: "call-kid-tool",
+          name: "grep",
+          content: "12 matches",
+          ok: true,
+        }),
+      ],
+    });
+
+  const childAnswer = (childRunId: string, id?: string): MessageView =>
+    makeMessage({
+      role: "assistant",
+      runId: childRunId,
+      id,
+      parts: [makePart("text", { text: "12 test functions" })],
+    });
+
+  /** The regression itself: child rows used to split the parent into `run:P` /
+   *  `run:P#2` with a foreign card between them, orphaning the task call. */
+  it("keeps the parent in one card and nests the child under the task call", () => {
+    const items = buildTranscript(
+      [
+        makeTextMessage("user", "go"),
+        taskCallRow(),
+        childTurn("run-2"),
+        childGrepResult("run-2"),
+        taskResultRow("run-2"),
+        childAnswer("run-2"),
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [makePart("text", { text: "the worker counted 12" })],
+        }),
+      ],
+      [],
+    );
+    // user + ONE parent card. No `run:run-2` card, no `run-1#2`.
+    expect(items.map((item) => item.kind)).toEqual(["plain", "turns"]);
+    const card = onlyCard(items);
+    expect(card.runId).toBe("run-1");
+    // The task call paired with its (parent) result row...
+    const task = card.turns
+      .flatMap((turn) => turn.tools)
+      .find((tool) => tool.id === "call-task");
+    expect(task?.result).toContain("# subagent worker");
+    // ...and the child's dialogue nested inside it.
+    expect(task?.sub).toBeDefined();
+    expect(task?.sub?.agent).toBe("worker");
+    expect(task?.sub?.state).toBe("completed");
+    expect(task?.sub?.turnCount).toBe(3);
+    const texts = task?.sub?.process.map((turn) => turn.text) ?? [];
+    expect(texts).toContain("12 test functions");
+    // The child's own tool call paired within the subtrace (rule 1 holds one level in).
+    const kidTool = task?.sub?.process.flatMap((turn) => turn.tools)[0];
+    expect(kidTool?.result).toBe("12 matches");
+  });
+
+  it("child rows never surface at top level, even their tool rows", () => {
+    // A child tool row WITHOUT its assistant row (a paging prefix) must not open a card.
+    const items = buildTranscript(
+      [taskCallRow(), taskResultRow("run-2"), childGrepResult("run-2")],
+      [],
+    );
+    expect(items.map((item) => item.kind)).toEqual(["turns"]);
+    const card = onlyCard(items);
+    expect(card.runId).toBe("run-1");
+    // Its content lands inside the subtrace instead.
+    const task = card.turns.flatMap((turn) => turn.tools)[0];
+    const nested = task.sub?.process.flatMap((turn) => turn.tools) ?? [];
+    expect(nested.some((tool) => tool.id === "call-kid-tool")).toBe(true);
+  });
+
+  it("a steering row in the parent still breaks and annotates as before", () => {
+    // Child exclusion must not swallow root-run user rows (rule 3 untouched).
+    const run = makeRunUi({
+      runId: "run-1",
+      status: "running",
+      terminal: null,
+    });
+    const items = buildTranscript(
+      [
+        makeTextMessage("user", "start", { runId: "run-1" }),
+        taskCallRow(),
+        childAnswer("run-2"),
+        taskResultRow("run-2"),
+        makeMessage({
+          role: "user",
+          runId: "run-1",
+          parts: [makePart("text", { text: "hurry", kind: "steer" })],
+        }),
+      ],
+      [run],
+    );
+    const plains = items.filter((item) => item.kind === "plain");
+    expect(plains).toHaveLength(2);
+    const steer = plains[1];
+    expect(steer.kind === "plain" && steer.note).toBe(
+      "queued — read at the next turn",
+    );
+  });
+
+  it("nests grandchildren through the child's own task rows (depth 2)", () => {
+    const items = buildTranscript(
+      [
+        taskCallRow("run-1", "call-task"),
+        // the child's own delegation, recorded the same way
+        makeMessage({
+          role: "assistant",
+          runId: "run-2",
+          parts: [
+            makePart("tool_call", {
+              id: "call-nested",
+              name: "task",
+              arguments: '{"agent":"reader"}',
+            }),
+          ],
+        }),
+        taskResultRow("run-3", { runId: "run-2", callId: "call-nested" }),
+        makeMessage({
+          role: "assistant",
+          runId: "run-3",
+          parts: [makePart("text", { text: "grandchild found it" })],
+        }),
+        taskResultRow("run-2", { runId: "run-1", callId: "call-task" }),
+      ],
+      [],
+    );
+    const card = onlyCard(items);
+    const outer = card.turns.flatMap((turn) => turn.tools)[0];
+    const inner = outer.sub?.process
+      .flatMap((turn) => turn.tools)
+      .find((tool) => tool.id === "call-nested");
+    expect(inner?.sub?.process.flatMap((turn) => turn.text)).toContain(
+      "grandchild found it",
+    );
+  });
+
+  it("a lineage cycle terminates instead of spinning", () => {
+    // Malformed records: P's row claims child C, C's row claims child P.
+    const items = buildTranscript(
+      [
+        taskCallRow("run-1"),
+        taskResultRow("run-2", { id: "row-a" }),
+        taskCallRow("run-2"),
+        taskResultRow("run-1", { runId: "run-2", id: "row-b" }),
+      ],
+      [],
+    );
+    // run-1 is claimed as a child too — so nothing is left at top level but the
+    // recursion must still answer. (Bounded by the visited guard.)
+    expect(items.every((item) => item.kind !== undefined)).toBe(true);
+  });
+
+  it("mid-run: nests from the fold's bubbles while the child has no rows", () => {
+    const parent = makeRunUi({
+      runId: "run-1",
+      status: "running",
+      terminal: null,
+      bubbles: [],
+      delegations: {
+        "run-2": {
+          runId: "run-2",
+          agent: "worker",
+          callId: "call-task",
+          depth: 1,
+          status: "running",
+          code: null,
+        },
+      },
+    });
+    const child = makeRunUi({
+      runId: "run-2",
+      parentRunId: "run-1",
+      status: "running",
+      terminal: null,
+      bubbles: [
+        makeBubbleUi({
+          key: "run-2:2",
+          runId: "run-2",
+          text: "still working",
+          status: "open",
+          toolCalls: [
+            makeToolCallUi({
+              callId: "call-kid-tool",
+              name: "grep",
+              status: "completed",
+              preview: "6 matches so far",
+            }),
+          ],
+        }),
+      ],
+    });
+    const items = buildTranscript([taskCallRow()], [parent], [parent, child]);
+    const card = onlyCard(items);
+    const task = card.turns.flatMap((turn) => turn.tools)[0];
+    expect(task.sub?.state).toBe("running");
+    expect(task.sub?.streaming).toBe(true);
+    expect(task.sub?.turnCount).toBeNull(); // rows not there yet
+    expect(task.sub?.process[0]?.text).toBe("still working");
+  });
+
+  it("rows win over a stale running frame; frames win over a stale row ending", () => {
+    // (a) the tool row says completed, the fold only ever saw `started`.
+    const parent = makeRunUi({
+      runId: "run-1",
+      delegations: {
+        "run-2": {
+          runId: "run-2",
+          agent: "worker",
+          callId: "call-task",
+          depth: 1,
+          status: "running",
+          code: null,
+        },
+      },
+    });
+    const stale = buildTranscript(
+      [taskCallRow(), taskResultRow("run-2")],
+      [],
+      [parent],
+    );
+    const done = onlyCard(stale).turns.flatMap((turn) => turn.tools)[0];
+    expect(done.sub?.state).toBe("completed");
+
+    // (b) the child's frames say it timed out — fresher than the row's sentence.
+    const parent2 = makeRunUi({
+      runId: "run-1",
+      delegations: {
+        "run-2": {
+          runId: "run-2",
+          agent: "worker",
+          callId: "call-task",
+          depth: 1,
+          status: "timeout",
+          code: null,
+        },
+      },
+    });
+    const fresh = buildTranscript(
+      [taskCallRow(), taskResultRow("run-2")],
+      [],
+      [parent2],
+    );
+    const timed = onlyCard(fresh).turns.flatMap((turn) => turn.tools)[0];
+    expect(timed.sub?.state).toBe("timeout");
+  });
+
+  it("a live child keeps a history-defaulted task card honest (mid-run reload)", () => {
+    // The reload-during-delegation shape: the parent's assistant row (with the task
+    // call) is already persisted — and `readParts` defaults it to "completed" — while
+    // the child is still running and its tool row nowhere. The fold says running, so
+    // the card must read streaming, not done.
+    const parent = makeRunUi({
+      runId: "run-1",
+      bubbles: [],
+      delegations: {
+        "run-2": {
+          runId: "run-2",
+          agent: "worker",
+          callId: "call-task",
+          depth: 1,
+          status: "running",
+          code: null,
+        },
+      },
+    });
+    const child = makeRunUi({
+      runId: "run-2",
+      parentRunId: "run-1",
+      status: "running",
+      terminal: null,
+      bubbles: [
+        makeBubbleUi({ runId: "run-2", key: "run-2:1", text: "grepping" }),
+      ],
+    });
+    const items = buildTranscript(
+      [
+        makeTextMessage("user", "go", { runId: "run-1" }),
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [
+            makePart("tool_call", {
+              id: "call-task",
+              name: "task",
+              arguments: "{}",
+            }),
+          ],
+        }),
+        makeMessage({
+          role: "assistant",
+          runId: "run-2",
+          parts: [makePart("text", { text: "already persisted child row" })],
+        }),
+      ],
+      [parent],
+      [parent, child],
+    );
+    const cards = items.filter((i) => i.kind === "turns");
+    expect(cards).toHaveLength(1); // child's row did not split the parent
+    const card = cards[0];
+    expect(card.kind === "turns" && card.runId).toBe("run-1");
+    const task = card.kind === "turns" && card.turns.flatMap((t) => t.tools)[0];
+    if (task && typeof task === "object") {
+      expect(task.state).toBe("streaming"); // not the history default "completed"
+      expect(task.sub?.state).toBe("running");
+      // Rows still win inside the subtrace (the persisted child row, not the bubble).
+      expect(task.sub?.process.map((t) => t.text)).toContain(
+        "already persisted child row",
+      );
+    }
+  });
+
+  it("an unknown call id nests at the card tail, not on a guessed tool", () => {
+    const parent = makeRunUi({
+      runId: "run-1",
+      bubbles: [],
+      delegations: {
+        // started frame carried no call id, and the tool row is not persisted yet
+        "run-2": {
+          runId: "run-2",
+          agent: "worker",
+          callId: null,
+          depth: 1,
+          status: "running",
+          code: null,
+        },
+      },
+    });
+    const child = makeRunUi({
+      runId: "run-2",
+      parentRunId: "run-1",
+      status: "running",
+      terminal: null,
+      bubbles: [makeBubbleUi({ runId: "run-2", key: "run-2:1", text: "hi" })],
+    });
+    // Two sibling tool calls; the child must not claim either.
+    const callRow = makeMessage({
+      role: "assistant",
+      runId: "run-1",
+      parts: [
+        makePart("tool_call", { id: "call-x", name: "task", arguments: "{}" }),
+        makePart("tool_call", { id: "call-y", name: "task", arguments: "{}" }),
+      ],
+    });
+    const items = buildTranscript([callRow], [parent], [parent, child]);
+    const card = onlyCard(items);
+    const tools = card.turns.flatMap((turn) => turn.tools);
+    expect(tools.every((tool) => tool.sub === undefined)).toBe(true);
+    expect(card.subs).toHaveLength(1);
+    expect(card.subs?.[0].streaming).toBe(true);
+  });
+
+  it("the name gate rejects a lookalike header from another tool", () => {
+    // read_file returning the exact subagent header must not steal the lineage.
+    const items = buildTranscript(
+      [
+        makeMessage({
+          role: "assistant",
+          runId: "run-1",
+          parts: [
+            makePart("tool_call", {
+              id: "call-r",
+              name: "read_file",
+              arguments: "{}",
+            }),
+          ],
+        }),
+        taskResultRow("run-2", { name: "read_file", callId: "call-r" }),
+        childAnswer("run-2"),
+      ],
+      [],
+    );
+    // run-2 was never attributed as a child: its row stays top-level (the honest
+    // pre-T10.4a shape), and no sub block appears on the read_file card.
+    const cards = items.filter((item) => item.kind === "turns");
+    expect(cards).toHaveLength(2);
+    const readCard = cards[0];
+    expect(
+      readCard.kind === "turns" &&
+        readCard.turns.flatMap((turn) => turn.tools)[0].sub,
+    ).toBeUndefined();
+  });
+
+  it("a result without a parsable header degrades to a plain card, not a sub", () => {
+    const items = buildTranscript(
+      [taskCallRow(), taskResultRow("ignored", { head: null })],
+      [],
+    );
+    const card = onlyCard(items);
+    const task = card.turns.flatMap((turn) => turn.tools)[0];
+    expect(task.sub).toBeUndefined();
+    expect(task.result).toContain("some other answer");
+  });
+});

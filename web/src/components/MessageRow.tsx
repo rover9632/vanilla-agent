@@ -3,6 +3,8 @@ import type {
   PlainItem,
   RenderedTool,
   RenderedTurn,
+  SubState,
+  SubTrace,
   TranscriptItem,
   TurnItem,
 } from "@/lib/transcript";
@@ -43,6 +45,17 @@ const STATE_WORDS: Record<ToolState, string> = {
   failed: "failed",
   denied: "denied",
   cancelled: "cancelled",
+};
+
+/** The subagent block's state words (T10.4a). Wider than {@link STATE_WORDS}: `timeout`
+ *  is a delegation's own ending (the parent gave up on the child), and `running` is its
+ *  live state — neither is a tool-call outcome. */
+const SUB_STATE_WORDS: Record<SubState, string> = {
+  running: "running",
+  completed: "done",
+  failed: "failed",
+  cancelled: "cancelled",
+  timeout: "timed out",
 };
 
 /** "1 tool call" / "4 tool calls": the region names its contents, so it has to count them
@@ -156,6 +169,18 @@ function TurnCard({ item }: { item: TurnItem }) {
           {answer.streaming ? (
             <span className="animate-pulse text-stone-400">▍</span>
           ) : null}
+        </div>
+      ) : null}
+
+      {/* Rule 4's last tier: delegations of this run whose parent `task` call is not on
+          this card (its row is above the loaded page, or the started frame never
+          landed). Tail rather than top-level: they belong to this input's work, and a
+          dropped subagent is a record silently missing. */}
+      {item.subs !== undefined && item.subs.length > 0 ? (
+        <div className="mt-2 flex flex-col gap-1.5">
+          {item.subs.map((sub, index) => (
+            <SubBlock key={`${item.key}:tail:${index}`} sub={sub} />
+          ))}
         </div>
       ) : null}
     </article>
@@ -338,6 +363,66 @@ function ToolCard({ tool }: { tool: RenderedTool }) {
           </pre>
         </div>
       ) : null}
+      {/* The delegation, folded one level deeper inside its own call card (T10.4a). A
+          `task` call with no attributable child renders exactly as any other tool. */}
+      {tool.sub !== undefined ? <SubBlock sub={tool.sub} /> : null}
+    </details>
+  );
+}
+
+/**
+ * One subagent run, collapsed inside its parent's `task` card (T10.4a).
+ *
+ * The same collapsible idiom the process region uses — summary names its contents, the
+ * body is one indentation level in — so a delegation reads as "this call spawned that
+ * work" rather than a foreign card. The header states what the durable record knows: the
+ * agent name and ending, its turn count, and how many tool calls it made underneath.
+ *
+ * `open` follows the process region's rule: a running or failed delegation is open (the
+ * reader wants to see a subagent work, and to see why it stopped), a clean one is shut.
+ * Grandchildren fall out recursively: a `task` tool inside `sub.process` renders its own
+ * `SubBlock` through `TurnProcess` → `ToolCard`.
+ */
+function SubBlock({ sub }: { sub: SubTrace }) {
+  const toolCount = sub.process.reduce(
+    (total, turn) => total + turn.tools.length,
+    0,
+  );
+  const open = sub.streaming || sub.state !== "completed";
+  return (
+    <details open={open} className="mt-1.5 border-l border-stone-200 pl-3">
+      <summary className="flex cursor-pointer items-baseline gap-2 text-stone-500">
+        <span className="font-medium text-stone-600">
+          subagent · {sub.agent}
+        </span>
+        <span
+          className={
+            sub.state === "running"
+              ? "text-stone-400"
+              : sub.state === "completed"
+                ? "text-stone-500"
+                : "text-amber-700"
+          }
+        >
+          {SUB_STATE_WORDS[sub.state]}
+        </span>
+        <span className="text-[11px] text-stone-400">
+          {plural(sub.turnCount ?? sub.process.length, "turn")} ·{" "}
+          {plural(toolCount, "tool call")}
+        </span>
+      </summary>
+      <div className="mt-1.5 flex flex-col gap-1.5">
+        {sub.process.map((turn) => (
+          // Every turn here is process — the child's "answer" reaches the reader as this
+          // card's result, so nothing in the block gets the card-body treatment.
+          <TurnProcess
+            key={turn.key}
+            turn={turn}
+            isAnswer={false}
+            multiTurn={sub.process.length > 1}
+          />
+        ))}
+      </div>
     </details>
   );
 }

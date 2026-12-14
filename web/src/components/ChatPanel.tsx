@@ -76,10 +76,13 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
   // One card per user input, not one per persisted row: `buildTranscript` groups a run's
   // assistant/tool rows (and the live bubbles of the same run) into a single card and joins
   // each tool call with the answer stored on its own `role='tool'` row, so the transcript
-  // does not re-flow when the terminal frame refetches history.
+  // does not re-flow when the terminal frame refetches history. The third argument is the
+  // fold *including* delegated runs (T10.4a): a child's rows nest inside its parent's
+  // `task` card instead of splitting the transcript, and its bubbles supply the content
+  // while the child is still mid-run.
   const rows = useMemo(
-    () => buildTranscript(chat.messages, chat.liveRuns),
-    [chat.messages, chat.liveRuns],
+    () => buildTranscript(chat.messages, chat.liveRuns, chat.foldedRuns),
+    [chat.messages, chat.liveRuns, chat.foldedRuns],
   );
 
   // The waits this thread owns (T8.5). Two reads of the same queue exist by design — the

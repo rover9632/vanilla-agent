@@ -389,6 +389,39 @@ def test_render_failure_hands_back_the_partial_answer() -> None:
     assert "never having completed" in cancelled
 
 
+def test_the_first_line_is_the_frontend_nesting_contract() -> None:
+    """`web/src/lib/transcript.ts` places a child run's rows under its parent's `task`
+    card by reading ONLY this line: `# subagent <name> (…, run=<child_id>)`.
+
+    Not a style preference — the message rows are the durable lineage source (event rows
+    are subject to T13.5's retention trim), and the child's report below the header is
+    untrusted model prose the parser must never reach. Every status that produced a child
+    run must therefore carry the header and its `run=` on line one; the no-child paths
+    (refused/unavailable) must NOT carry one, or the frontend would nest rows that do not
+    exist. Renaming the sentence after the dash is free; moving or rewording the header is
+    a wire change with this test as its door.
+    """
+    with_run = [
+        TaskReport(status="completed", agent="worker", run_id="r-1", text="done"),
+        TaskReport(status="failed", agent="worker", run_id="r-2", code="boom"),
+        TaskReport(status="timeout", agent="worker", run_id="r-3"),
+        TaskReport(status="cancelled", agent="worker", run_id="r-4"),
+    ]
+    for report in with_run:
+        first = render_task_report(report).split("\n", 1)[0]
+        assert first.startswith("# subagent worker ("), first
+        assert f"run={report.run_id}" in first, first
+
+    without_run = [
+        TaskReport(status="refused", agent="worker", code="depth"),
+        TaskReport(status="unavailable", agent="worker"),
+    ]
+    for report in without_run:
+        first = render_task_report(report).split("\n", 1)[0]
+        assert not first.startswith("# subagent"), first
+        assert "run=" not in first, first
+
+
 def test_render_supervisor_refusal_does_not_blame_the_definition() -> None:
     """A run the supervisor refused is neither a budget nor a bad name, and its sentence must
     not send the model to fix either one."""
