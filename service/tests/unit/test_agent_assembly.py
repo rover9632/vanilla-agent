@@ -28,6 +28,7 @@ until the process runs out of sockets.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -69,9 +70,9 @@ from app.core.errors import (
     ConflictError,
     InvalidRequestError,
     NotFoundError,
-    UnsupportedFieldError,
 )
 from app.core.principal import Principal
+from app.db.attachments import ATTACHMENT_CONSUMED, ATTACHMENT_STAGED, AttachmentRepo
 from app.db.event_log import EventLogRepo
 from app.db.messages import Message, MessageRepo, PartInput
 from app.db.migrate import migrate_database
@@ -121,7 +122,11 @@ def make_snapshot(
     version: int = 1,
     allowed_models: list[str] | None = None,
     max_turns: int = 5,
+    max_per_message: int | None = None,
 ) -> ConfigSnapshot:
+    attachments: dict[str, int] = (
+        {} if max_per_message is None else {"max_per_message": max_per_message}
+    )
     settings = Settings.model_validate(
         {
             "provider": {
@@ -131,6 +136,7 @@ def make_snapshot(
                 "allowed_models": allowed_models,
             },
             "limits": {"max_turns": max_turns},
+            "attachments": attachments,
         }
     )
     return ConfigSnapshot(
@@ -204,6 +210,10 @@ class Harness:
         self.runs = RunRepo(database)
         self.messages = MessageRepo(database)
         self.usage = UsageRepo(database)
+        # T14.5: submit validates/consumes against this ledger; the harness
+        # wires it like main.py so the attachment path is production-shaped
+        # even in assembly tests.
+        self.attachments = AttachmentRepo(database)
         self.events = EventLogRepo(database)
         self.hub = EventHub(self.events, runs=self.runs, clock=self.clock)
         self.runner = RunManager(self.runs, events=self.hub)
@@ -232,6 +242,7 @@ class Harness:
             runner=runner,
             clients=self.clients,
             clock=self.clock,
+            attachments=self.attachments,
         )
 
     def with_message_repo(self, messages: MessageRepo) -> RunAssembler:
@@ -246,6 +257,7 @@ class Harness:
             runner=self.runner,
             clients=self.clients,
             clock=self.clock,
+            attachments=self.attachments,
         )
         return self.assembler
 
@@ -949,19 +961,170 @@ async def test_foreign_missing_or_archived_threads_are_answered_before_any_write
     assert await h.messages.list(U1, archived) == []
 
 
-async def test_attachments_are_refused_but_the_field_stays_in_the_contract(
+def _stage_kwargs(aid: str, *, media: str, name: str) -> dict[str, Any]:
+    return {
+        "display_name": name,
+        "media_type": media,
+        "size": 7,
+        "sha256": hashlib.sha256(name.encode()).hexdigest(),
+        "workdir_path": f"attachments/x/{aid}/{name}",
+        "attachment_id": aid,
+    }
+
+
+async def test_attachments_are_consumed_parts_written_and_the_model_is_told(
     db: SqliteDatabase,
 ) -> None:
-    """§7 keeps ``attachments`` in the body so T5.3's generated client type has it from
-    day one; silently dropping what the client sent would make the stored message
-    disagree with what was asked."""
+    """T14.5's full arc at the assembly seam: validate → append → consume, in
+    that order, with one visible consequence — the opening turn carries the
+    `<file path=…>` line, so "附件可用" lands the moment the row does (the
+    image-modality rules are T14.7; the text reference is already here)."""
+    h = Harness(db)
+    thread_id = await h.make_thread()
+    png = await h.attachments.stage(
+        U1, thread_id, **_stage_kwargs("aid-png", media="image/png", name="pic.png")
+    )
+    md = await h.attachments.stage(
+        U1, thread_id, **_stage_kwargs("aid-md", media="text/markdown", name="n.md")
+    )
+    assert png.status == ATTACHMENT_STAGED
+
+    submitted = await h.submit("look at these", attachments=[png.id, md.id])
+    await h.finish(submitted)
+
+    rows = await h.messages.list(U1, thread_id)
+    user_rows = [r for r in rows if r.role == "user"]
+    assert len(user_rows) == 1
+    parts = user_rows[-1].parts
+    assert [p.type for p in parts] == ["text", "image", "file"], (
+        "image label follows the sniffed media_type; caller order is parts order"
+    )
+    assert parts[1].payload["attachment_id"] == png.id
+    assert parts[1].payload["workdir_path"].endswith("pic.png")
+    assert parts[1].payload["name"] == "pic.png"
+    assert parts[1].artifact_id is None  # ADR-016: uploads are not artifacts
+
+    # consumed exactly once, and the response is the ordinary 202 shape
+    png_after = await h.attachments.get(U1, png.id)
+    md_after = await h.attachments.get(U1, md.id)
+    assert png_after is not None and png_after.status == ATTACHMENT_CONSUMED
+    assert md_after is not None and md_after.status == ATTACHMENT_CONSUMED
+    assert submitted.replayed is False
+
+    asked = [m for m in h.built[0].requests[0].messages if m.role == "user"]
+    assert asked[-1].content == (
+        "look at these\n"
+        '<file path="attachments/x/aid-png/pic.png" name="pic.png" '
+        'media_type="image/png"/>\n'
+        '<file path="attachments/x/aid-md/n.md" name="n.md" '
+        'media_type="text/markdown"/>'
+    ), "the opening turn renders from the row through the history renderer"
+
+
+async def test_attachment_refusals_write_nothing(
+    db: SqliteDatabase,
+) -> None:
+    """Every refusal names its reason and leaves the thread untouched (no
+    message, no run, no consumption): unknown id, foreign thread, repeated
+    id, blank id, and a count past the snapshot's bound — checked against a
+    generation with max_per_message=1 so the value is proven to come from the
+    snapshot, not from a constant."""
+    h = Harness(db, snapshot=make_snapshot(max_per_message=1))
+    thread_id = await h.make_thread()
+    other = await h.threads.create(U1, model="m", permission_mode="default")
+    foreign = await h.attachments.stage(
+        U1, other.id, **_stage_kwargs("aid-f", media="text/plain", name="f.txt")
+    )
+    mine = await h.attachments.stage(
+        U1, thread_id, **_stage_kwargs("aid-m", media="text/plain", name="m.txt")
+    )
+
+    cases: list[tuple[list[str], str]] = [
+        (["ghost"], "unknown_attachment"),
+        ([foreign.id], "attachment_wrong_thread"),
+        ([mine.id, mine.id], "duplicate_attachment"),
+        (["  "], "invalid_attachment_ref"),
+        ([mine.id, foreign.id], "too_many_attachments"),
+    ]
+    for ids, reason in cases:
+        with pytest.raises(InvalidRequestError) as raised:
+            await h.submit("with files", attachments=ids)
+        assert raised.value.details["reason"] == reason, ids
+        assert raised.value.details["field"] == "attachments", ids
+    assert await h.user_texts() == []
+    # still staged: refusals consumed nothing
+    mine_after = await h.attachments.get(U1, mine.id)
+    assert mine_after is not None and mine_after.status == ATTACHMENT_STAGED
+    # and a message with no attachments is untouched by any of this
+    ok = await h.submit("plain")
+    await h.finish(ok)
+
+
+async def test_a_consumed_attachment_cannot_enter_a_second_message(
+    db: SqliteDatabase,
+) -> None:
+    """Absorbing-terminal, told to the user: the row of record is why a retry
+    with the SAME id answers ``attachment_consumed`` rather than silently
+    double-referencing the bytes."""
+    h = Harness(db)
+    thread_id = await h.make_thread()
+    rec = await h.attachments.stage(
+        U1, thread_id, **_stage_kwargs("aid-1", media="image/jpeg", name="a.jpg")
+    )
+    first = await h.submit("take a", attachments=[rec.id])
+    await h.finish(first)
+
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.submit("again?", attachments=[rec.id])
+    assert raised.value.details["reason"] == "attachment_consumed"
+    assert len(await h.user_texts()) == 1  # the refusal wrote nothing new
+
+
+async def test_the_idempotent_replay_never_consumes_or_writes_parts_again(
+    db: SqliteDatabase,
+) -> None:
+    """§7's replay contract with attachments: the second POST with the same
+    key short-circuits at step 3 — no second consume, no second row. (The
+    duplicate-loser race *inside* the gate is covered by the retire path
+    tests; it returns before consume for the same reason: consume sits after
+    append.)"""
     h = Harness(db)
     await h.make_thread()
-    with pytest.raises(UnsupportedFieldError) as raised:
-        await h.submit("with a file", attachments=[{"artifact_id": "a1"}])
-    assert raised.value.http_status == 422
-    assert raised.value.details["field"] == "attachments"
-    assert "M6" in str(raised.value.details["lands_with"])
+    rec = await h.attachments.stage(
+        U1, h.thread_id, **_stage_kwargs("aid-r", media="text/plain", name="r.txt")
+    )
+    first = await h.submit("once", attachments=[rec.id], client_msg_id="cid-1")
+    await h.finish(first)
+    second = await h.submit("once", attachments=[rec.id], client_msg_id="cid-1")
+    assert second.replayed and second.run_id == first.run_id
+    assert len(await h.user_texts()) == 1
+    rec_after = await h.attachments.get(U1, rec.id)
+    assert rec_after is not None and rec_after.status == ATTACHMENT_CONSUMED
+    assert len(h.built[0].requests) == 1  # no provider request from a replay
+
+
+async def test_an_assembler_without_the_ledger_refuses_attachments_loudly(
+    db: SqliteDatabase,
+) -> None:
+    """``attachments=None`` is a harness without upload wiring — the refusal
+    is readable and named, never a silent drop (the argument the old 422 made
+    about the field, kept about the seam)."""
+    h = Harness(db)
+    h.assembler = RunAssembler(
+        h.store,
+        threads=h.threads,
+        runs=h.runs,
+        messages=h.messages,
+        usage=h.usage,
+        hub=h.hub,
+        runner=h.runner,
+        clients=h.clients,
+        clock=h.clock,
+    )
+    await h.make_thread()
+    with pytest.raises(InvalidRequestError) as raised:
+        await h.assembler.submit(U1, h.thread_id, content="x", attachments=["a1"])
+    assert raised.value.details["reason"] == "attachments_not_wired"
     assert await h.user_texts() == []
 
 

@@ -329,17 +329,27 @@ async def test_a_replay_is_not_blocked_by_the_busy_guard(
     await user.post(f"/runs/{first.json()['run_id']}/cancel")
 
 
-async def test_attachments_are_422_until_m6(user: Session) -> None:
+async def test_attachment_refs_are_shaped_and_named(user: Session) -> None:
+    """T14.5 replaced the old 422 stub: the item shape is now one string key
+    (a wrong shape is the framework's 422 ``validation_failed``, while a
+    well-formed reference to a non-staged id is the endpoint's 400 with a
+    named ``reason`` — the two kinds of "wrong body" keep their two codes)."""
     thread_id = await new_thread(user)
-    response = await user.post(
+    wrong_shape = await user.post(
         f"/threads/{thread_id}/messages",
         json={"content": "look at this", "attachments": [{"artifact_id": "a1"}]},
     )
-    assert response.status_code == 422, response.text
-    error = envelope(response)
-    assert error["code"] == "unsupported_field"
-    assert error["details"]["field"] == "attachments"
-    assert "M6" in error["details"]["lands_with"]
+    assert wrong_shape.status_code == 422, wrong_shape.text
+    assert envelope(wrong_shape)["code"] == "validation_failed"
+
+    unknown_id = await user.post(
+        f"/threads/{thread_id}/messages",
+        json={"content": "look", "attachments": [{"attachment_id": "ghost"}]},
+    )
+    assert unknown_id.status_code == 400, unknown_id.text
+    err = envelope(unknown_id)
+    assert err["code"] == "invalid_request"
+    assert err["details"]["reason"] == "unknown_attachment"
 
     empty_is_fine = await user.post(
         f"/threads/{thread_id}/messages",

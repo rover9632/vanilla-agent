@@ -51,6 +51,10 @@ export interface ApiErrorEnvelope {
   error: ApiError;
 }
 
+export interface AttachmentRef {
+  attachment_id: string;
+}
+
 export interface AttachmentView {
   attachment_id: string;
   thread_id: string;
@@ -302,9 +306,7 @@ export interface PlanPrompt {
 
 export interface PostMessageBody {
   content: string;
-  attachments?: {
-    [k: string]: unknown;
-  }[];
+  attachments?: AttachmentRef[];
   client_msg_id?: string | null;
 }
 

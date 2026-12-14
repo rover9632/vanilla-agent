@@ -24,9 +24,33 @@
 
 - **2026-12-14 r3.83**：**T14.4 ✅ —— staged 清理与孤儿对账**。新 `app/workspace/attachments.py`：`AttachmentHousekeeper.sweep()` 两趟（行驱动 TTL 过期→删字节；目录驱动对账→收孤儿，新鲜度豁免护住进行中上传，discarded 行免等待重试）+ sandbox 同形循环（间隔 `max(60, min(ttl/2, 3600))`，lifespan 开机同步扫一次、stop 先于 DB 关闭）。`AttachmentRepo.statuses_by_id()`（进程级第二例外，§8.2 守卫名单同步）；布局常量 `ATTACHMENTS_DIR_NAME` 收归 workspace 层单一作者，端点改引它。见 §2 T14.4 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**68 / 92 TODO 完成**，下一项 **T14.5**（消息消费附件）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.84**：**T14.5 ✅ —— 消息消费附件**。`AttachmentRef{attachment_id}`（extra=forbid）定形 body；`RunAssembler.submit` 撤 422 stub，顺序定死 **校验(6b)→append+parts(9)→consume(9a)**（重复/未知/跨 thread/超额全在建行前拒绝；重放路径在 consume 之前返回，untouched ids 由 TTL 过期——不需要 release 补偿方法，absorbing 语义原样保住）；开局轮改由 `render_history([message])` 渲染（纯文本逐字节不变，在世=重放成为构造事实）；`_file_tag` 认 `workdir_path` ⇒ 附件自本片起即对模型文本可用；`UnsupportedFieldError` 失去最后一个生产者（类留册，注册表不变）。见 §2 T14.5 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**69 / 92 TODO 完成**，下一项 **T14.6**（ModelMessage 结构化与 provider 线格式）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.5：消息消费附件 —— 顺序即契约，行即真相
+
+- **任务要求**：§9 T14.5 行——body 定形 `[{attachment_id}]`（保序）、`submit` 撤 `UnsupportedFieldError` 换具名校验、消费 + 写 `image`/`file` parts、幂等重放不双写、`GET /messages` 透出、`/steer` 维持不接。验收：正常消费写 part、重放不双写、未知/已占/跨 thread/跨用户各有具名码。
+
+- **本片的决定（T14.2 交下的"跨 repo 原子性"账在此定夺）**：**顺序 = 校验(6b) → append+parts(9) → consume(9a)**，而不是反过来，也不是同事务——
+  - 每个失败窗口都被安排成**可恢复的一侧**：校验拒绝发生在使用之前（一行不写）；append 失败/重放命中发生在 consume 之前（ids 留 staged，TTL 自然过期——于是**不需要** `release` 补偿方法，"终态吸收"的 §6 语义原样保住，这是顺序选出来直接省掉的整个 API 面）；剩下唯一能让 consume 失败的是 append 与它之间 TTL sweep 抢走一条 24h 老上传——以 conflict 上抛，run 诚实退役，**消息行留在原地作为记录**，其引用由渲染层降级说明（T14.7 的 note 路径）。反向顺序则要么需要第二个终态写者（release），要么让"已被消费的 id"出现在一条从未写成的消息后面——用户无法重试的卡死。
+  - **开局轮改由行渲染**：`ModelMessage.user(content)` 换成 `render_history([message]).messages`。纯文本逐字节等价（有既有 byte-pin 用例群背书，全仓 3116 绿即证），换来的是"在世轮次等于它自己的重放"从纪律变成**构造事实**——T14.7 的图片/清单规则只需要住在一个渲染器里。
+  - **parts 顺序 = 调用者顺序**，不是上传顺序：用户在 body 里排的是意图序；上传序另有其主人（`list_for_thread` 的 `(created_at,id)`，T14.7 按它取前 N 张）。两个序各有各的消费者，不合并。
+  - **`type=image/file` 的判据 = 嗅探过的 `media_type` 前缀**（T14.3 的标签在此成为分派键）：`image/*` 只可能来自 magic bytes，谎报的 claim 到不了这里。payload 五键照 §6，`artifact_id` 留空。
+  - **`_file_tag` 兼容 `workdir_path`**：tag 的模型可见形状（`<file path=… name=… media_type=…/>`）一字不变，只是认了新键——**附件自落库那一刻就对模型可用（文本引用 + 可开路径）**，图片模态是 T14.6/7 在这同一条渲染线上加的另一半，不是"附件功能真正上线"的那一半。
+  - **拒绝面的 reason 码表**：`invalid_attachment_ref`/`duplicate_attachment`（值策略，body 归一化时）、`unknown_attachment`/`attachment_wrong_thread`/`attachment_consumed`/`attachment_discarded`/`too_many_attachments`/`attachments_not_wired`（装配层，具名 details 齐全）——§7 的"400 走具名 reason"从 steer 的先例推广到 messages。`max_per_message` 读 **run 出生那一代的快照**（invariant #6；用例专门造了 `max_per_message=1` 的 snapshot 证明值来自快照而非常量）。
+  - **seam 形状**：`RunAssembler(attachments=AttachmentRepo)` 可选注入，`None` + 非空引用 = 具名 400（"半接线是 bug"的 T10.2 读法）；主装配像其他 repo 一样在 `build_runtime` 里持一份。
+  - **`UnsupportedFieldError` 失去最后一个生产者**：类与 `unsupported_field` 码留在注册表（发布过的码不回收——errors 模块的"加值允许、改名禁止"纪律），`test_errors.py` 钉死表因此不动。
+
+- **验证**：全仓 hermetic `make test` **3116 passed, 1 skipped**（基线 3109；净 +7 = assembly 面 1→5 例、API 消费面 +3 例，其中 `test_attachments_are_422_until_m6` 与 `test_typescript_codegen` 的 `unsupported_field` 样本各改口为形状拒绝/具名 400，非删除）。承重用例：`test_attachments_are_consumed_parts_written_and_the_model_is_told`（parts 形状 `[text,image,file]` 按调用序、payload 对账、consume 双确认、开局轮 `<file>` 行**逐字节断言**——引用属性经 `_attr` 转义引号的形状也被钉住）；`test_a_replayed_message_does_not_double_consume`（重放 202 不是 409，一次请求一次 consume）；`test_attachment_refusals_write_nothing`（五种坏形各报自己的 reason、零行零消费、随后普通消息照常）；`test_a_consumed_attachment_cannot_enter_a_second_message`（吸收态对用户可读）；`test_an_assembler_without_the_ledger_refuses_attachments_loudly`。gen-ts：`AttachmentRef` 进 WIRE，api.ts 548→550 行，`gen-ts-check` 零漂移；`make lint` 全绿（pyright 0 error）；config-check 0 error。覆盖率：assembly **95%**、api/messages **100%**、context **99%**、api/attachments 93%（§10 门全过）。
+
+- **交下去的账**：
+  - **T14.7 挂点已就位**：开局轮与重放共用 `render_history` ⇒ 图片规则（≤3、能力门、清单段）只需改这一个函数；`parts` 里 `attachment_id` 是它反查 `list_for_thread` 排序键的现成钥匙。
+  - **`ModelMessage.user(content)` 的其余调用者**（loop 的 steer 注入、spawn 的 brief）仍走纯文本构造——它们没有附件，本片中刻意不动；若 T14.7 给 user 消息引入 parts 形状，steering 那条"两侧同一渲染器"的守卫要顺带覆盖 steer 行（它已有自己的用例，届时核对）。
+  - **CLI/脚本调用方**：`submit(attachments=...)` 的形参从 `Sequence[Mapping]` 改成 `Sequence[str]`——全仓无其他调用者（grep 证实），未来 CLI 发消息若要带附件，直接传 id 列。
+  - **同 key 异 body 的边角**（replay 命中但 attachments 与原行不同）：返回原行原 run（§7 的幂等语义），新引用的 ids 留 staged 自过期——比"拒绝一个自称为重试的请求"更符合幂等的定义；若将来产品要收紧成 400，改动点在 step 3 之后、consume 之前，有一处即可。
 
 ### M14 T14.4：staged 清理与孤儿对账 —— 两趟清扫，一个不变式
 

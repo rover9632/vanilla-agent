@@ -25,11 +25,14 @@ Two shapes are worth stating because a frontend will otherwise guess them wrong:
   connection has not stopped anything, and a run that outlives the request is the
   normal case, not a leak — that is also what makes HITL's long wait (M8) possible.
 
-``attachments`` is accepted in the body and refused when non-empty
-(:class:`app.core.errors.UnsupportedFieldError`, 422 ``unsupported_field``) until M6
-defines what an attachment *is*; its item shape is deliberately ``dict`` because
-promising one now would be a contract about a resource that does not exist yet. The
-field is present so T5.3's generated client type has it from the first release.
+``attachments`` (T14.5) is an order-preserving list of staged attachment ids
+(``POST /threads/{id}/attachments`` first — ADR-016's two-phase upload). The
+list order is the user's stated intent about which attachment comes first;
+validation, consumption and the per-message count live in
+:meth:`app.agent.assembly.RunAssembler.submit`, so this route stays auth +
+HTTP shapes. Refusals carry a named ``details.reason``; the old ``422
+unsupported_field`` stub is gone, and the field's shape is no longer a promise
+about a resource that does not exist yet.
 
 Everything with run-startup semantics — the idempotent replay, the per-thread
 concurrency guard, the snapshot resolution, resource release — is
@@ -42,7 +45,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.assembly import RunAssembler
 from app.auth.deps import AuthedPrincipal
@@ -86,9 +89,23 @@ class MessagePage(BaseModel):
     next_after_seq: int | None
 
 
+class AttachmentRef(BaseModel):
+    """One staged attachment a message consumes (T14.5/ADR-016).
+
+    ``extra="forbid"`` here rather than the module's usual bare model: the
+    pre-T14.5 field was a free-form ``dict`` and every generated client that
+    outlives this shape will have written *something* into it — a silent extra
+    key on the reference would read as "the server accepted my richer shape".
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: str = Field(min_length=1)
+
+
 class PostMessageBody(BaseModel):
     content: str
-    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    attachments: list[AttachmentRef] = Field(default_factory=list)
     #: Only the shape is checked here (present, non-empty string); the *length* bound
     #: lives in :mod:`app.agent.assembly` with the rest of the value policy, so the CLI
     #: and resume paths of later milestones get the same answer over the same code.
@@ -98,12 +115,12 @@ class PostMessageBody(BaseModel):
 class SteerBody(BaseModel):
     """§7's `/threads/{id}/steer` body: one note to the run that is already going.
 
-    No ``attachments`` field, on purpose: `submit` refuses them as
-    :class:`~app.core.errors.UnsupportedFieldError` because the shape of an attachment is
-    still undefined, and a note is the one input that must not inherit an undefined shape
-    just to look symmetric. No ``run_id`` either — the caller names a **thread**, and the
-    server decides which run was live when the row was written; accepting a run id would let
-    a stale client queue instructions into a run it believes is live.
+    No ``attachments`` field, on purpose: a steering note is a *correction* to the turn
+    already opened, not a second opening — T14.5 kept that line even after M14 defined
+    what an attachment is (§7: the shape being defined changes nothing about who may
+    introduce new material mid-run). No ``run_id`` either — the caller names a **thread**,
+    and the server decides which run was live when the row was written; accepting a run id
+    would let a stale client queue instructions into a run it believes is live.
     """
 
     content: str
@@ -221,7 +238,7 @@ def build_router(
             thread_id,
             content=body.content,
             client_msg_id=body.client_msg_id,
-            attachments=body.attachments,
+            attachments=[ref.attachment_id for ref in body.attachments],
         )
         return RunAccepted(
             run_id=submitted.run_id,

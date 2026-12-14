@@ -177,10 +177,10 @@ from app.core.errors import (
     ConflictError,
     InvalidRequestError,
     NotFoundError,
-    UnsupportedFieldError,
 )
 from app.core.logging import get_logger
 from app.core.principal import Principal
+from app.db.attachments import ATTACHMENT_STAGED, AttachmentRecord, AttachmentRepo
 from app.db.interrupts import InterruptRepo
 from app.db.messages import (
     Message,
@@ -948,6 +948,13 @@ class RunAssembler:
         #: wiring) means no extension is provable, so a child that runs past its bound is
         #: reported as timed out rather than waited on forever.
         interrupts: InterruptRepo | None = None,
+        #: T14.5 seam: the staged-attachment ledger. ``submit`` validates a
+        #: message's references against it (owner/thread/staged) and consumes
+        #: them *after* the message row exists. ``None`` (a harness without
+        #: upload wiring) makes any non-empty ``attachments`` a readable 400,
+        #: never a silent drop — the same all-or-nothing reading as every
+        #: other seam here.
+        attachments: AttachmentRepo | None = None,
     ) -> None:
         self._store = store
         self._threads = threads
@@ -980,6 +987,7 @@ class RunAssembler:
         self._questions = questions
         self._plans = plans
         self._interrupts = interrupts
+        self._attachments = attachments
         # Built when not injected, for the reason spelled out on the parameter: this object
         # is one of the two readers, so "no store" is not a posture — it is a run whose
         # prompt and gate could disagree with whatever the resolve endpoint wrote.
@@ -1036,28 +1044,46 @@ class RunAssembler:
         *,
         content: str,
         client_msg_id: str | None = None,
-        attachments: Sequence[Mapping[str, Any]] = (),
+        attachments: Sequence[str] = (),
     ) -> SubmittedRun:
         """Append the user's message and start a run for it (module docstring: the
         order is the contract).
 
+        ``attachments`` (T14.5) is an order-preserving list of staged attachment
+        ids — the user's intent about which file is first, which T14.7's
+        "first-uploaded ≤3 images" rule later reads through the parts. The
+        ordering inside this method is the contract for them too:
+        **validate → append (message + parts) → consume**, never the reverse:
+        a refused validation writes no row, a duplicate-key loser returns
+        before consuming (its ids expire as staged, unreferenced), and the
+        only failure left after the row exists is the TTL sweep winning a
+        race on an upload older than ``staged_ttl_s`` — that propagates as
+        ``conflict`` with the message row kept (rows are records; the
+        renderer degrades honestly, invariant: a run is the thing that must
+        not lie, not a thread that must not contain a dead reference).
+
         Raises :class:`app.core.errors.NotFoundError` for a foreign or missing
         thread, :class:`~app.core.errors.ConflictError` for an archived thread or a
-        thread with an active run,
+        thread with an active run (or a raced consume),
         :class:`~app.core.errors.InvalidRequestError` for empty content or a model /
-        permission mode the snapshot does not allow, and
-        :class:`~app.core.errors.UnsupportedFieldError` for a non-empty
-        ``attachments`` — §7 keeps the field in the body so T5.3's generated client
-        type has it from day one, and silently dropping a value the client sent
-        would be the more expensive mistake.
+        permission mode the snapshot does not allow, and for the attachment
+        refusals — each names ``details.reason`` (``too_many_attachments``,
+        ``unknown_attachment``, ``attachment_wrong_thread``,
+        ``attachment_consumed`` / ``attachment_discarded``, ...).
         """
-        if attachments:
-            raise UnsupportedFieldError(
-                "attachments are not accepted yet",
-                details={
-                    "field": "attachments",
-                    "lands_with": "M6 (artifacts + http_fetch)",
-                },
+        # Value policy at the shared seam (not the request schema): a repeated
+        # id cannot stand for two consumptions of one staged row, and a blank
+        # entry is not an id.
+        attachment_ids = [str(a).strip() for a in attachments]
+        if any(not aid for aid in attachment_ids):
+            raise InvalidRequestError(
+                "attachment ids must be non-empty strings",
+                details={"field": "attachments", "reason": "invalid_attachment_ref"},
+            )
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise InvalidRequestError(
+                "attachments must not repeat an id",
+                details={"field": "attachments", "reason": "duplicate_attachment"},
             )
         # 1. the thread
         thread = await self._threads.get(principal, thread_id)
@@ -1142,6 +1168,67 @@ class RunAssembler:
                 thread,
                 tools=registry.catalog() if registry is not None else (),
             )
+            # 6b. T14.5: the staged ledger answers ownership / thread / status for
+            # every reference, and the snapshot's own count bound applies
+            # (max_per_message is capability, so it is read from this run's
+            # generation — invariant #6). Every refusal here happens *before* any
+            # row exists; the one race that cannot be pre-checked (the TTL sweep
+            # between this read and the consume below) is decided by the consume's
+            # CAS and surfaces as a conflict with no half-write behind it.
+            attachment_rows: list[AttachmentRecord] = []
+            if attachment_ids:
+                if self._attachments is None:
+                    # A harness/CLI without upload wiring asked for an attachment:
+                    # a readable refusal, never a silent drop (§7's argument about
+                    # the field, inverted now that the field means something).
+                    raise InvalidRequestError(
+                        "attachments are not wired in this build",
+                        details={
+                            "field": "attachments",
+                            "reason": "attachments_not_wired",
+                        },
+                    )
+                max_attachments = snapshot.settings.attachments.max_per_message
+                if len(attachment_ids) > max_attachments:
+                    raise InvalidRequestError(
+                        "too many attachments for one message",
+                        details={
+                            "field": "attachments",
+                            "reason": "too_many_attachments",
+                            "max": max_attachments,
+                            "given": len(attachment_ids),
+                        },
+                    )
+                for aid in attachment_ids:
+                    rec = await self._attachments.get(principal, aid)
+                    if rec is None:
+                        raise InvalidRequestError(
+                            "attachment not found",
+                            details={
+                                "field": "attachments",
+                                "reason": "unknown_attachment",
+                                "attachment_id": aid,
+                            },
+                        )
+                    if rec.thread_id != thread.id:
+                        raise InvalidRequestError(
+                            "attachment belongs to another thread",
+                            details={
+                                "field": "attachments",
+                                "reason": "attachment_wrong_thread",
+                                "attachment_id": aid,
+                            },
+                        )
+                    if rec.status != ATTACHMENT_STAGED:
+                        raise InvalidRequestError(
+                            f"attachment is already {rec.status}",
+                            details={
+                                "field": "attachments",
+                                "reason": f"attachment_{rec.status}",
+                                "attachment_id": aid,
+                            },
+                        )
+                    attachment_rows.append(rec)
             # 7. the conversation so far, paged and refused at its bound *before* any
             #    write exists: an over-long history is a client-visible condition, and a
             #    run row created and then retired to explain it would be noise in the
@@ -1158,12 +1245,36 @@ class RunAssembler:
                     max_turns=builder.params.max_turns,
                     config_version=builder.params.config_version,
                 )
-                # 9. the user message, carrying the run and the idempotency key
+                # 9. the user message, carrying the run and the idempotency
+                # key — and, when this turn references attachments, one
+                # `image`/`file` part per reference *in the caller's order*
+                # (§6's payload; the bytes stay where they are, the part is a
+                # record of the reference).
+                parts: list[PartInput] = [
+                    PartInput(type="text", payload={"text": content})
+                ]
+                for rec in attachment_rows:
+                    parts.append(
+                        PartInput(
+                            type=(
+                                "image"
+                                if rec.media_type.startswith("image/")
+                                else "file"
+                            ),
+                            payload={
+                                "attachment_id": rec.id,
+                                "name": rec.display_name,
+                                "media_type": rec.media_type,
+                                "size": rec.size,
+                                "workdir_path": rec.workdir_path,
+                            },
+                        )
+                    )
                 message, created = await self._messages.append(
                     principal,
                     thread.id,
                     role="user",
-                    parts=[PartInput(type="text", payload={"text": content})],
+                    parts=parts,
                     run_id=run.id,
                     client_msg_id=client_msg_id,
                 )
@@ -1200,6 +1311,22 @@ class RunAssembler:
                             message_id=message.id,
                             replayed=True,
                         )
+                # 9a. T14.5: consume *after* the referencing row exists — the
+                # order is the contract. The duplicate-loser path above
+                # returned without consuming (its ids were never referenced:
+                # they expire as staged, T14.4), validation refused before the
+                # append, and what is left is the race the ledger alone can
+                # decide: the TTL sweep claiming a row older than
+                # staged_ttl_s between step 6b and here. That conflict
+                # propagates into the outer handler (the run retires honestly);
+                # the message row stays — rows are records, and T14.7 renders
+                # a gone-absent reference as a degrade note rather than
+                # backdating the thread.
+                if attachment_rows:
+                    assert self._attachments is not None  # step 6b established it
+                    await self._attachments.consume(
+                        principal, [rec.id for rec in attachment_rows]
+                    )
                 recorder = self._hub.recorder(
                     principal, thread_id=thread.id, run_id=run.id
                 )
@@ -1235,11 +1362,19 @@ class RunAssembler:
                             self._messages, principal, run.id, watermark=message.seq
                         ),
                     ),
-                    # The rows render to what is already stored, and the message step 6
-                    # wrote is appended rather than re-read: one source of truth for the
-                    # conversation (the log) plus one explicit addition, so the loop never
-                    # needs a second read and the model sees exactly what the user typed.
-                    history=(*history.messages, ModelMessage.user(content)),
+                    # The rows render to what is already stored, and the message this
+                    # submit wrote is appended rather than re-read: one source of truth
+                    # for the conversation (the log) plus one explicit addition, so the
+                    # loop never needs a second read. Since T14.5 the addition renders
+                    # that same row through the history renderer (rather than a second
+                    # ModelMessage built beside it): text-only turns are byte-identical
+                    # to the old ``ModelMessage.user(content)``, and from here the
+                    # live-turn-equals-its-own-replay property is structural, which is
+                    # exactly where T14.7's attachment rules will hang.
+                    history=(
+                        *history.messages,
+                        *render_history([message]).messages,
+                    ),
                 )
                 # 10. hand it to the supervisor
                 try:

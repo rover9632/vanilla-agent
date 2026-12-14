@@ -216,6 +216,9 @@ WIRE: tuple[Wire, ...] = (
     Wire(messages.MessagePartView, "response"),
     Wire(messages.MessageView, "response"),
     Wire(messages.MessagePage, "response"),
+    # T14.5: `attachments` is a live field — the reference item shape belongs
+    # to the client contract from now on (extra=forbid, one string key).
+    Wire(messages.AttachmentRef, "request"),
     Wire(messages.PostMessageBody, "request"),
     Wire(messages.RunAccepted, "response"),
     # §7's steering pair (T8.6). The body deliberately has no `attachments` and no `run_id`,

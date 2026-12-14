@@ -691,10 +691,21 @@ def _payload_text(payload: Mapping[str, Any], *keys: str) -> str | None:
 
 def _file_tag(part: HistoryPartLike) -> str:
     """An attachment as a one-line reference (T4.1's decision: text, not
-    multimodal content — the model opens it with the file tools, ADR-006)."""
+    multimodal content — the model opens it with the file tools, ADR-006).
+
+    T14.5's uploaded attachments carry the workspace-relative address as
+    ``workdir_path`` (§6); both spellings render to the same ``path=``
+    attribute, so the tag's model-visible shape has one author no matter
+    which generation wrote the part. (T14.7 will widen this line into the
+    full 清点段; the attribute itself stays.)"""
     payload = part.payload
     attrs: list[str] = []
-    for key in ("path", "name", "media_type"):
+    path = payload.get("path")
+    if not (isinstance(path, str) and path):
+        path = payload.get("workdir_path")
+    if isinstance(path, str) and path:
+        attrs.append(f"path={_attr(path)}")
+    for key in ("name", "media_type"):
         value = payload.get(key)
         if isinstance(value, str) and value:
             attrs.append(f"{key}={_attr(value)}")

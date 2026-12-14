@@ -23,7 +23,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import FastAPI
-from http_app import API, Session, new_thread
+from http_app import API, Session, new_thread, wait_status
 
 from app.api.attachments import _safe_basename
 from app.core.principal import Principal
@@ -304,3 +304,100 @@ async def test_the_post_rides_the_csrf_gate(user: Session) -> None:
     tid = await new_thread(user)
     response = await upload(user, tid, csrf=False)
     assert response.status_code == 403
+
+
+# --- T14.5: messages consume the staged ledger ----------------------------------
+
+
+async def test_a_message_consumes_its_references_and_records_parts(
+    user: Session, booted: tuple[FastAPI, Any], provider: Any
+) -> None:
+    """The acceptance arc of the plan row: upload → send → the history rows
+    carry text + image/file parts in the caller's order, the second message
+    is refused the taken id by name, and the provider request of the first
+    run already speaks of the files (`<file path=…>`), because the part
+    renders through the single history renderer."""
+    tid = await new_thread(user)
+    png = (await upload(user, tid, name="photo.png", body=PNG)).json()
+    note = (await upload(user, tid, name="note.txt", body=TEXT)).json()
+
+    sent = await user.post(
+        f"/threads/{tid}/messages",
+        json={
+            "content": "compare these",
+            # §7's shape: a list of {attachment_id} refs, caller order
+            # (deliberately not upload order) is parts order
+            "attachments": [
+                {"attachment_id": note["attachment_id"]},
+                {"attachment_id": png["attachment_id"]},
+            ],
+        },
+    )
+    assert sent.status_code == 202, sent.text
+    run_id = sent.json()["run_id"]
+    # let the scripted answer finish before the follow-up assertions (a live
+    # run would make the second POST a 409-about-busy, not an attach refusal)
+    await wait_status(user, run_id, "completed")
+
+    page = await user.get(f"/threads/{tid}/messages")
+    assert page.status_code == 200
+    user_rows = [
+        m
+        for m in page.json()["messages"]
+        if m["run_id"] == run_id and m["role"] == "user"
+    ]
+    assert len(user_rows) == 1
+    parts = user_rows[0]["parts"]
+    assert [p["type"] for p in parts] == ["text", "file", "image"]
+    assert parts[0]["payload"]["text"] == "compare these"
+    assert parts[1]["payload"]["attachment_id"] == note["attachment_id"]
+    assert parts[1]["payload"]["name"] == "note.txt"
+    assert parts[1]["payload"]["workdir_path"].endswith("note.txt")
+    assert parts[1]["artifact_id"] is None
+    assert parts[2]["payload"]["media_type"] == "image/png"
+
+    # The taken id cannot enter a second message; the reason is named.
+    again = await user.post(
+        f"/threads/{tid}/messages",
+        json={
+            "content": "again",
+            "attachments": [{"attachment_id": png["attachment_id"]}],
+        },
+    )
+    assert again.status_code == 400, again.text
+    err = again.json()["error"]
+    assert err["code"] == "invalid_request"
+    assert err["details"]["reason"] == "attachment_consumed"
+
+    # The live turn told the model where the files are (text reference today;
+    # the image modality is T14.7 riding this same renderer).
+    request = provider.current.seen[-1]
+    asked = [m for m in request.messages if m.role == "user"]
+    content = asked[-1].content
+    assert "compare these" in content
+    assert "<file path=" in content
+    assert "note.txt" in content and "photo.png" in content
+
+
+async def test_a_replayed_message_does_not_double_consume(
+    user: Session,
+) -> None:
+    tid = await new_thread(user)
+    png = (await upload(user, tid)).json()
+    body = {
+        "content": "once",
+        "attachments": [{"attachment_id": png["attachment_id"]}],
+        "client_msg_id": "cid-attach",
+    }
+    first = await user.post(f"/threads/{tid}/messages", json=body)
+    assert first.status_code == 202
+    retry = await user.post(f"/threads/{tid}/messages", json=body)
+    assert retry.status_code == 202  # not 409 already_consumed!
+    assert retry.json()["replayed"] is True
+    assert retry.json()["run_id"] == first.json()["run_id"]
+
+
+async def test_a_message_survives_without_any_attachments(user: Session) -> None:
+    tid = await new_thread(user)
+    sent = await user.post(f"/threads/{tid}/messages", json={"content": "plain"})
+    assert sent.status_code == 202

@@ -367,6 +367,10 @@ async def test_error_bodies_validate_against_the_envelope(
     bad_type = await user.post("/threads", json={"temperature": "hot"})
     bad_model = await user.post("/threads", json={"model": "not-in-the-snapshot"})
     no_csrf = await user.post("/threads", json={}, csrf=False)
+    # T14.5: an attachment ref with the wrong key (`name` instead of the
+    # single `attachment_id`) is now a schema-time rejection — AttachmentRef
+    # is extra="forbid" — so it rides validation_failed like any bad body. The
+    # old free-form `dict` (which 422'd as unsupported_field until M6) is gone.
     attachments = await user.post(
         f"/threads/{await new_thread(user)}/messages",
         json={"content": "hi", "attachments": [{"name": "a.txt"}]},
@@ -378,7 +382,7 @@ async def test_error_bodies_validate_against_the_envelope(
         "422 validation_failed": bad_type,
         "400 invalid_request": bad_model,
         "403 permission_denied": no_csrf,
-        "422 unsupported_field": attachments,
+        "422 attachment shape": attachments,
     }
     for label, response in bodies.items():
         _validate(response.json(), inputs["ApiErrorEnvelope"], label=label)

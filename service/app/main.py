@@ -436,6 +436,10 @@ async def build_runtime(
         # assembler read-only so a delegated run parked on a person is visible as that
         # (a row read) rather than as a timeout (a guess).
         interrupts=interrupts,
+        # T14.5: the staged ledger the message submit validates and consumes
+        # against. Same shared handle the attachment routes use (one DB,
+        # stateless wrapper — the T5.2b note applies).
+        attachments=AttachmentRepo(db),
     )
     return Runtime(
         env=env,
