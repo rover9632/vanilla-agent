@@ -23,12 +23,27 @@
  *   is an API fact (`event_log`), not a page-lifecycle fact.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useRouter } from "next/navigation";
 
 import { ApprovalTray } from "@/components/ApprovalCard";
 import { MessageRow } from "@/components/MessageRow";
 import { setActiveThread } from "@/lib/activeThread";
+import {
+  addChip,
+  chipsFor,
+  clearAttachDraft,
+  getAttachDraft,
+  patchChip,
+  removeChip,
+  subscribeAttachDraft,
+} from "@/lib/attachDraft";
 import { describe } from "@/lib/describe";
 import {
   hiddenCount,
@@ -67,12 +82,17 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
   }, [activeId]);
 
   // The route follows the thread, one way only: never the reverse (that is `useChat`'s
-  // boot on `threadId`). A thread created by the first send lands here.
+  // boot on `threadId`). A thread created by the first send lands here — and not a
+  // moment earlier: staging an attachment also births the thread (`useChat.upload`),
+  // and navigating on *that* would remount the page mid-composition, dumping the
+  // half-typed text and the composer's focus while the user is still attaching.
+  // "Has at least one message row" is the honest predicate for "this conversation
+  // has started"; a reload before then was already a bare `/chat` before this change.
   useEffect(() => {
-    if (threadId === null && chat.thread !== null) {
+    if (threadId === null && chat.thread !== null && chat.messages.length > 0) {
       router.replace(`/chat/${encodeURIComponent(chat.thread.id)}`);
     }
-  }, [threadId, chat.thread, router]);
+  }, [threadId, chat.thread, chat.messages.length, router]);
 
   // One card per user input, not one per persisted row: `buildTranscript` groups a run's
   // assistant/tool rows (and the live bubbles of the same run) into a single card and joins
@@ -270,14 +290,16 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
       />
 
       <div className="mx-auto w-full max-w-3xl">
-        {/* Keyed by thread: the composer's chips are staged uploads *of one
-            thread*, and a switch must not carry them into the next
-            conversation (their ids would be refused as wrong-thread). */}
+        {/* NOT keyed by thread: the staged-chip tray lives in lib/attachDraft
+            and is filtered by `conversationKey`, because on bare `/chat` the
+            first upload births the thread and this very value flips
+            mid-upload — a remount key here would drop the chips (and the
+            half-typed text) of the conversation that is still the same one. */}
         <Composer
-          key={activeId ?? "no-thread"}
           disabled={state !== "authenticated" || chat.loading}
           running={running}
           busy={chat.status === "sending" || chat.status === "cancelling"}
+          conversationKey={activeId}
           onUpload={chat.upload}
           onSubmit={async (text, attachmentIds) => {
             // A send is a deliberate act: pin to the bottom so the user's own message
@@ -343,21 +365,11 @@ function StatusLine({
  *  chip's lifecycle is uploading → ready | error; an errored chip *blocks* the
  *  send until removed — silently sending the message without it would deliver
  *  a turn the user did not compose (they picked three files, not two). */
-interface UploadChip {
-  key: string;
-  name: string;
-  size: number;
-  status: "uploading" | "ready" | "error";
-  /** 0..1 while uploading; 1 once ready. */
-  progress: number;
-  attachmentId: string | null;
-  error: string | null;
-}
-
 function Composer({
   disabled,
   running,
   busy,
+  conversationKey,
   onUpload,
   onSubmit,
   onStop,
@@ -365,6 +377,11 @@ function Composer({
   disabled: boolean;
   running: boolean;
   busy: boolean;
+  /** The thread this composer sends to (`null` on bare `/chat`) — the scope
+   *  the staged-attachment tray is filtered by. NOT a remount key: the tray
+   *  lives in `lib/attachDraft` precisely because this value flips mid-upload
+   *  when staging on a bare `/chat` births the thread. */
+  conversationKey: string | null;
   onUpload: (
     file: File,
     onProgress?: (fraction: number) => void,
@@ -373,7 +390,16 @@ function Composer({
   onStop: () => void;
 }) {
   const [text, setText] = useState("");
-  const [chips, setChips] = useState<UploadChip[]>([]);
+  // The chips live outside React state (module store) so the thread-birth
+  // transition — active id flip *and* the route's `/chat` → `/chat/<id>`
+  // replace, either of which can remount this component mid-upload — cannot
+  // drop them, and the in-flight XHR's callbacks keep a live target.
+  const draft = useSyncExternalStore(
+    subscribeAttachDraft,
+    getAttachDraft,
+    getAttachDraft,
+  );
+  const chips = chipsFor(draft, conversationKey);
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   /** True between `compositionstart` and `compositionend`, i.e. while an IME is holding the
@@ -392,33 +418,26 @@ function Composer({
       const key = `${file.name}:${file.size}:${Date.now()}:${Math.random()
         .toString(36)
         .slice(2, 8)}`;
-      setChips((current) => [
-        ...current,
-        {
-          key,
-          name: file.name === "" ? "file" : file.name,
-          size: file.size,
-          status: "uploading",
-          progress: 0,
-          attachmentId: null,
-          error: null,
-        },
-      ]);
-      const patchChip = (patch: Partial<UploadChip>) =>
-        setChips((current) =>
-          current.map((chip) =>
-            chip.key === key ? { ...chip, ...patch } : chip,
-          ),
-        );
-      onUpload(file, (fraction) => patchChip({ progress: fraction })).then(
+      addChip(conversationKey, {
+        key,
+        name: file.name === "" ? "file" : file.name,
+        size: file.size,
+        status: "uploading",
+        progress: 0,
+        attachmentId: null,
+        error: null,
+      });
+      // Callbacks target the store, not this component: they must survive the
+      // remount that the bare-`/chat` thread birth triggers mid-upload.
+      onUpload(file, (fraction) => patchChip(key, { progress: fraction })).then(
         (view) =>
-          patchChip({
+          patchChip(key, {
             status: "ready",
             progress: 1,
             attachmentId: view.attachment_id,
           }),
         (cause: unknown) =>
-          patchChip({ status: "error", error: describe(cause) }),
+          patchChip(key, { status: "error", error: describe(cause) }),
       );
     }
   };
@@ -438,10 +457,11 @@ function Composer({
     // follow the same rule: their staged rows are consumed by the accepted send
     // (a replay of a failed one would 400 on `attachment_consumed`), so they
     // survive exactly as long as the text does.
+    const owner = draft.owner;
     void onSubmit(value, ids).then((outcome) => {
       if (outcome === "failed" || outcome === "dropped") return;
       setText("");
-      setChips([]);
+      clearAttachDraft(owner);
       ref.current?.focus();
     });
   };
@@ -514,11 +534,7 @@ function Composer({
                   type="button"
                   aria-label={`remove ${chip.name}`}
                   className="text-stone-400 hover:text-stone-700"
-                  onClick={() =>
-                    setChips((current) =>
-                      current.filter((c) => c.key !== chip.key),
-                    )
-                  }
+                  onClick={() => removeChip(chip.key)}
                 >
                   ×
                 </button>

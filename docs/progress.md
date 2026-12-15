@@ -32,11 +32,24 @@
 
 - **2026-12-14 r3.87**：**T14.8 ✅ —— 前端上传与附件渲染**。`api.ts`：`uploadAttachment`（XHR——进度是 fetch 给不了的；FormData 边界不手写 Content-Type；envelope→`ApiFailure` 与 requestJson 同款）+ `attachmentUrl`；`useChat`：`upload`（bare `/chat` 先建 thread，与 send 同规则）+ `send(content, attachments)`（steer 分支不携带，§7）；Composer：chips 即选即传（uploading %/✓/failed，可移除，**error 阻塞发送**）、拖拽上传、`key=threadId` 重置；`transcript.ts` `PlainItem.attachments`（payload 窄化读取）+ `MessageRow` 缩略图（thread 作用域端点、`alt=名字`）与文件 chip（name·size）。web-check 全链绿（vitest **316**，+9）。见 §2 T14.8 行。
 
+- **2026-12-15 r3.89**：**T14.8 跟进修复 —— bare `/chat/new` 上传后 chips 消失**（用户实测报告：后端建了 thread、附件也传成功，前端不显示；疑点正是 `/chat/new → /chat/<id>` 的地址变化，诊断坐实）。根因是双重的：① T14.8 给 Composer 加的 `key={activeId}` 在"上传使 thread 诞生、activeId 从 null 翻成 T"时触发**重挂载**，component-local 的 chips state 随之蒸发（文本框同罪）；② 在飞 XHR 的 `.then(setState)` 闭包指向已卸载实例，就算 chips 活着进度也无人接收。修复两层：chips 迁到**模块级 draft store**（`lib/attachDraft.ts`，`useSyncExternalStore` 订阅、按 owner=归属 thread 过滤、`adoptAttachDraft` 在 `useChat.upload` 建 thread 时收养在飞 chips——组件死store不死）；路由 `replace` **推迟到首条消息落库**（`chat.messages.length > 0` 才导航——"会话已开始"的诚实谓词，上传建 thread 不再中途换页）。见 §2 跟进节。
+
 - **2026-12-15 r3.88**：**T14.9 ✅ —— M14 收官**。新 `test_api_attachments_e2e.py`：自带 config 树（出厂副本 + `image_models` 翻开）走真 HTTP 全链路——2 图 1 文上传 → 发消息 → 开局请求 2 image parts（base64 与上传字节逐一对账）+ 清单段 3 项各标去向 → 模型按清单路径 `read_file` 字节相符 → completed；**同 run 第二轮**图片随请求持续在场（无状态 API 的题中之义），**第二次 submit** 证明跨 run 历史退回 `<file>` 文本行、无清单无图。文档收尾：architecture §5 `attachment` 生命周期段 + §7 三行端点；`config/README.md` settings 行与"给模型开图片模态"改动清单一行；plan §7 上传响应回改 `thread_id` 第六键（唯一实现偏差）。见 §2 T14.9 行。
 
 - **当前状态（2026-12-15，M14 收官）**：**73 / 92 TODO 完成**。M14 全部落地（T14.1–T14.9 ✅）；手动验收项留用户复跑（真服务传 2 图 1 文 → 转录 → 硬刷新一致）。下一项由用户圈定：按原序 **M11 T11.1**（MCP 配置层），T10.4b（`todo_write`）仍暂缓。跨里程碑欠账不变：② 信任区界线；③ T12.5 `enabled_tool_names`；④ T13.2 压缩账。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.8 跟进：bare `/chat/new` 的 chips 必须活过 thread 诞生与路由迁移
+
+- **症状（用户实测）**：新对话（`/chat/new`）还没发过任何消息时上传附件——后端日志显示 thread 建了、附件 staged 成功，但前端 chips 一闪即无（或根本不显示）；用户点破的方向（地址从 `/chat/new` 变成 `/chat/<id>`）正是根因的一半。
+
+- **诊断**：T14.8 有两个各自成立的决定在 bare-`/chat` 上传这个点上相撞——① `upload` 必须先有 thread 才能传（端点是 thread 作用域的），所以**第一个附件会当场诞生 thread**；② Composer 以 `key={activeId}` 重挂载来防"换会话带走 chips"。于是上传的瞬间 `activeId` 从 `null` 翻成 T ⇒ key 变 ⇒ 重挂载 ⇒ component-local 的 `chips` state 蒸发（用户已敲的文本同罪）；`router.replace` 紧随其后可能再整页重挂载一次。更深一层：即便 state 活着，在飞 XHR 的进度/完成回调闭包指向的是**已卸载实例**的 `setState`——chips 会永远停在 uploading。
+- **修复（两层，各自独立成立）**：
+  - **`lib/attachDraft.ts`：chips 迁出 React state，住模块级 store**。staging 是"会话的事实"不是"组件实例的事实"：`{owner, chips}` 单一不可变快照 + `useSyncExternalStore`；owner = chips 归属的 thread（bare 期为 `null`）；`useChat.upload` 在 `createThread` 之后立刻 `adoptAttachDraft(T)`——在飞上传的回调打的是模块函数，组件换了几茬都打得中。composer 不再挂 `key`（托盘按 owner 过滤天然不串会话），文本框因此也不再被误杀。
+  - **路由 `replace` 推迟到"会话已开始"**：谓词从 `chat.thread !== null` 收紧为 `&& chat.messages.length > 0`。原注释的语义本就是"由**首次发送**创建的 thread 在此落地"——上传建 thread 只是备料，不是会话开始；推迟后 staging 全程 URL 停在 `/chat/new`，没有任何重挂载。发送后行为与改动前逐字节一致（发送路径必然先落消息行）。
+  - **owner 语义顺带钉住一个边角**：adopt 之后 chips 属于 T——用户中途离开再回 `/chat/new` 不再看见它们（也就不可能把 T 的 staged ids 发给新建的 T2 吃 `attachment_wrong_thread`），从侧栏打开 T 则 chips 重现、可正常发送。刷新页面丢托盘（模块态）是可接受的：staged 行由 TTL 收尸，与"草稿不落库"的既有姿态一致。
+- **验证**：`attachDraft.test.ts` **8 例**（owner 过滤/一次性收养/空托盘不认领/异 owner 换托盘/定向 clear/patch 全生命周期含 ghost key 惰性/remove/订阅通知与**快照不可变**——`useSyncExternalStore` 的两个硬要求各有断言）；web-check 全链绿（vitest **324**，基线 316；tsc/eslint/prettier/build 全过）；gen-ts 无漂移（零线改动）；后端零改动。手动复验路径（留用户）：`/chat/new` 先敲文本再拖 2 图 → chips 与文本全程在场 → 发送 → URL 才变 `/chat/<id>` → 转录见缩略图。
 
 ### M14 T14.9：e2e 与文档 —— M14 收官，五片在真 HTTP 上对账
 

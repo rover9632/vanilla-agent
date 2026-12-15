@@ -47,6 +47,7 @@ import {
   steerThread,
   uploadAttachment,
 } from "@/lib/api";
+import { adoptAttachDraft } from "@/lib/attachDraft";
 import { describe } from "@/lib/describe";
 import { emptyChat, foldedRuns, isRunOver, reduce, runs } from "@/lib/reduce";
 import type { ChatUiState, RunUi } from "@/lib/reduce";
@@ -556,6 +557,11 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
         const created = asDetail(await createThread({}));
         setPanel((current) => ({ ...current, thread: created }));
         notifyThreadsChanged();
+        // The chips already staged on bare `/chat` belong to the thread this
+        // upload just birthed — adopt them BEFORE the panel/route flip can
+        // remount the composer, so its tray is never observed as empty
+        // mid-upload (the store and its reasoning live in lib/attachDraft).
+        adoptAttachDraft(created.id);
         id = created.id;
       }
       return await uploadAttachment(id, file, onProgress);
