@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**73 / 92 TODO 完成**（r3.88）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016；下一项由用户圈定——按原序为 M11 T11.1，T10.4b 仍暂缓）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M9）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**74 / 92 TODO 完成**（r3.90）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 进行中**（**T11.1 ✅**；下一项 **T11.2** 待批，T10.4b 仍暂缓）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M10、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -1086,7 +1086,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T11.1 | 依赖 `mcp` SDK；`mcp/config.py`：`config/mcp.yaml` → `MCPPlan`（stdio command+args+env、http url+headers、`requires_approval`、`enabled`、`connect_timeout_s`），secret 仅 `${env:}` | 单测：配置校验、缺 env 报错清晰、路径越界拒绝 | ⬜ |
+| T11.1 | 依赖 `mcp` SDK；`mcp/config.py`：`config/mcp.yaml` → `MCPPlan`（stdio command+args+env、http url+headers、`requires_approval`、`enabled`、`connect_timeout_s`），secret 仅 `${env:}`。**落地**：新 `app/mcp/`（config.py 刻意不 import SDK——T11.2 的 clients.py 才碰协议面）；路径口径住 loader stage 5 的新谓词 `declared_path_problems`（与 plugins/hooks 同一扇门：boot 拒启动、reload 保旧、config-check 报同一批 finding；只审*声称*是路径的 token——`..` 段全拒、`~` 拒（exec 无 shell）、`./` 前缀与 command 里含斜杠的相对值须归一化后落在 `config/` 内；绝对值 = 宿主事实放行（与 `${env:}` 展开值不可区分，且 `*.local.yaml` 本就不经此关）；裸相对 argv 词不动，语义由 plan 携带的 `cwd=repo_root` 钉住）。`build_mcp_plan(MCPConfig, repo_root, config_dir) -> MCPPlan`：per-server 超时两层解析、disabled 留册（status 分得开"关"与"无"）、env/headers 保持 `SecretStr`（repr 安全）、`./` 声称锚成绝对；builder 对手工/插件来源的名册**复读同一谓词**（`MCPPlanError`，收集式）。见 [progress.md](progress.md) §2 | 单测：配置校验、缺 env 报错清晰、路径越界拒绝。**验证**：见 [progress.md](progress.md) §2 T11.1——新 `test_mcp_config.py` 18 例（拒绝面与"不误伤"面各自钉死：`npx -y @scope/pkg`、`0..255`、`${env:}` 绝对路径必须过） | ✅ |
 | T11.2 | `mcp/clients.py`：生命周期（连接、`initialize`、`tools/list`、**结果缓存在内存**、重连退避、健康状态、lifespan 优雅关闭）；失败 server 降级为 disabled 并写 `ConfigIssue`/report | 集成：官方示例 stdio server 连上并列工具；kill 后重连；启动失败不阻塞服务 | ⬜ |
 | T11.3 | `mcp/bridge.py`：`mcp__<server>__<tool>` 注册、schema 透传、结果（text/image/resource）归一化 + 截断/spill、错误→`TOOL_CALL_FAILED`、annotations(`readOnlyHint`/`destructiveHint`) → **默认权限**（不自动放行） | e2e：模型调用 MCP 工具拿到结果；destructive 默认询问 | ⬜ |
 | T11.4 | `mcp/elicitation.py`：server→client elicitation 映射为 interrupt；`sampling` 明确 unsupported（返回清晰错误而非静默） | e2e：elicitation 走前端审批并回填；sampling 请求返回预期错误 | ⬜ |

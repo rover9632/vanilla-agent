@@ -22,9 +22,13 @@ findings. Contract highlights (docs/plan.md §4/§5):
   single-pass: substituted content is never re-scanned for references.
 - **Path containment** (§5): every declared path is repo-root-relative and
   must stay inside the config directory once normalized. Which fields are
-  paths grows with the milestones — today: ``plugins[].path`` and
+  paths grows with the milestones — today: ``plugins[].path``,
   ``hooks[].target`` for ``kind: command`` (python targets are
-  ``module:attr``, not paths; skill/agent trees arrive with T9/T10). The
+  ``module:attr``, not paths; skill/agent trees arrive with T9/T10), and
+  since T11.1 the stdio argv of ``mcp.servers[]`` through
+  :func:`declared_path_problems` (argv words are free text, so only tokens
+  that *claim* to be paths — ``..`` segments, ``./`` prefixes, ``~`` — are
+  judged; see its docstring for the full doctrine). The
   check is lexical: symlink/ownership semantics belong to the trust-boundary
   work (T1.7), file existence to config-check (T1.6).
 - **Per-file fault isolation**: if a file's YAML is broken or an expansion
@@ -71,6 +75,7 @@ from app.config.schema import (
     HookConfig,
     HookKind,
     MCPConfig,
+    MCPTransport,
     PermissionsConfig,
     PluginsConfig,
     Settings,
@@ -536,6 +541,68 @@ def path_within(base: str | Path, normalized: str) -> bool:
     return normalized == b or normalized.startswith(b + "/")
 
 
+def declared_path_problems(
+    token: str,
+    *,
+    repo_root: Path,
+    config_dir: Path,
+    in_command: bool = False,
+) -> str | None:
+    """Judge one stdio argv token against §5's path rule; a reason, or None.
+
+    *in_command* marks ``mcp.servers[].command`` (whose every slash-bearing
+    relative value exec resolves as a path); args tokens are judged only by
+    shape. MCP argv is free text — npm package names, ``0..255`` ranges,
+    regexes — so the gate rejects only tokens that *claim* to be paths:
+
+    - a ``..`` path segment anywhere in the token is refused (this is the
+      literal §5 rule: ``..`` may not escape ``config/``; a bare ``0..255``
+      has no ``..`` *segment* and passes);
+    - a leading ``~`` is refused: stdio servers are exec'd without a shell,
+      so the tilde would reach the child unexpanded;
+    - an explicit relative claim (``./``-prefixed; for *in_command*, any
+      slash-bearing relative value) resolves against the repo root and must
+      stay inside the config directory;
+    - absolute values pass unjudged: at this stage they are
+      indistinguishable from ``${env:VAR}``-expanded deployment facts,
+      which §5 sanctions for paths (and ``*.local.yaml`` overrides, the
+      intended home of host paths, never reach this pass at all);
+    - opaque words — PATH-lookup names, ``@scope/pkg`` args, bare
+      ``config/...`` arg values — pass. A bare relative argv word is not a
+      claimed path; its meaning is pinned at spawn time by the plan's
+      ``cwd`` (the repo root), see :mod:`app.mcp.config`.
+    """
+    value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+    # The segment scan runs over BOTH spellings: an ``--k=../x`` flag hides
+    # its ``..`` inside a glued first segment (``--k=..``) of the raw token.
+    if any(part == ".." for part in token.split("/")) or any(
+        part == ".." for part in value.split("/")
+    ):
+        return (
+            f"argv token {token!r} contains a '..' path segment; "
+            "declared paths must not escape config/ (plan §5)"
+        )
+    if value.startswith("~"):
+        return (
+            f"argv token {token!r} starts with '~': servers are exec'd without "
+            "a shell, so the tilde is never expanded — use a PATH name, a "
+            "config/ path, or ${env:VAR}"
+        )
+    if value.startswith("/"):
+        return None
+    claims_path = value.startswith("./") or (in_command and "/" in value)
+    if not claims_path:
+        return None
+    resolved = resolve_repo_relative(repo_root, value)
+    if not path_within(config_dir, resolved):
+        return (
+            f"path {value!r} resolves to {resolved!r}, outside the config "
+            f"directory {os.path.normpath(str(config_dir))!r} — declared paths "
+            "must stay within config/ (plan §5)"
+        )
+    return None
+
+
 def _path_containment_issues(
     loaded: LoadedConfig,
     *,
@@ -572,6 +639,32 @@ def _path_containment_issues(
                         f"outside the config directory {base!r} (plan §5)",
                     )
                 )
+    if loaded.mcp is not None:
+        for index, server in enumerate(loaded.mcp.servers):
+            if server.transport is not MCPTransport.STDIO:
+                continue  # streamable_http declares no paths (url is judged by schema)
+            judged: list[tuple[str, str, bool]] = []
+            if server.command is not None:
+                judged.append((f"servers[{index}].command", server.command, True))
+            judged += [
+                (f"servers[{index}].args[{arg_index}]", token, False)
+                for arg_index, token in enumerate(server.args)
+            ]
+            for path, token, in_command in judged:
+                problem = declared_path_problems(
+                    token,
+                    repo_root=repo_root,
+                    config_dir=config_dir,
+                    in_command=in_command,
+                )
+                if problem is not None:
+                    issues.append(
+                        ConfigIssue.error(
+                            source_of["mcp.yaml"],
+                            path,
+                            f"MCP server {server.name!r}: {problem}",
+                        )
+                    )
     return issues
 
 
