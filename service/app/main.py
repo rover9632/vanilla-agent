@@ -99,6 +99,7 @@ from app.hitl.interrupts import InterruptService
 from app.hitl.permission import PermissionApprovals
 from app.hitl.plans import PlanModes
 from app.hitl.questions import QuestionAsks
+from app.mcp.clients import MCPClients
 from app.permissions.grants import SessionGrantStore
 from app.permissions.thread_modes import ThreadModeStore
 from app.sandbox.base import sandbox_limits
@@ -209,6 +210,13 @@ class Runtime:
     #: the assembler because T12.x's hooks and T13.x's export paths need the same one
     #: instance (one process, one content-addressed store — ADR-014's reasoning).
     artifacts: ArtifactStore
+    #: The MCP connection manager (T11.2): one per process because its owner
+    #: tasks ARE the process's MCP connections (ADR-014). Built in
+    #: :func:`build_runtime`; the plan derives from the live snapshot at
+    #: ``start`` and on each accepted reload. T11.3's bridge
+    #: reads ``tools``/``client``; T11.5's status route reads ``status``/
+    #: ``findings`` — no other handle on it exists, which is the point.
+    mcp: MCPClients
     #: The container substrate for the sandbox-backed tools (T6.8), or ``None`` when
     #: this deployment has none: ``SANDBOX_MODE=off``, or ``auto`` with a runtime that
     #: failed its probe. Typed as ``object`` because :mod:`app.tools` may not import
@@ -407,6 +415,13 @@ async def build_runtime(
     registries = ToolRegistries()
     sandbox, sandbox_probe = await _build_sandbox(env, store)
 
+    # 5b'. The MCP manager is built here but touches nothing yet: constructing
+    #    it spawns no tasks (those need the running loop, so the lifespan calls
+    #    ``start``). The reload hook goes on NOW — ``add_after_reload`` says
+    #    "before install", and install happens in the lifespan.
+    mcp = MCPClients(store, repo_root=env.repo_root, config_dir=env.config_dir)
+    reloader.add_after_reload(mcp.reconcile, name="mcp")
+
     # 5c. The reload hook that keeps the sandbox honest (docs/sandbox.md §5): limits
     # are read per generation elsewhere, so a ``SIGHUP`` that changes
     # ``max_live_containers``/``idle_ttl_s``/``network_mode`` has to reach this object
@@ -453,6 +468,7 @@ async def build_runtime(
         events=events,
         clients=clients,
         assembler=assembler,
+        mcp=mcp,
         grants=grants,
         thread_modes=thread_modes,
         interrupts=interrupts,
@@ -735,6 +751,12 @@ def _lifespan(
         if swept != SweepReport():
             log.info("attachments swept at boot: %s", swept)
         attachments_hk.start_housekeeping()
+        # T11.2: MCP connects AFTER the local-state sweepers and before
+        # serving: ``start`` bounds each server's first attempt by its own
+        # connect timeout (parallel, non-raising), so a dead roster delays
+        # boot by at most one timeout and never fails it (§12's
+        # "failed servers degrade to disabled").
+        await runtime.mcp.start()
         try:
             runtime.reloader.install()
         except (RuntimeError, ValueError, NotImplementedError) as exc:
@@ -753,6 +775,11 @@ def _lifespan(
             await attachments_hk.stop_housekeeping()
             runtime.reloader.uninstall()
             await runtime.reloader.drain()
+            # Drained first: a reload still in flight would otherwise fire
+            # ``reconcile`` against an entry dictionary we are emptying.
+            # Graceful by design — the SDK closes each stdio child's process
+            # tree on exit, so no MCP server outlives the service.
+            await runtime.mcp.stop()
             # Order: settle per-run cleanup (a recorder's last flush must beat the
             # DB close), then end live streams, then release every model client.
             # T13.5's policy will insert `runner.drain()` ahead of all three; until

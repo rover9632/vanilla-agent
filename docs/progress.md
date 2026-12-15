@@ -16,9 +16,33 @@
 
 - **2026-12-15 r3.90**：**M11 开启（文档搬家 + T11.1 ✅）**。按维护规则 3，M14 的 §1 索引行（r3.79–r3.89 + 当时"当前状态"）与 §2 各节（T14.8 跟进 → T14.1）整体移入 `docs/progress-history.md`（该文件标题/§1 范围随之改到 M0–M10、M14 / r1–r3.89）；本文件自此只装 M11。**T11.1 落地**：新 `app/mcp/`（`config.py` 刻意不 import SDK，T11.2 才碰协议面）；路径口径住 `app/config/loader.py` stage 5 的新谓词 `declared_path_problems`（MCP stdio argv 与 plugins/hooks 同一扇门：`..` 段、`~`、声称逃出 `config/` 的相对路径拒绝；绝对值=宿主事实放行；裸相对词由 plan 携带的 `cwd=repo_root` 钉住语义）；`build_mcp_plan -> MCPPlan` 产 launch shape（超时两层解析、disabled 留册、secret 保持 `SecretStr`、非 loader 来源经 `MCPPlanError` 复读）。见 §2 T11.1 行。
 
-- **当前状态（2026-12-15，M11 进行中）**：**74 / 92 TODO 完成**，下一项 **T11.2**（`mcp/clients.py` 生命周期，待批）。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M10 的 T10.4b（`todo_write`）经用户明示暂缓。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉"出厂图片门关闭"姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 T11.1 改动的 HEAD 上复现，第三例同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
+- **2026-12-15 r3.91**：**T11.2 ✅ —— MCP 连接生命周期**。新 `app/mcp/clients.py`：`MCPClients`（每 connectable server 一个 owner task：connect→`tools/list`→心跳 park→失败退避重连；握手/请求超时走 SDK session 读超时 + `mode="legacy"`——从外部 cancel `Client.__aenter__` 打断 anyio 自清理并孤儿化子进程，实测坐实）；stop 为协作式事件（`__aexit__` 必须与 `__aenter__` 同任务，shield 换任务被 anyio 拒绝）；`status()` 结构上不含 argv/env/header（§7 脱敏是构造保证）、`findings()` 以 warning 级 `ConfigIssue` 报降级；reload 经 `reconcile` after-hook 按 plan 值相等 diff（未变连接的会话活着）；lifespan 接线在 `main.py`（start 于 serve 前、stop 于 reloader drain 后）。测试 fixture：`tests/fixtures/mcp/stdio_server.py`（SDK 自家 `MCPServer`，§14 既定测试面，不进产品面）。见 §2 T11.2 行。
+
+- **当前状态（2026-12-15，M11 进行中）**：**75 / 92 TODO 完成**，下一项 **T11.3**（`mcp/bridge.py` 工具注册与权限映射，待批）。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M10 的 T10.4b（`todo_write`）经用户明示暂缓。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉"出厂图片门关闭"姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 T11.1 改动的 HEAD 上复现，第三例同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
 
 ## 2. 已完成 TODO 的实现与验证记录（M11）
+
+### M11 T11.2：MCP 连接生命周期 —— owner task、内存目录、协作式停机
+
+- **任务要求**：§9 T11.2 行——`mcp/clients.py`：生命周期（连接、`initialize`、`tools/list`、结果缓存在内存、重连退避、健康状态、lifespan 优雅关闭）；失败 server 降级为 disabled 并写 `ConfigIssue`/report。验收：官方示例 stdio server 连上并列工具；kill 后重连；启动失败不阻塞服务。
+
+- **实现口径**：
+  - **SDK 2.3 的高层 `Client` 是生命周期宿主，我们只加三样**：每请求读超时（=条目的 `connect_timeout_s`）、心跳 park（legacy ping）、指数退避（`backoff_base_s` 翻倍至 `backoff_cap_s`，成功即复位）。owner task 一次 attempt = connect→`tools/list`→park→关闭；transport 死亡（ping 失败/EOF）与普通异常走同一条 except 墙，降级为 `DEGRADED` 并继续后台重试。
+  - **两条从挂死测试里买来的硬规则**（都写成了代码注释，防止下一次再买一遍）：① 不能用 `asyncio.timeout` 从外面 cancel SDK 的 `__aenter__`——anyio 的清理会被半途掐断，留下孤儿 stdio 子进程；超时预算必须走 session 的 `read_timeout_seconds`，让 `initialize` 从 SDK 自己的异常路径超时（`MCPError: Request 'initialize' timed out`），退出栈完整展开、子进程被 terminate+reap。② `__aexit__` 必须与 `__aenter__` **同任务**——shield 到别的 task 会让 anyio 抛 "exit cancel scope in a different task"，所以停机是协作式：owner loop 盯 `stop` 事件自然走出 finally，`stop()` 只对超过 `close_grace_s` 的钉子户 cancel（并留日志）。
+  - **`mode="legacy"` 是决定**：ADR-007/M11 的协议面就是经典生命周期（initialize/tools·list/tools·call/elicitation），`auto` 协商会在握手前插一段不吃我们超时预算的 discover 探测；经典服务器照常应答 legacy 握手。SDK 对 ping 的 deprecation 警告（2026-07-28 起移除）在模块级窄过滤，留 TODO：升级 SDK 时换活锁探针。
+  - **目录只在内存**（ADR-007 删了 `mcp_server`/`mcp_tool` 表的兑现处）：`tools(name)` 给 T11.3 的注册、`client(name)` 给调用通道；重启即重连重取，无持久化。
+  - **脱敏是构造保证不是过滤**：`MCPServerStatus` 只有 name/health/count/attempts/connected_at 和一段**净化过的**单行错误（`_sanitize_error`：拆 ExceptionGroup 到叶、含 `://` 的整段替换为 "endpoint details omitted"、300 字符封顶）；command/args/env/header **没有字段可放**。`findings()` 把降级与 plan 拒绝写成 warning 级 `ConfigIssue`（source 走 `snapshot.source_for("mcp.yaml")`，path 指名册行）——§12 "失败降级 + report 留痕"的运行时半边。
+  - **reload 合同**：`reconcile` 是 `SighupReloader` 的 after-hook（build_runtime 里注册，先于 install，同 sandbox 线的规矩）；按 `MCPServerPlan` 值相等 diff——未变条目会话原样活着（改了 `settings.yaml` 的 SIGHUP 不该掐断所有 MCP 连接，invariant #6 在连接层的形状），变更条目**先停旧再起新**（同名 stdio 不许并跑），删除/关闸即停，被拒的 reload 与被拒的 plan 都保留现状。
+  - **lifespan 接线**：`start()` 在 serve 前（每条目首试有界 settle，预算 = connect_timeout + 拆伙余量，坏 roster 最坏拖慢启动一个超时，绝不让启动失败）；`stop()` 排在 reloader `drain()` 之后（在飞的 reload 不会再 fire reconcile 与拆伙赛跑）、`assembler.settle()` 之前。
+  - **fixture 是 SDK 自家的 `MCPServer`**（§14 测试面行）：`stdio_server.py` 注册 `echo`/`wipe`（带 readOnly/destructive annotations，T11.3 复用），env 通道收 PID 文件路径（SDK 用最小默认环境起子进程，plan env 是唯一进得去的路，顺带把这条语义钉成了活测试）。
+
+- **验证**：新 `test_mcp_clients.py` **10 例**——三条验收口径全部走**真 SDK + 真子进程**：fixture 连上并列出 2 工具、stop 后子进程被回收（`kill(pid,0)` 轮询，测试里刻意不碰 `waitpid`——子进程归属 loop 的 child watcher）；SIGKILL 子进程后 ≤20s 内出现新 pid 且目录重取（`attempts>=1` 留痕）；`sleep` 假 server 握手超时后 `start()` 有界返回、该条目 DEGRADED、健康兄弟照常 CONNECTED。fake transport 钉时序契约：enter 失败不 exit（配对规则）、ping 死 ⇒ 关旧起新且 attempts+1、退避在成功后复位、plan 拒绝 ⇒ findings 不抛、reconcile 的 keep/replace/add/drop/enable 五形、`ok=False` 与 pre-start 报告不动作、错误文本不含 fixture 的 URL 与 header 值。全仓 hermetic `make test`：除 §1 记在账上的三例预存在失败外全绿；`make lint`（ruff check/format、pyright **0 error**）绿；`make config-check` 0 error；`make gen-ts-check` **无漂移 550 行**（本片零线改动——`/mcp/status` 是 T11.5 的活）。
+
+- **交下去的账**：
+  - **T11.3**：桥接读 `manager.tools(name)` 注册 `mcp__<server>__<tool>`、调用走 `manager.client(name)`（`raise_exceptions=False` 默认 ⇒ 工具级失败以 `CallToolResult.is_error` 返回而非异常，dispatcher 的 TOOL_CALL_FAILED 映射在那里做）；条目 DEGRADED 时 `client(name)` 返回 None——"server 暂时缺席"要渲染成诚实的工具错误，不是静默。annotations→默认权限读 fixture 的 `echo`/`wipe` 两把真标签。
+  - **T11.4**：`elicitation_callback` 在 `_sdk_client` 的 Client 构造点注入（现在是默认 None——server 侧 elicitation 会以错误收场，本片口径如此）。
+  - **T11.5**：status 端点 = `manager.status()` + `manager.findings()` 的 JSON 化（脱敏已由形状保证，端点只需不复述 command）；`report` 审计面要不要并 mcp 段届时一并定。
+  - **升级 SDK 时**：ping 探针与 `mode="legacy"` 是一对耦合决定（TODO 注已在），动前先读 `_probe.negotiate_auto` 的新语义。
 
 ### M11 T11.1：MCP 配置层 —— `MCPPlan` 是交付形状，路径口径住在 loader
 
