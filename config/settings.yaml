@@ -14,7 +14,7 @@ provider:
   # `null`=请求里根本不出现该参数（有的模型只要 temperature 出现就 400）。
   # 缺省 temperature/top_p = 1.0，max_tokens = null。归并规则见 agent/context.py。
   # temperature: 0.7
-  max_tokens: 10240
+  max_tokens: 50000
   timeout_s: 600
   retries: 2
   # thread.model 必须落在这个集合里（§6）；缺省=只允许上面的默认模型。
@@ -23,11 +23,11 @@ provider:
   # 空名单 = 谁都不发图（附件降级为"文件名 + /work 路径"文本行）。
   # 深审这条而非默认全开：非视觉端点对 image parts 直接 400，拿真请求去
   # 探测既烧钱又把配置问题变成运行时故障。接视觉模型时在这里点名 + reload。
-  image_models: []
+  image_models: [deepseek-flash]
 
 limits:
   # —— per-run（§8.10）——
-  max_turns: 30
+  max_turns: 50
   wall_clock_s: 1800
   # —— per-user：注册时落库为默认配额，之后只能运维 CLI 改（§6 users 表）——
   max_concurrent_runs: 1
