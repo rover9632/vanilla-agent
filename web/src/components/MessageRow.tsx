@@ -1,6 +1,8 @@
 import { Markdown } from "@/components/Markdown";
+import { attachmentUrl } from "@/lib/api";
 import type {
   PlainItem,
+  RenderedAttachment,
   RenderedTool,
   RenderedTurn,
   SubState,
@@ -64,15 +66,93 @@ function plural(count: number, noun: string): string {
   return count === 1 ? `1 ${noun}` : `${count} ${noun}s`;
 }
 
-export function MessageRow({ item }: { item: TranscriptItem }) {
+export function MessageRow({
+  item,
+  threadId = null,
+}: {
+  item: TranscriptItem;
+  /** Needed only for a user row's attachment thumbnails (the bytes endpoint is
+   *  thread-scoped). `null` renders attachments as name chips — degraded, never
+   *  broken. */
+  threadId?: string | null;
+}) {
   return item.kind === "plain" ? (
-    <PlainRow item={item} />
+    <PlainRow item={item} threadId={threadId} />
   ) : (
     <TurnCard item={item} />
   );
 }
 
-function PlainRow({ item }: { item: PlainItem }) {
+/** "18 KB" / "2.4 MB": one decimal below 10 MB, none above — chip space is
+ *  scarce and nobody picks a file by its third significant digit. */
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  const mb = bytes / (1024 * 1024);
+  return mb < 10 ? `${mb.toFixed(1)} MB` : `${Math.round(mb)} MB`;
+}
+
+function AttachmentChips({
+  attachments,
+  threadId,
+}: {
+  attachments: RenderedAttachment[];
+  threadId: string | null;
+}) {
+  if (attachments.length === 0) return null;
+  return (
+    <div className="mb-1.5 flex flex-wrap justify-end gap-1.5">
+      {attachments.map((attachment, index) => {
+        const label =
+          attachment.size === null
+            ? attachment.name
+            : `${attachment.name} · ${formatSize(attachment.size)}`;
+        if (
+          attachment.isImage &&
+          attachment.attachmentId !== null &&
+          threadId !== null
+        ) {
+          return (
+            <a
+              key={`${attachment.attachmentId ?? "att"}-${index}`}
+              href={attachmentUrl(threadId, attachment.attachmentId)}
+              className="block overflow-hidden rounded-md border border-stone-300/60"
+              title={label}
+            >
+              {/* The endpoint is cookie-authed and same-origin, so an <img>
+                  needs no token; it 404s honestly if the workspace file is
+                  gone (ADR-016's mutability), and alt text carries the name. */}
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={attachmentUrl(threadId, attachment.attachmentId)}
+                alt={attachment.name}
+                loading="lazy"
+                className="max-h-40 max-w-full object-contain"
+              />
+            </a>
+          );
+        }
+        return (
+          <span
+            key={`${attachment.attachmentId ?? "att"}-${index}`}
+            className="rounded-md border border-stone-300/60 bg-white/70 px-2 py-1 text-[11px] text-stone-600"
+            title={attachment.mediaType ?? undefined}
+          >
+            📎 {label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function PlainRow({
+  item,
+  threadId,
+}: {
+  item: PlainItem;
+  threadId: string | null;
+}) {
   // The sidebar owns "who am I talking to / what thread", so a user row carries no "you"
   // label — the alignment says it. A system row keeps its label: it is not the reader's own
   // words, and nothing about its position claims otherwise.
@@ -83,6 +163,7 @@ function PlainRow({ item }: { item: PlainItem }) {
       // cannot push the sentence off the edge.
       <div className="flex justify-end">
         <div className="flex max-w-[66%] flex-col items-end gap-1">
+          <AttachmentChips attachments={item.attachments} threadId={threadId} />
           <article className="rounded-lg bg-stone-200/70 px-4 py-2.5">
             <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
               {item.text}

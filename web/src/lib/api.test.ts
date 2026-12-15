@@ -12,6 +12,7 @@ import {
   API_PREFIX,
   ApiFailure,
   CSRF_HEADER_NAME,
+  attachmentUrl,
   cancelRun,
   csrfTokenFromCookie,
   getMe,
@@ -24,6 +25,7 @@ import {
   resolveInterrupt,
   steerThread,
   newClientMsgId,
+  uploadAttachment,
   withQuery,
 } from "@/lib/api";
 import { fakeFetch, fakeHtmlResponse, fakeJsonResponse } from "@/lib/testing";
@@ -434,6 +436,137 @@ describe("the /interrupts pair (T8.5)", () => {
     expect(JSON.parse(String(inits[0]?.body))).toEqual({
       response: { decision: "allow" },
       scope: "session",
+    });
+  });
+});
+
+// —— attachments (T14.8) ————————————————————————————————————————————————————————
+
+describe("attachment transport (T14.3/T14.8)", () => {
+  it("attachmentUrl is thread-scoped and percent-encoded", () => {
+    expect(attachmentUrl("t 1", "a/1")).toBe(
+      "/api/v1/threads/t%201/attachments/a%2F1",
+    );
+  });
+
+  /** The minimal XHR surface `uploadAttachment` uses: open/setRequestHeader/
+   *  send + the three callbacks, with `respond`/`fail` as the test's control
+   *  panel (progress events fired by hand). */
+  class FakeXHR {
+    static last: FakeXHR | null = null;
+    method = "";
+    url = "";
+    headers: Record<string, string> = {};
+    withCredentials = false;
+    status = 0;
+    responseText = "";
+    body: FormData | null = null;
+    upload: {
+      onprogress:
+        | ((event: {
+            lengthComputable: boolean;
+            loaded: number;
+            total: number;
+          }) => void)
+        | null;
+    } = { onprogress: null };
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor() {
+      FakeXHR.last = this;
+    }
+    open(method: string, url: string): void {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(key: string, value: string): void {
+      this.headers[key] = value;
+    }
+    getResponseHeader(): string | null {
+      return null;
+    }
+    send(body: FormData): void {
+      this.body = body;
+    }
+    respond(status: number, body: string): void {
+      this.status = status;
+      this.responseText = body;
+      this.onload?.();
+    }
+    fail(): void {
+      this.onerror?.();
+    }
+  }
+
+  const VIEW = JSON.stringify({
+    attachment_id: "a-1",
+    thread_id: "t-1",
+    display_name: "pic.png",
+    media_type: "image/png",
+    size: 6,
+    workdir_path: "attachments/t-1/a-1/pic.png",
+  });
+
+  it("posts multipart to the thread endpoint and reports progress", async () => {
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    const progress: number[] = [];
+    const promise = uploadAttachment(
+      "t-1",
+      new File(["pixels"], "pic.png", { type: "image/png" }),
+      (fraction) => progress.push(fraction),
+    );
+    const xhr = FakeXHR.last;
+    expect(xhr).not.toBeNull();
+    expect(xhr!.method).toBe("POST");
+    expect(xhr!.url).toBe("/api/v1/threads/t-1/attachments");
+    // FormData carries the file under the endpoint's field name, and no
+    // hand-written Content-Type was set (the boundary belongs to FormData).
+    const file = xhr!.body?.get("file");
+    expect(file).toBeInstanceOf(File);
+    expect((file as File).name).toBe("pic.png");
+    expect(xhr!.headers["Content-Type"]).toBeUndefined();
+
+    xhr!.upload.onprogress?.({ lengthComputable: true, loaded: 3, total: 6 });
+    xhr!.upload.onprogress?.({ lengthComputable: true, loaded: 6, total: 6 });
+    expect(progress).toEqual([0.5, 1]);
+
+    xhr!.respond(201, VIEW);
+    await expect(promise).resolves.toMatchObject({ attachment_id: "a-1" });
+  });
+
+  it("turns the 413 envelope into a typed ApiFailure", async () => {
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    const promise = uploadAttachment("t-1", new File(["x"], "f.bin"));
+    FakeXHR.last!.respond(
+      413,
+      JSON.stringify({
+        error: {
+          code: "payload_too_large",
+          message: "attachment exceeds the upload size limit",
+          request_id: "rid-1",
+          details: { max_bytes: 8, given_bytes: 9 },
+        },
+      }),
+    );
+    const failure = await promise.then(
+      () => null,
+      (cause: unknown) => cause as ApiFailure,
+    );
+    expect(failure).toBeInstanceOf(ApiFailure);
+    expect(failure!.status).toBe(413);
+    expect(failure!.code).toBe("payload_too_large");
+    expect(failure!.details["max_bytes"]).toBe(8);
+    expect(failure!.fromEnvelope).toBe(true);
+  });
+
+  it("reports an unreachable service as network_error", async () => {
+    vi.stubGlobal("XMLHttpRequest", FakeXHR);
+    const promise = uploadAttachment("t-1", new File(["x"], "f.bin"));
+    FakeXHR.last!.fail();
+    await expect(promise).rejects.toMatchObject({
+      code: "network_error",
+      status: 0,
     });
   });
 });

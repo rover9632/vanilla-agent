@@ -1104,3 +1104,85 @@ describe("subagent rows nest inside the task card (T10.4a)", () => {
     expect(task.result).toContain("some other answer");
   });
 });
+
+// —— attachments on user rows (T14.8) —————————————————————————————————————————
+
+describe("attachment parts (T14.8)", () => {
+  function userRow(parts: ReturnType<typeof makePart>[]): MessageView {
+    return makeMessage({ role: "user", parts });
+  }
+
+  it("collects image and file parts in part order", () => {
+    const items = buildTranscript(
+      [
+        userRow([
+          makePart("text", { text: "compare" }),
+          makePart("image", {
+            attachment_id: "a-2",
+            name: "b.png",
+            media_type: "image/png",
+            size: 20,
+            workdir_path: "attachments/t/a-2/b.png",
+          }),
+          makePart("file", {
+            attachment_id: "a-1",
+            name: "notes.md",
+            media_type: "text/markdown",
+            size: 7,
+            workdir_path: "attachments/t/a-1/notes.md",
+          }),
+        ]),
+      ],
+      [],
+    );
+    expect(items).toHaveLength(1);
+    const plain = items[0];
+    expect(plain.kind).toBe("plain");
+    if (plain.kind !== "plain") return;
+    expect(plain.text).toBe("compare");
+    expect(plain.attachments.map((a) => a.attachmentId)).toEqual([
+      "a-2",
+      "a-1",
+    ]);
+    expect(plain.attachments[0]).toEqual({
+      attachmentId: "a-2",
+      name: "b.png",
+      mediaType: "image/png",
+      size: 20,
+      isImage: true,
+    });
+    expect(plain.attachments[1].isImage).toBe(false);
+  });
+
+  it("narrows a legacy or malformed payload instead of throwing", () => {
+    const items = buildTranscript(
+      [
+        userRow([
+          makePart("text", { text: "x" }),
+          // no attachment_id, wrong-typed name/size: a row from a future or
+          // broken build renders as a leaner chip, never as `undefined`
+          makePart("image", { name: 42, size: "lots" }),
+        ]),
+      ],
+      [],
+    );
+    const plain = items[0];
+    if (plain.kind !== "plain") throw new Error("expected a plain item");
+    expect(plain.attachments).toEqual([
+      {
+        attachmentId: null,
+        name: "attachment",
+        mediaType: null,
+        size: null,
+        isImage: true,
+      },
+    ]);
+  });
+
+  it("keeps an attachment-free row on an empty list", () => {
+    const items = buildTranscript([makeTextMessage("user", "hello")], []);
+    const plain = items[0];
+    if (plain.kind !== "plain") throw new Error("expected a plain item");
+    expect(plain.attachments).toEqual([]);
+  });
+});

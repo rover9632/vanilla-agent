@@ -131,11 +131,31 @@ export interface RenderedTurn {
   note: string | null;
 }
 
+/** One attachment of a user row (T14.8). The payload keys are §6's
+ *  `{attachment_id, name, media_type, size, workdir_path}`; like every read
+ *  here the fields are narrowed, not asserted — a row from an older build
+ *  renders as a nameless chip rather than throwing. `isImage` follows the
+ *  *stored* media_type (the server's sniffed label, T14.3), not the part
+ *  type alone: an image part whose bytes failed to read still says image,
+ *  and the thumbnail endpoint 404s honestly. */
+export interface RenderedAttachment {
+  attachmentId: string | null;
+  name: string;
+  mediaType: string | null;
+  size: number | null;
+  isImage: boolean;
+}
+
 export interface PlainItem {
   kind: "plain";
   key: string;
   role: "user" | "system";
   text: string;
+  /** Attachments of this row, in part order (the user's stated order — the
+   *  same list the model's manifest names). Empty for system rows and for
+   *  live bubbles: a bubble's row is refetched the moment it lands (§7's
+   *  "history is rows"), so the persisted read is the only author. */
+  attachments: RenderedAttachment[];
   streaming: boolean;
   note: string | null;
   /** The run this note was steered into, and the row's own run id when the row is a
@@ -213,11 +233,13 @@ function readParts(parts: MessagePartView[]): {
   text: string;
   tools: RenderedTool[];
   results: PendingResult[];
+  attachments: RenderedAttachment[];
 } {
   const text: string[] = [];
   const thinking: string[] = [];
   const tools: RenderedTool[] = [];
   const results: PendingResult[] = [];
+  const attachments: RenderedAttachment[] = [];
 
   for (const part of parts) {
     const payload = part.payload;
@@ -257,9 +279,26 @@ function readParts(parts: MessagePartView[]): {
         });
         continue;
       }
+      case "image":
+      case "file": {
+        // T14.8: the M14 rows this branch once deferred. The payload is §6's
+        // attachment reference; every field is narrowed because a row written
+        // by a future build must render as a leaner chip, not as `undefined`.
+        const size = payload["size"];
+        const mediaType = stringField(payload, "media_type");
+        attachments.push({
+          attachmentId: stringField(payload, "attachment_id"),
+          name: stringField(payload, "name") ?? "attachment",
+          mediaType,
+          size: typeof size === "number" && Number.isFinite(size) ? size : null,
+          isImage:
+            part.type === "image" || (mediaType ?? "").startsWith("image/"),
+        });
+        continue;
+      }
       default:
-        // image / file: attachments are rejected before M6 (§7's 422), so a row carrying
-        // one is from a future milestone. Ignoring it beats rendering `undefined`.
+        // An unknown part type is a row from a newer build: ignoring it beats
+        // rendering `undefined` (the rule this switch has always had).
         continue;
     }
   }
@@ -268,6 +307,7 @@ function readParts(parts: MessagePartView[]): {
     text: text.join(""),
     tools,
     results,
+    attachments,
   };
 }
 
@@ -296,6 +336,7 @@ function entryFromHistory(message: MessageView): RawEntry | null {
         key: message.id,
         role: message.role,
         text: parsed.text,
+        attachments: parsed.attachments,
         streaming: false,
         note: null,
         steerOfRun: steerOf(message) ? message.run_id : null,

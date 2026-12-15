@@ -30,9 +30,32 @@
 
 - **2026-12-14 r3.86**：**T14.7 ✅ —— render_history 图片规则与清点段**。决定与渲染分居两层：`ImageDecision`（XOR：part/reason 恰一）词汇与清单模板住 context.py，装配层 `_opening_image_decisions` 独占事实判断（能力门×出生快照、`(created_at,id)` 选取前 N、字节读取 + 超限复检、缺文件降级 `read_failed` 绝不 fail run）。`render_history` 增 `image_decisions`（按 message id 键控）：**无 decisions 的行一律 T4.1 文本形**——历史/steer/resume 不重挂图片自此是构造事实。`_attr` 补 `<` 转义（三处属性共享的防逃逸收口）。见 §2 T14.7 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**71 / 92 TODO 完成**，下一项 **T14.8**（前端上传与转录渲染）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-14 r3.87**：**T14.8 ✅ —— 前端上传与附件渲染**。`api.ts`：`uploadAttachment`（XHR——进度是 fetch 给不了的；FormData 边界不手写 Content-Type；envelope→`ApiFailure` 与 requestJson 同款）+ `attachmentUrl`；`useChat`：`upload`（bare `/chat` 先建 thread，与 send 同规则）+ `send(content, attachments)`（steer 分支不携带，§7）；Composer：chips 即选即传（uploading %/✓/failed，可移除，**error 阻塞发送**）、拖拽上传、`key=threadId` 重置；`transcript.ts` `PlainItem.attachments`（payload 窄化读取）+ `MessageRow` 缩略图（thread 作用域端点、`alt=名字`）与文件 chip（name·size）。web-check 全链绿（vitest **316**，+9）。见 §2 T14.8 行。
+
+- **当前状态（2026-12-14，M14 进行中）**：**72 / 92 TODO 完成**，下一项 **T14.9**（e2e 与文档收尾）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.8：前端上传与附件渲染 —— 传输选 XHR，chip 讲真话
+
+- **任务要求**：§9 T14.8 行——Composer 附件入口（选择 + 拖拽、即选即传、chip 三态可移除、发送携带 ids 成功清空、上传中不许发空正文）；`transcript.ts`/`MessageRow.tsx` 把"忽略 image/file"换成真渲染（缩略图走 GET 端点带 cookie、文件卡 name/size）；gen-ts 再生成 + `tsc --noEmit` + vitest。验收：单测 + 手动（传 2 图 1 文 → 发送 → 转录渲染、刷新一致）。
+
+- **实现口径**：
+  - **上传用 XHR 不用 fetch**：多兆文件在慢线上唯一诚实的进度反馈来自 `upload.onprogress`，`fetch` 没有上传进度事件。其余全部镜像 `requestJson`：CSRF 头（非安全方法）、same-origin credentials、§7 envelope 解析成同一个 `ApiFailure`——UI 的失败分支不该为这一个端点重写一套。`Content-Type` 绝不手写（boundary 归 FormData）。测试注入面 = `vi.stubGlobal("XMLHttpRequest", FakeXHR)`，进度事件手触发（`fetchImpl` 那类既有接缝在 XHR 上的对应物）。
+  - **error chip 阻塞发送**：计划只说"chip 可移除"，落地收紧——失败的附件**必须**被移除或重挑才能发。静默丢掉 error chip 发出去的是用户没写的那条稿子（挑了 3 个文件、发出去 2 个），这正是本里程碑反复拒绝的"礼貌谎言"。hint 行同步说清该做什么（remove × or pick again）。
+  - **steer 永不携带附件**（§7）：running 时整个附件入口隐藏（📎 不渲染），`say` 的 steer 分支与 `no_active_run` 回落都把 attachments 定为空——回落那条尤其要说：run 恰好在点"note"后结束，这条消息变成新回合，但用户当时并没有为它挑附件；留在 staged 的自有 TTL 收尸（T14.4），不需要这里的任何补偿。
+  - **上传先建 thread**（bare `/chat`）：附件必须属于一个 thread（路径与行都是），与 `send` 的首条消息建会话同一规则；不做"本地缓冲等 thread"——那会让进度条撒谎。
+  - **`key={activeId}` 重置 Composer**：chips 是 thread 作用域的 staged 行，换会话不重置会把 `attachment_wrong_thread` 的 400 留给用户自己去撞。
+  - **转录读法延续既有纪律**：payload 一律窄化不 assert（`attachment_id` 可能是 `null`——渲染成名字 chip 不渲染链接；`size` 非数字 → `?` 省略），`isImage` 以**存储的 media_type 前缀**为主、part type 为辅——缩略图端点对没了的文件诚实 404，`alt` 保底。图片 `<img>` 不加 token：同域 cookie 即凭证，GET 非安全方法外无 CSRF 面。
+  - **线协议零改动**：`AttachmentView`/`AttachmentRef` 早在 T14.3/T14.5 进册，本片 gen-ts 无漂移（550 行）；UI 的事实源是 **parts**，不是模型可见的清单文本（清单只进模型——两个读者，两个视图，T5.3 分工的延续）。
+  - **刷新一致性**：不做乐观气泡——发送成功即 `refreshMessages`（既有），chips 的落点是行，转录从行渲染 ⇒ live 与刷新同源的证明就是既有"history is rows"纪律，本片无需新机制。
+
+- **验证**：web-check 全链绿——eslint、`tsc --noEmit`、prettier、`next build`；vitest **316 passed**（基线 307，+9：`api.test.ts` 4——URL 形状/编码、FakeXHR 全生命周期（multipart 字段、无手写 Content-Type、进度 0.5→1、201 解析）、413 envelope→typed failure、网络失败→`network_error`；`transcript.test.ts` 3——part 序收集、恶意/旧 payload 窄化成瘦 chip、无附件行空表；`messagerow.test.tsx` 2——缩略图 URL+alt+文件 chip、无 threadId 退化为 name chips 且 `formatSize` 两档）。后端零改动（`make lint`/config-check/gen-ts 复跑全绿）。**留用户复跑（手动验收）**：真服务起 web → 传 2 图 1 文 → 发送 → 转录渲染缩略图与 chips → 硬刷新比对一致（形状各有钉死用例，端到端手感需要一次真人过）。
+
+- **交下去的账**：
+  - **T14.9**：e2e 断言"请求含 2 image parts"直接走 `provider.current.seen` 的 `ModelRequest.messages[-1].image_parts`（T14.6 备好）；出厂 `image_models=[]`，视觉路径的 e2e 要自带 config 树（T9.3/T10.3 先例）。
+  - **上传取消**：chip 的 × 现在只丢 UI 状态，不 abort 进行中的 XHR（staged 行由 TTL 收尸，无正确性问题，只有流量浪费）；若要做真 abort，`FakeXHR` 面要先加 `abort()` 且端点侧无半途清理——留给有需求时。
+  - **附件数上限的前端镜像**：`max_per_message` 只有服务端拒绝（400 具名），chip 行不做本地预拦——一次拒绝的往返比两份要同步的配置便宜；若将来 settings 面加了更多附件策略再回头看这条。
 
 ### M14 T14.7：render_history 图片规则 —— 决定与渲染分居，历史不重挂成构造事实
 

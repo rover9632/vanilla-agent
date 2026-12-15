@@ -45,6 +45,7 @@ import {
   newClientMsgId,
   postMessage,
   steerThread,
+  uploadAttachment,
 } from "@/lib/api";
 import { describe } from "@/lib/describe";
 import { emptyChat, foldedRuns, isRunOver, reduce, runs } from "@/lib/reduce";
@@ -55,6 +56,7 @@ import { firstUserText, seedDerivedTitle } from "@/lib/titles";
 import { notifyInterruptsChanged } from "@/lib/useInterrupts";
 import { notifyThreadsChanged } from "@/lib/useThreads";
 import type {
+  AttachmentView,
   MessageView,
   ThreadDetail,
   ThreadView,
@@ -140,7 +142,19 @@ export interface ChatPanel {
   status: PanelStatus;
   stream: StreamStatus | "idle";
   error: string | null;
-  send: (content: string) => Promise<SendOutcome>;
+  /** `attachments` are staged ids (§7's `[{attachment_id}]`), in the order the
+   *  user wants them read. Ignored on the steering branch: a note is a
+   *  correction to the open turn, and §7 gives it no attachments — the
+   *  composer does not offer the button while a run is live. */
+  send: (content: string, attachments?: string[]) => Promise<SendOutcome>;
+  /** Stage one file for the current thread (T14.3's endpoint), creating the
+   *  thread first when the panel is on bare `/chat` — the same birth `send`
+   *  gives a first message, because an upload needs a thread to belong to.
+   *  Progress is a 0..1 fraction for the chip; failures are `ApiFailure`. */
+  upload: (
+    file: File,
+    onProgress?: (fraction: number) => void,
+  ) => Promise<AttachmentView>;
   stop: () => Promise<void>;
   /** Re-read thread + history and re-attach if a run is still live — the button behind
    *  the "stream stopped before the run finished" strip. Catch-up is an API fact
@@ -353,7 +367,10 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
   );
 
   const send = useCallback(
-    async (content: string): Promise<SendOutcome> => {
+    async (
+      content: string,
+      attachments: string[] = [],
+    ): Promise<SendOutcome> => {
       const text = content.trim();
       if (text === "" || sending || view.loading) return "dropped";
       const mine = epoch.current;
@@ -369,9 +386,9 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
           if (mine !== epoch.current) return "dropped";
           setPanel((current) => ({ ...current, thread: created }));
           notifyThreadsChanged();
-          return await startRun(created.id, text);
+          return await startRun(created.id, text, attachments);
         }
-        return await say(activeId, text);
+        return await say(activeId, text, attachments);
       } catch (cause) {
         if (cause instanceof ApiFailure && cause.unauthenticated) {
           patch({ error: "your session expired — sign in again" });
@@ -389,10 +406,18 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
       }
 
       /** Turn or note, decided by whether this thread has a run the panel can see. */
-      async function say(id: string, body: string): Promise<SendOutcome> {
+      async function say(
+        id: string,
+        body: string,
+        attachments: string[],
+      ): Promise<SendOutcome> {
         const open = runs(view.chat).find((run) => !isRunOver(run));
+        // A note has no attachments (§7): the composer hides the button while
+        // a run is live, so ids arriving here raced one open — they stay
+        // staged and expire on their own (T14.4), never silently dropped
+        // into a shape the endpoint does not have.
         if (open !== undefined) return await steer(id, body);
-        return await startRun(id, body);
+        return await startRun(id, body, attachments);
       }
 
       async function steer(id: string, body: string): Promise<SendOutcome> {
@@ -411,7 +436,10 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
             cause.status === 409 &&
             cause.details["reason"] === "no_active_run"
           ) {
-            return await startRun(id, body);
+            // A note never carries attachments, so the turn it becomes does
+            // not either — the ids the composer staged (if a run opened while
+            // they sat there) stay staged and expire on their own.
+            return await startRun(id, body, []);
           }
           throw cause;
         }
@@ -423,12 +451,25 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
         return "steered";
       }
 
-      async function startRun(id: string, body: string): Promise<SendOutcome> {
+      async function startRun(
+        id: string,
+        body: string,
+        attachments: string[],
+      ): Promise<SendOutcome> {
         // `client_msg_id` (§7's idempotency): a double submit or a reload mid-request
         // returns the same run_id instead of starting a second run.
         const accepted = await postMessage(id, {
           content: body,
           client_msg_id: newClientMsgId(),
+          // Order is the user's stated intent (T14.5); the empty list is
+          // omitted rather than sent — the field is optional on the wire.
+          ...(attachments.length > 0
+            ? {
+                attachments: attachments.map((attachment_id) => ({
+                  attachment_id,
+                })),
+              }
+            : {}),
         });
         await refreshMessages(id, mine);
         if (mine !== epoch.current) return "dropped";
@@ -500,6 +541,28 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
     );
   }, [patch, refreshMessages, view.chat, view.thread]);
 
+  // T14.8: stage a file for the composer's chips. Thread resolution mirrors
+  // `send`'s (bare `/chat` births the thread on first use — an upload needs a
+  // thread to belong to). No epoch check here on purpose: the result is
+  // consumed by the chip that asked, not by panel state — a user who switched
+  // threads mid-upload has already remounted the composer and lost the chip.
+  const upload = useCallback(
+    async (
+      file: File,
+      onProgress?: (fraction: number) => void,
+    ): Promise<AttachmentView> => {
+      let id = view.thread?.id ?? threadId;
+      if (id === null) {
+        const created = asDetail(await createThread({}));
+        setPanel((current) => ({ ...current, thread: created }));
+        notifyThreadsChanged();
+        id = created.id;
+      }
+      return await uploadAttachment(id, file, onProgress);
+    },
+    [threadId, view.thread],
+  );
+
   const openRuns = runs(view.chat).some((run) => !isRunOver(run));
   const status: PanelStatus = !enabled
     ? "loading"
@@ -538,6 +601,7 @@ export function useChat(enabled: boolean, threadId: string | null): ChatPanel {
     stream: view.stream,
     error: view.error,
     send,
+    upload,
     stop,
     retry,
     reset,

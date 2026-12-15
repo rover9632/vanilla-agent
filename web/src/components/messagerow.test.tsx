@@ -435,3 +435,55 @@ describe("subagent blocks inside task cards", () => {
     expect(html).toContain("<details open");
   });
 });
+
+// —— attachments on a user row (T14.8) ————————————————————————————————————————
+
+describe("attachment chips and thumbnails (T14.8)", () => {
+  function attachmentRow(): TranscriptItem {
+    const items = historyItems(
+      makeMessage({
+        role: "user",
+        parts: [
+          makePart("text", { text: "look" }),
+          makePart("image", {
+            attachment_id: "a-1",
+            name: "pic.png",
+            media_type: "image/png",
+            size: 2048,
+            workdir_path: "attachments/t/a-1/pic.png",
+          }),
+          makePart("file", {
+            attachment_id: "a-2",
+            name: "data.csv",
+            media_type: "text/csv",
+            size: 512,
+            workdir_path: "attachments/t/a-2/data.csv",
+          }),
+        ],
+      }),
+    );
+    expect(items).toHaveLength(1);
+    return items[0];
+  }
+
+  it("renders an image thumbnail against the thread-scoped bytes endpoint", () => {
+    const html = renderToStaticMarkup(
+      <MessageRow item={attachmentRow()} threadId="t-1" />,
+    );
+    // the img points at §7's read twin — same-origin, cookie-authed
+    expect(html).toContain('<img src="/api/v1/threads/t-1/attachments/a-1"');
+    expect(html).toContain('alt="pic.png"');
+    // the file rides as a chip with its stored size
+    expect(html).toContain("data.csv · 512 B");
+    expect(html).toContain("look");
+  });
+
+  it("degrades images to name chips without a thread id", () => {
+    const html = renderToStaticMarkup(
+      <MessageRow item={attachmentRow()} threadId={null} />,
+    );
+    expect(html).not.toContain("<img");
+    expect(html).toContain("pic.png · 2 KB");
+    expect(html).toContain("data.csv · 512 B");
+  });
+});

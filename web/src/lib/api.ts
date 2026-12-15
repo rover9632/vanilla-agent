@@ -23,6 +23,7 @@ import type {
   ApiError,
   ApiErrorCode,
   ApiErrorEnvelope,
+  AttachmentView,
   CancelRunResponse,
   CapabilitiesResponse,
   CreateThreadBody,
@@ -466,6 +467,108 @@ export function listMessages(
     `/threads/${encodeURIComponent(threadId)}/messages`,
     { ...options, query },
   );
+}
+
+/** The address of one attachment's bytes (§7's read twin, T14.3). Usable as an
+ *  `<img src>` as-is: same-origin, cookie-authenticated, and served with
+ *  `Content-Disposition: attachment` so a browser never renders a stored type
+ *  inline on its own authority. */
+export function attachmentUrl(threadId: string, attachmentId: string): string {
+  return `${API_PREFIX}/threads/${encodeURIComponent(threadId)}/attachments/${encodeURIComponent(attachmentId)}`;
+}
+
+/**
+ * One staged upload (T14.3's `POST /threads/{id}/attachments`).
+ *
+ * XHR rather than `fetch` on purpose: upload *progress* is the only thing the
+ * chip row can honestly show for a multi-megabyte file on a slow link, and
+ * `fetch` has no upload progress event. Everything else mirrors
+ * {@link requestJson}: the CSRF header for a non-safe method, same-origin
+ * credentials, §7's envelope parsed into one typed {@link ApiFailure}.
+ *
+ * `FormData` sets its own multipart boundary — a hand-written `Content-Type`
+ * here would break the body, so headers are exactly two.
+ */
+export function uploadAttachment(
+  threadId: string,
+  file: File,
+  onProgress?: (fraction: number) => void,
+): Promise<AttachmentView> {
+  return new Promise<AttachmentView>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `${API_PREFIX}/threads/${encodeURIComponent(threadId)}/attachments`;
+    xhr.open("POST", url);
+    xhr.withCredentials = true; // same-origin; the session cookie rides along
+    const token = csrfToken();
+    if (token !== null) xhr.setRequestHeader(CSRF_HEADER_NAME, token);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress !== undefined) {
+        onProgress(event.loaded / event.total);
+      }
+    };
+    xhr.onload = () => {
+      const requestId = xhr.getResponseHeader(REQUEST_ID_HEADER_NAME);
+      let parsed: unknown = null;
+      let jsonOk = false;
+      if (xhr.responseText !== "") {
+        try {
+          parsed = JSON.parse(xhr.responseText);
+          jsonOk = true;
+        } catch {
+          jsonOk = false;
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (!jsonOk || typeof parsed !== "object" || parsed === null) {
+          reject(
+            new ApiFailure({
+              message: "the service returned a body that is not JSON",
+              status: xhr.status,
+              code: "malformed_response",
+              requestId,
+            }),
+          );
+          return;
+        }
+        resolve(parsed as AttachmentView);
+        return;
+      }
+      const envelope = jsonOk ? asEnvelope(parsed) : null;
+      if (envelope !== null) {
+        reject(
+          new ApiFailure({
+            message: envelope.message,
+            status: xhr.status,
+            code: envelope.code,
+            requestId: envelope.request_id ?? requestId,
+            details: asDetails(envelope.details),
+            fromEnvelope: true,
+          }),
+        );
+        return;
+      }
+      reject(
+        new ApiFailure({
+          message: `POST ${url} failed with ${xhr.status}`,
+          status: xhr.status,
+          code: "http_error",
+          requestId,
+        }),
+      );
+    };
+    xhr.onerror = () => {
+      reject(
+        new ApiFailure({
+          message: "cannot reach the service",
+          status: 0,
+          code: "network_error",
+        }),
+      );
+    };
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
 }
 
 /** 202 + the run, not the answer: §7's run lifecycle is decoupled from the

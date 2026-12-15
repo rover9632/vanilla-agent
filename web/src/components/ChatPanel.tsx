@@ -29,6 +29,7 @@ import { useRouter } from "next/navigation";
 import { ApprovalTray } from "@/components/ApprovalCard";
 import { MessageRow } from "@/components/MessageRow";
 import { setActiveThread } from "@/lib/activeThread";
+import { describe } from "@/lib/describe";
 import {
   hiddenCount,
   knownRunIds,
@@ -43,7 +44,7 @@ import { useChat } from "@/lib/useChat";
 import type { SendOutcome } from "@/lib/useChat";
 import { useInterrupts } from "@/lib/useInterrupts";
 import { useSession } from "@/lib/useSession";
-import type { ResolveBody } from "@/types/generated/api";
+import type { AttachmentView, ResolveBody } from "@/types/generated/api";
 
 export function ChatPanel({ threadId }: { threadId: string | null }) {
   const router = useRouter();
@@ -241,7 +242,7 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
             <ul className="flex flex-col gap-3">
               {rows.map((row) => (
                 <li key={row.key}>
-                  <MessageRow item={row} />
+                  <MessageRow item={row} threadId={activeId} />
                 </li>
               ))}
             </ul>
@@ -269,15 +270,20 @@ export function ChatPanel({ threadId }: { threadId: string | null }) {
       />
 
       <div className="mx-auto w-full max-w-3xl">
+        {/* Keyed by thread: the composer's chips are staged uploads *of one
+            thread*, and a switch must not carry them into the next
+            conversation (their ids would be refused as wrong-thread). */}
         <Composer
+          key={activeId ?? "no-thread"}
           disabled={state !== "authenticated" || chat.loading}
           running={running}
           busy={chat.status === "sending" || chat.status === "cancelling"}
-          onSubmit={async (text) => {
+          onUpload={chat.upload}
+          onSubmit={async (text, attachmentIds) => {
             // A send is a deliberate act: pin to the bottom so the user's own message
             // (and the answer that follows) is what they see, even if they had scrolled up.
             pinnedRef.current = true;
-            return await chat.send(text);
+            return await chat.send(text, attachmentIds);
           }}
           onStop={() => void chat.stop()}
         />
@@ -333,35 +339,109 @@ function StatusLine({
   );
 }
 
+/** One file the composer has staged (or is staging) for the next send. The
+ *  chip's lifecycle is uploading → ready | error; an errored chip *blocks* the
+ *  send until removed — silently sending the message without it would deliver
+ *  a turn the user did not compose (they picked three files, not two). */
+interface UploadChip {
+  key: string;
+  name: string;
+  size: number;
+  status: "uploading" | "ready" | "error";
+  /** 0..1 while uploading; 1 once ready. */
+  progress: number;
+  attachmentId: string | null;
+  error: string | null;
+}
+
 function Composer({
   disabled,
   running,
   busy,
+  onUpload,
   onSubmit,
   onStop,
 }: {
   disabled: boolean;
   running: boolean;
   busy: boolean;
-  onSubmit: (text: string) => Promise<SendOutcome>;
+  onUpload: (
+    file: File,
+    onProgress?: (fraction: number) => void,
+  ) => Promise<AttachmentView>;
+  onSubmit: (text: string, attachmentIds: string[]) => Promise<SendOutcome>;
   onStop: () => void;
 }) {
   const [text, setText] = useState("");
+  const [chips, setChips] = useState<UploadChip[]>([]);
   const ref = useRef<HTMLTextAreaElement | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
   /** True between `compositionstart` and `compositionend`, i.e. while an IME is holding the
    *  keystrokes (pinyin not yet chosen). Enter belongs to the editor in that window — see
    *  `lib/keyedit.ts` for why the event's own flags are not enough on their own. */
   const composing = useRef(false);
 
+  const uploading = chips.some((chip) => chip.status === "uploading");
+  const hasFailed = chips.some((chip) => chip.status === "error");
+  // A steering note carries no attachments (§7), so the whole attach surface
+  // hides while a run is live rather than staging files it cannot send.
+  const canAttach = !disabled && !running;
+
+  const addFiles = (files: FileList | File[]) => {
+    for (const file of Array.from(files)) {
+      const key = `${file.name}:${file.size}:${Date.now()}:${Math.random()
+        .toString(36)
+        .slice(2, 8)}`;
+      setChips((current) => [
+        ...current,
+        {
+          key,
+          name: file.name === "" ? "file" : file.name,
+          size: file.size,
+          status: "uploading",
+          progress: 0,
+          attachmentId: null,
+          error: null,
+        },
+      ]);
+      const patchChip = (patch: Partial<UploadChip>) =>
+        setChips((current) =>
+          current.map((chip) =>
+            chip.key === key ? { ...chip, ...patch } : chip,
+          ),
+        );
+      onUpload(file, (fraction) => patchChip({ progress: fraction })).then(
+        (view) =>
+          patchChip({
+            status: "ready",
+            progress: 1,
+            attachmentId: view.attachment_id,
+          }),
+        (cause: unknown) =>
+          patchChip({ status: "error", error: describe(cause) }),
+      );
+    }
+  };
+
   const submit = () => {
     const value = text.trim();
-    if (value === "") return;
+    // The two gates beyond "empty draft": a send mid-upload would race its own
+    // attachments, and a failed chip must be removed (or retried by re-picking
+    // the file) — not quietly left out of the turn.
+    if (value === "" || uploading || hasFailed) return;
+    const ids = chips
+      .filter((chip) => chip.status === "ready" && chip.attachmentId !== null)
+      .map((chip) => chip.attachmentId as string);
     // The draft is cleared only once the service has the sentence. Before T8.6 a refused send
     // (a 409, a dropped connection) still emptied the box, so the words the user typed were
-    // lost while the error strip described a problem they could not act on any more.
-    void onSubmit(value).then((outcome) => {
+    // lost while the error strip described a problem they could not act on any more. Chips
+    // follow the same rule: their staged rows are consumed by the accepted send
+    // (a replay of a failed one would 400 on `attachment_consumed`), so they
+    // survive exactly as long as the text does.
+    void onSubmit(value, ids).then((outcome) => {
       if (outcome === "failed" || outcome === "dropped") return;
       setText("");
+      setChips([]);
       ref.current?.focus();
     });
   };
@@ -374,8 +454,89 @@ function Composer({
           pushes the transcript. `pr-20` reserves horizontal room so a line never runs
           under the buttons. Enter sends (the common path); the button is the mouse
           affordance for the same action. No top separator — the card's own border is
-          enough, and the transcript above already reads as a distinct region. */}
-      <div className="relative rounded-md border border-stone-300 bg-white focus-within:border-stone-500">
+          enough, and the transcript above already reads as a distinct region.
+          The card doubles as the drop target (T14.8): dragging a file over it highlights
+          the border, dropping stages exactly what the 📎 button would have. */}
+      <div
+        className="relative rounded-md border border-stone-300 bg-white focus-within:border-stone-500"
+        onDragOver={
+          canAttach
+            ? (event) => {
+                event.preventDefault();
+                event.currentTarget.classList.add("border-stone-500");
+              }
+            : undefined
+        }
+        onDragLeave={
+          canAttach
+            ? (event) =>
+                event.currentTarget.classList.remove("border-stone-500")
+            : undefined
+        }
+        onDrop={
+          canAttach
+            ? (event) => {
+                event.preventDefault();
+                event.currentTarget.classList.remove("border-stone-500");
+                if (event.dataTransfer?.files?.length) {
+                  addFiles(event.dataTransfer.files);
+                }
+              }
+            : undefined
+        }
+      >
+        {chips.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5 border-b border-stone-200 px-3 py-2">
+            {chips.map((chip) => (
+              <span
+                key={chip.key}
+                className={
+                  "inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] " +
+                  (chip.status === "error"
+                    ? "border-red-300 bg-red-50 text-red-700"
+                    : chip.status === "ready"
+                      ? "border-stone-300 bg-stone-50 text-stone-700"
+                      : "border-stone-200 bg-white text-stone-500")
+                }
+                title={chip.error ?? undefined}
+              >
+                <span className="truncate">{chip.name}</span>
+                {chip.status === "uploading" ? (
+                  <span className="tabular-nums">
+                    {Math.round(chip.progress * 100)}%
+                  </span>
+                ) : chip.status === "error" ? (
+                  <span>failed</span>
+                ) : (
+                  <span aria-hidden>✓</span>
+                )}
+                <button
+                  type="button"
+                  aria-label={`remove ${chip.name}`}
+                  className="text-stone-400 hover:text-stone-700"
+                  onClick={() =>
+                    setChips((current) =>
+                      current.filter((c) => c.key !== chip.key),
+                    )
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <input
+          ref={fileRef}
+          type="file"
+          multiple
+          className="hidden"
+          onChange={(event) => {
+            if (event.target.files?.length) addFiles(event.target.files);
+            // Reset so picking the same file twice in a row still fires change.
+            event.target.value = "";
+          }}
+        />
         <textarea
           ref={ref}
           rows={2}
@@ -423,6 +584,17 @@ function Composer({
           className="block h-14 w-full resize-none overflow-y-auto rounded-md bg-transparent px-3 py-2 pr-20 text-sm leading-relaxed outline-none disabled:bg-stone-100"
         />
         <div className="absolute bottom-1.5 right-1.5 flex items-center gap-2">
+          {canAttach ? (
+            <button
+              type="button"
+              aria-label="attach files"
+              title="attach files (images ride the model's vision when the deployment enables it)"
+              onClick={() => fileRef.current?.click()}
+              className="rounded-md border border-stone-300 bg-white px-2 py-1 text-xs text-stone-600 hover:border-stone-500"
+            >
+              📎
+            </button>
+          ) : null}
           {running ? (
             <button
               type="button"
@@ -436,7 +608,9 @@ function Composer({
           <button
             type="button"
             onClick={submit}
-            disabled={disabled || busy || text.trim() === ""}
+            disabled={
+              disabled || busy || uploading || hasFailed || text.trim() === ""
+            }
             className="rounded-md bg-stone-900 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40"
           >
             {busy ? "…" : running ? "add note" : "send"}
@@ -444,9 +618,13 @@ function Composer({
         </div>
       </div>
       <p className="mt-1 text-[11px] text-stone-400">
-        {running
-          ? "enter adds a note to the running turn · stop ends it · the run outlives this tab"
-          : "enter sends · shift-enter newline · the run outlives this tab"}
+        {uploading
+          ? "uploading attachments — send waits for them"
+          : hasFailed
+            ? "an attachment failed — remove it (×) or pick the file again"
+            : running
+              ? "enter adds a note to the running turn · stop ends it · the run outlives this tab"
+              : "enter sends · shift-enter newline · drop files to attach · the run outlives this tab"}
       </p>
     </div>
   );
