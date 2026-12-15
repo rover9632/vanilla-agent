@@ -114,6 +114,7 @@ SQLite（WAL + `busy_timeout` + 单写者 executor，ADR-003），手写迁移�
 - `event_log.id` = 全局游标（SSE `Last-Event-ID`）；`(run_id, seq)` 提供 run 内重放。
 - `interrupt`：中断的**事实**入库（含跨重启可 resolve；T8.1 首写者，终态一律 CAS、开机回收读 `pending`）；中断的**效果**不入库 —— 进程内内存表只有两张，且刻意同一种姿态：`session` 授权（`SessionGrantStore`，key = user+thread+pattern+快照代次，T7.4）与 **thread mode 覆盖**（`ThreadModeStore`，key = user+thread+快照代次，T8.4）。两者都随重启/reload 失效、都不写库、都靠"代次进 key"省掉 TTL 计时器与 SIGHUP 钩子，因此"运行时改授权/改档"永远不会变成隐式配置。它们的**痕迹**在 `audit_log`（`session_grant` / `thread_mode`），因为一个只在内存里生效的事实否则根本无人可查。
 - `tool_call.rule_source` 记 `file:line` 只作审计证据，不指回可写规则行。
+- `attachment`（M14/ADR-016，0002 起）：上传附件生命周期 staged→consumed/discarded，终态写一律 CAS（`consume` 是**单事务批量**——半消费在形状上不可表示）。字节的持有者是用户 workspace（`attachments/<thread>/<id>/<消毒名>`，容器内 `/work` 可见 ⇒ 文件工具天然可用），表只记事实；`sha256` 是上传时的审计值，**不作去重键**（去重属内容寻址的 `artifact` store，两表互不引用——附件 part 的 `artifact_id` 恒空）。消息侧的 `message_part`（type=`image`/`file`，payload 五键见 plan §6）是**引用**不是副本。回收两趟（`app/workspace/attachments.py`）：行驱动 TTL 过期（先标记 discarded 再删字节，删失败下一趟按状态重试）+ 目录驱动对账（无行孤儿 = 崩溃窗口与用户删除级联，按 mtime 老化回收；**新鲜孤儿豁免**护住"先文件后行"的进行中上传）。**consumed 永不删**——字节是 workspace 内容、行是渲染清单的原料。附件对模型的可达性分两档：开局轮按能力门（`provider.image_models`）与每回合上限进图片模态 + 清点段（含已注入项的名字/路径/去向），历史回合与降级项一律 `<file path=…/>` 文本行（`render_history` 单一渲染器，决定在装配层、措辞在渲染层）。
 
 ## 6. 事件与流式协议
 
@@ -243,7 +244,9 @@ class Event(BaseModel):
 | GET | `/auth/me` | 当前用户 + 能力位（也是 CSRF token 签发点之一） |
 | POST | `/threads` | `model`/`permission_mode` 必须 ∈ snapshot 允许集合 |
 | GET | `/threads` `/threads/{id}` `/threads/{id}/messages` | 列表（游标分页）/详情/历史 |
-| POST | `/threads/{id}/messages` | 202 + `{run_id}`；`client_msg_id` 幂等 |
+| POST | `/threads/{id}/messages` | 202 + `{run_id}`；`client_msg_id` 幂等；`attachments` = 保序 `[{attachment_id}]`（M14/T14.5：校验→建行→消费，拒绝走 400 具名 `details.reason`；幂等重放在消费之前返回，ids 不会被双花） |
+| POST | `/threads/{id}/attachments` | multipart 单文件 staged 上传（M14/T14.3）：流式计数超限 413 `payload_too_large` 且不留行不留文件；`media_type` 由 magic bytes 定（png/jpeg/gif/webp 才认 `image/*`，自报只信窄白名单）；落盘路径零用户字符串；201 + `AttachmentView` |
+| GET | `/threads/{id}/attachments/{aid}` | 附件字节读回（缩略图/下载）：`Content-Disposition: attachment`、`Cache-Control: private, no-cache`；无 thread/无行/非属主/错配/字节已删一律同一 404 形状 |
 | GET | `/threads/{id}/stream?run_id=` | SSE（§6.3） |
 | GET | `/runs/{id}` `/runs/{id}/events?after_seq=&limit=` | trace inspector 分页读 |
 | POST | `/runs/{id}/cancel` | 置 `cancel_requested`；幂等 |

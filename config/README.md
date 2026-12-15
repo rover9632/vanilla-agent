@@ -9,7 +9,7 @@
 
 | 文件 | 管什么 | 模型（校验真源） |
 |---|---|---|
-| `settings.yaml` | provider（D1 只三字段+通用参数）、运行/预算限额（§8.10）、沙箱限额与网络档（D8）、开放注册护栏（§8.11）、权限模式集合 | `app/config/schema.py::Settings` |
+| `settings.yaml` | provider（D1 只三字段+通用参数；M14 起含 `image_models`——可进图片模态的模型名单，缺省空=谁都不发图）、运行/预算限额（§8.10）、附件限额（M14/ADR-016：`attachments.max_file_bytes`/`max_per_message`/`max_images_per_message`/`staged_ttl_s`）、沙箱限额与网络档（D8）、开放注册护栏（§8.11）、权限模式集合 | `app/config/schema.py::Settings` |
 | `tools.yaml` | 内置工具 enabled / 超时 / 结果字节上限（硬上限是代码常量，只能收紧） | `ToolConfig` |
 | `permissions.yaml` | 默认模式、`policy.disallow_bypass` 硬约束、按模式的 preset、allow/ask/deny 规则（ADR-009） | `PermissionsConfig` |
 | `hooks.yaml` | 事件 × matcher → command/python hook（ADR-010，装配随 T12） | `HookConfig` |
@@ -45,6 +45,7 @@
 | 一个 hook | `hooks.yaml` 加条目；command target 必须是本目录内、非 world-writable 的脚本（§8.7）；python callable 仅 trusted 插件 | T12.1–T12.3、T1.7 |
 | 一个插件 | 放入 `plugins/<name>/`，在 `plugins.yaml` 声明 enabled/trusted；资源同名冲突跨源报 error（T1.4） | T12.4–T12.6 |
 | 放宽松箱网络（D8） | `settings.yaml` `sandbox.network_mode` 改 `internal`/`per_user_bridge`——每一次开网络都要有记录地评审（§8.4 内网可达代价） | T6.4 三条硬断言 |
+| 给某个模型开图片模态（M14） | `settings.yaml` `provider.image_models` 加模型名（必须已在 `allowed_models`∪{`model_name`} 内，越界 config-check 报 error）+ reload。名单外/空名单 ⇒ 图片附件全文本降级（`<file path=…/>` + 清点段标 `skipped_model_not_vision`），模型仍可用文件工具读原件。每回合注入张数由 `attachments.max_images_per_message`（缺省 3，按上传先后）封顶；上传限额与 staged 清理周期在 `attachments.*`（ADR-016） | T14.1 装配校验、T14.7 渲染规则；e2e：`tests/unit/test_api_attachments_e2e.py` |
 | 沙箱镜像加依赖 | 改 `sandbox/image/Dockerfile` + `make sandbox-build`（运行期无网，装不了包，T6.3） | T6.3、T13.7③ |
 
 ## permissions.yaml 规则语法（T7.1；校验真源 `app/permissions/rules.py`）

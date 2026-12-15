@@ -32,9 +32,32 @@
 
 - **2026-12-14 r3.87**：**T14.8 ✅ —— 前端上传与附件渲染**。`api.ts`：`uploadAttachment`（XHR——进度是 fetch 给不了的；FormData 边界不手写 Content-Type；envelope→`ApiFailure` 与 requestJson 同款）+ `attachmentUrl`；`useChat`：`upload`（bare `/chat` 先建 thread，与 send 同规则）+ `send(content, attachments)`（steer 分支不携带，§7）；Composer：chips 即选即传（uploading %/✓/failed，可移除，**error 阻塞发送**）、拖拽上传、`key=threadId` 重置；`transcript.ts` `PlainItem.attachments`（payload 窄化读取）+ `MessageRow` 缩略图（thread 作用域端点、`alt=名字`）与文件 chip（name·size）。web-check 全链绿（vitest **316**，+9）。见 §2 T14.8 行。
 
-- **当前状态（2026-12-14，M14 进行中）**：**72 / 92 TODO 完成**，下一项 **T14.9**（e2e 与文档收尾）。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
+- **2026-12-15 r3.88**：**T14.9 ✅ —— M14 收官**。新 `test_api_attachments_e2e.py`：自带 config 树（出厂副本 + `image_models` 翻开）走真 HTTP 全链路——2 图 1 文上传 → 发消息 → 开局请求 2 image parts（base64 与上传字节逐一对账）+ 清单段 3 项各标去向 → 模型按清单路径 `read_file` 字节相符 → completed；**同 run 第二轮**图片随请求持续在场（无状态 API 的题中之义），**第二次 submit** 证明跨 run 历史退回 `<file>` 文本行、无清单无图。文档收尾：architecture §5 `attachment` 生命周期段 + §7 三行端点；`config/README.md` settings 行与"给模型开图片模态"改动清单一行；plan §7 上传响应回改 `thread_id` 第六键（唯一实现偏差）。见 §2 T14.9 行。
+
+- **当前状态（2026-12-15，M14 收官）**：**73 / 92 TODO 完成**。M14 全部落地（T14.1–T14.9 ✅）；手动验收项留用户复跑（真服务传 2 图 1 文 → 转录 → 硬刷新一致）。下一项由用户圈定：按原序 **M11 T11.1**（MCP 配置层），T10.4b（`todo_write`）仍暂缓。跨里程碑欠账不变：② 信任区界线；③ T12.5 `enabled_tool_names`；④ T13.2 压缩账。M10 的 T10.4b（`todo_write`）经用户明示暂缓、未做。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。
 
 ## 2. 已完成 TODO 的实现与验证记录（M14）
+
+### M14 T14.9：e2e 与文档 —— M14 收官，五片在真 HTTP 上对账
+
+- **任务要求**：§9 T14.9 行——脚本化 provider 全链路（建 thread → 上传 2 图 1 文 → 发消息 → 断言 2 image parts + 清单段 3 项各标去向 → `read_file` 读附件字节相符 → 终态）；architecture/config README/plan 偏差回改；提交前隐私 grep。验收：`make test` 全绿、e2e 落 `service/tests`。
+
+- **实现口径**：
+  - **e2e 自带 config 树**（T9.3/T10.3 先例）：出厂副本 + `image_models: [deepseek-flash]` 一处显式替换（assert-then-replace，出厂文件漂移会炸在这里而不是静默测错姿态）。出厂 `image_models=[]` 本身有 `test_shipped_config` 钉着——"视觉部署是配置事实"这句话在测试结构里成立，而不是靠注释。
+  - **上传时自报类型刻意撒谎**（`application/octet-stream` 罩 PNG 字节）：全链路必须证明的是嗅探说了算，测试恰好说了真话的证明不算证明。
+  - **一个 e2e 钉住 ADR-016 的两半**：同 run 内第二轮请求里开局消息**仍带图**（无状态 API 下模型得持续看见用户给它看的东西——这不是"重挂"，是同一轮的上下文延续）；**第二次 submit**（真 HTTP、真历史重放）里同一行退回 `<file>` 文本行、无清单无 image parts。assembly 层已有同构用例，这里是它在完整栈上的复本——两层各钉一次是刻意的：单元层失败指认渲染器，e2e 层失败指认接线。
+  - **清单地址与工具路径的闭环**：模型调 `read_file` 用的 path 逐字符取自清单行（`json.dumps({"path": notes["workdir_path"]})`），tool 结果里断言上传字节原文——"清单是模型调工具的地址来源"从设计句子变成可执行断言。
+  - **文档三处**：architecture §5 加 `attachment` 生命周期段（两趟回收、consumed 永不删、两档可达性），§7 表加两行端点并扩 messages 行；`config/README.md` settings 行扩 `image_models`/`attachments.*`，改动清单表加"给某个模型开图片模态"一行（含降级语义与张数上限的指针）；plan §7 上传响应补 `thread_id`——这是 T14.3 落地时对计划的唯一形状偏差（客户端自查"传对了会话"用），收官对账时回改计划而非删字段。
+  - **隐私 grep**（CLAUDE.md 文档纪律）：本里程碑全部文档/代码改动扫过——无主机路径、无 IP、无本机规格、无 registry 地址；测试里的 `test-key-not-a-secret` 是既有先例的假值。
+
+- **验证**：全仓 hermetic `make test` **3133 passed, 1 skipped**（基线 3132，+1 = e2e 一例走完五片）；`make lint` 全绿（ruff/pyright 0 error）；`make config-check` 0 error；`make gen-ts-check` 550 行无漂移；`make web-check` 全链绿（vitest 316）。e2e 断言账目：2 image parts 的 base64 与上传字节逐一对账、media_type 全部 `image/png`、清单头 `<attachments count=3>`、三行 status 依次 `injected/injected/file`、`read_file` 结果含文件原文、第二次 submit 的历史行 `<file path="attachments/…` 且零图。**M14 九项全部落地**；留给用户的只有那条手感验收（真浏览器：传 2 图 1 文 → 转录缩略图/chips → 硬刷新一致）。
+
+- **M14 整体交下去的账**（散在各片的汇总，避免收官即失忆）：
+  - **T13.1（估算校准）**：`IMAGE_TOKEN_COST=1024`/张与清单文本（每行约 30 token 级）一起对表 provider usage。
+  - **T13.2（压缩）**：带图开局轮被压缩后图片自然消失（摘要走文本）——压缩策略要不要为"图还在被引用"留 pinned 例外，在那里定。
+  - **T13.4（配额）**：per-user 磁盘预算/workspace 总量告警（§12 部署复核项）；`live_count` 与附件无涉但同族闸门。
+  - **T13.7（安全演练）**：附件面新增三个演练候选——上传洪水（staged TTL 是否追得上）、`workdir_path` 被模型改写后的渲染降级路径、GET 端点的属主矩阵；mid-walk 竞态支路（T14.4 覆盖率那 4 行）可选注入。
+  - **T11.3（MCP image 结果）**：MCP 返回的图片归一化为文本是既定口径；若将来要进模态，`ModelImagePart` 与 `ImageDecision` 的形状已在，缺的只是"第二个生产者要不要过同一张能力门"的决定。
 
 ### M14 T14.8：前端上传与附件渲染 —— 传输选 XHR，chip 讲真话
 
