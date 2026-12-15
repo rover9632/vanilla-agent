@@ -99,6 +99,7 @@ from app.hitl.interrupts import InterruptService
 from app.hitl.permission import PermissionApprovals
 from app.hitl.plans import PlanModes
 from app.hitl.questions import QuestionAsks
+from app.mcp.bridge import McpToolBridge
 from app.mcp.clients import MCPClients
 from app.permissions.grants import SessionGrantStore
 from app.permissions.thread_modes import ThreadModeStore
@@ -412,15 +413,17 @@ async def build_runtime(
         questions=questions,
         plans=plans,
     )
-    registries = ToolRegistries()
-    sandbox, sandbox_probe = await _build_sandbox(env, store)
-
     # 5b'. The MCP manager is built here but touches nothing yet: constructing
     #    it spawns no tasks (those need the running loop, so the lifespan calls
     #    ``start``). The reload hook goes on NOW — ``add_after_reload`` says
     #    "before install", and install happens in the lifespan.
     mcp = MCPClients(store, repo_root=env.repo_root, config_dir=env.config_dir)
     reloader.add_after_reload(mcp.reconcile, name="mcp")
+
+    #    T11.3: registries ask the bridge for each generation's connected MCP
+    #    tools; the bridge holds no state of its own beyond the manager.
+    registries = ToolRegistries(mcp=McpToolBridge(mcp))
+    sandbox, sandbox_probe = await _build_sandbox(env, store)
 
     # 5c. The reload hook that keeps the sandbox honest (docs/sandbox.md §5): limits
     # are read per generation elsewhere, so a ``SIGHUP`` that changes

@@ -153,6 +153,13 @@ class ClientLike(Protocol):
     ) -> object: ...
     async def list_tools(self) -> types.ListToolsResult: ...
     async def send_ping(self) -> Any: ...
+    #: T11.3's consumption point: the bridge calls tools through the same
+    #: object the owner loop parks on. ``raise_exceptions=False`` (the SDK
+    #: default we inherit) means a tool-level failure arrives as a result
+    #: with ``isError`` set, not as an exception.
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any] | None = None
+    ) -> Any: ...
 
 
 #: Factory signature the owner loop uses to obtain a not-yet-entered client.
@@ -286,6 +293,11 @@ class MCPClients:
         self._plan_error: str | None = None
         self._started = False
         self._draining: list[asyncio.Task[None]] = []
+        #: Bumped on every health transition. T11.3's registry cache keys on
+        #: it: "which MCP tools exist" changed, and a per-generation registry
+        #: must not answer from a stale catalog (invariant #6 says a RUN keeps
+        #: its built registry; it says nothing about a NEW run reusing one).
+        self._epoch = 0
 
     # ------------------------------------------------------------------
     # public surface
@@ -375,6 +387,7 @@ class MCPClients:
         for entry in to_stop:
             entry.stop.set()
             self._entries.pop(entry.spec.name, None)
+            self._epoch += 1
         for entry in to_stop:  # per-name stop BEFORE the replacement spawns
             if entry.task is not None:
                 await self._await_quiet(entry)
@@ -432,6 +445,11 @@ class MCPClients:
             return None
         return entry.client
 
+    @property
+    def epoch(self) -> int:
+        """Monotonic count of catalog-affecting transitions (T11.3 cache key)."""
+        return self._epoch
+
     def findings(self) -> tuple[ConfigIssue, ...]:
         """Warning-level findings for servers that are not what the files
         claim (degraded, or a refused plan). Collected, never raised;
@@ -479,6 +497,7 @@ class MCPClients:
         )
 
     def _spawn(self, spec: MCPServerPlan) -> _Entry:
+        self._epoch += 1
         entry = _Entry(spec=spec, stop=asyncio.Event(), ready=asyncio.Event())
         self._entries[spec.name] = entry
         entry.task = asyncio.create_task(self._own(entry), name=f"mcp:{spec.name}")
@@ -539,6 +558,7 @@ class MCPClients:
                 entry.tools = tuple(listing.tools)
                 entry.client = cm
                 entry.health = MCPServerHealth.CONNECTED
+                self._epoch += 1
                 entry.connected_at = get_clock().now()
                 entry.last_error = None
                 settled_ok = True
@@ -556,6 +576,7 @@ class MCPClients:
                 entry.attempts += 1
                 entry.last_error = _sanitize_error(exc)
                 entry.health = MCPServerHealth.DEGRADED
+                self._epoch += 1
                 log.warning(
                     "MCP server %s attempt %d failed: %s (retry in %.1fs)",
                     entry.spec.name,

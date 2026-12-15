@@ -120,7 +120,7 @@ class FakeClient:
     async def list_tools(self) -> Any:
         return SimpleNamespace(
             tools=[
-                types.Tool(name=n, description="", inputSchema={"type": "object"})
+                types.Tool(name=n, description="", input_schema={"type": "object"})
                 for n in self.tool_names
             ]
         )
@@ -129,6 +129,11 @@ class FakeClient:
         self.pings += 1
         if self.ping_fail_after is not None and self.pings > self.ping_fail_after:
             raise ConnectionError("transport is dead")
+
+    async def call_tool(self, name: str, arguments: Any = None) -> Any:
+        # not exercised here (the bridge owns call semantics); present so the
+        # fake satisfies the widened ClientLike protocol
+        return SimpleNamespace(content=[], isError=False)
 
 
 class Factory:
@@ -363,8 +368,8 @@ async def test_stdio_fixture_connects_lists_and_stops_cleanly(
 
     (status,) = mcp.status()
     assert status.health is MCPServerHealth.CONNECTED
-    assert status.tool_count == 2
-    assert {t.name for t in mcp.tools("fixture")} == {"echo", "wipe"}
+    assert status.tool_count == 3
+    assert {t.name for t in mcp.tools("fixture")} == {"echo", "wipe", "fail"}
     pid = read_pid(pid_file)
     assert pid is not None and alive(pid)
 
@@ -396,7 +401,7 @@ async def test_stdio_child_killed_reconnects(tmp_path: Path) -> None:
     pid2 = read_pid(pid_file)
     assert pid2 is not None
     (status,) = mcp.status()
-    assert status.tool_count == 2 and status.attempts >= 1
+    assert status.tool_count == 3 and status.attempts >= 1
     await mcp.stop()
     await wait_until(lambda: not alive(pid2), 5.0, "reconnected child reaped too")
 

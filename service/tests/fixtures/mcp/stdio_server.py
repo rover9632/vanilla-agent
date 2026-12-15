@@ -18,6 +18,7 @@ import asyncio
 import os
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 server = MCPServer("vanilla-test-fixture")
@@ -26,7 +27,7 @@ server = MCPServer("vanilla-test-fixture")
 @server.tool(
     name="echo",
     description="Echo the input back.",
-    annotations=ToolAnnotations(readOnlyHint=True),
+    annotations=ToolAnnotations(read_only_hint=True),
 )
 def echo(text: str) -> str:
     return f"echo:{text}"
@@ -35,10 +36,22 @@ def echo(text: str) -> str:
 @server.tool(
     name="wipe",
     description="A destructive-flavored tool for T11.3's annotation mapping.",
-    annotations=ToolAnnotations(destructiveHint=True),
+    annotations=ToolAnnotations(destructive_hint=True),
 )
 def wipe(target: str) -> str:
     return f"wiped:{target}"
+
+
+@server.tool(
+    name="fail",
+    description="Always fails; exercises the isError -> TOOL_CALL_FAILED path.",
+    annotations=ToolAnnotations(read_only_hint=True),
+)
+def fail(why: str = "boom") -> str:
+    # ToolError is the *intended* MCP failure channel: the server's own words
+    # reach the client as CallToolResult(isError=True). A crash (bare
+    # RuntimeError) would stay server-side by design — this tool tests words.
+    raise ToolError(f"fixture failure: {why}")
 
 
 def _record_pid() -> None:

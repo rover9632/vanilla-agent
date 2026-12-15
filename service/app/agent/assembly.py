@@ -142,7 +142,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from app.agent.context import (
     IMAGE_SKIP_NOT_VISION,
@@ -175,6 +175,7 @@ from app.agent.steering import (
     SteerQueue,
     steer_content,
 )
+from app.config.issue import ConfigIssue
 from app.config.schema import PermissionMode, ProviderConfig
 from app.config.snapshot import ConfigSnapshot, ConfigStore
 from app.core import clock as clock_mod
@@ -454,8 +455,26 @@ class _Generation:
 REGISTRY_CACHE_GENERATIONS: Final = 4
 
 
+class McpSpecSource(Protocol):
+    """The seam :mod:`app.mcp.bridge` fulfils for the registry build.
+
+    A structural protocol (like ``ApprovalChannel`` et al.): ``app.agent``
+    must not import ``app.mcp`` — the runtime layers meet the tool pipeline
+    through assembly, not through each other. ``epoch`` moves whenever the
+    set of connected servers/tools moved; ``specs`` is read at (version,
+    epoch) and the pair must come from one object or the cache key can name
+    a catalog the built registry does not contain.
+    """
+
+    @property
+    def epoch(self) -> int: ...
+    def specs(
+        self, snapshot: ConfigSnapshot
+    ) -> tuple[Sequence[ToolSpec], Sequence[ConfigIssue]]: ...
+
+
 class ToolRegistries:
-    """:class:`ToolRegistry` builds, cached per config generation.
+    """:class:`ToolRegistry` builds, cached per (config generation, MCP epoch).
 
     Not a ref count like :class:`ProviderClients`, because there is nothing to
     close: a registry is a frozen value derived from a snapshot, and a run that keeps
@@ -472,12 +491,23 @@ class ToolRegistries:
       put two prompts' correctness on the derivation being deterministic forever.
     """
 
-    def __init__(self, specs: Sequence[ToolSpec] = BUILTIN_TOOL_SPECS) -> None:
+    def __init__(
+        self,
+        specs: Sequence[ToolSpec] = BUILTIN_TOOL_SPECS,
+        mcp: McpSpecSource | None = None,
+    ) -> None:
         self._specs = tuple(specs)
-        self._cache: dict[int, ToolRegistry] = {}
-        #: Generations whose buildability has already been reported, so a long-lived
-        #: process logs one refusal per version rather than one per run.
-        self._reported: set[int] = set()
+        self._mcp = mcp
+        #: Cache key is ``(snapshot.version, mcp.epoch)``: a config generation
+        #: that never saw an MCP connect/disconnect keeps exactly the
+        #: once-per-generation build it always had; one that does, rebuilds for
+        #: FUTURE runs while running runs keep the registry they were born
+        #: with (invariant #6 — the object, not the key, is the guarantee).
+        self._cache: dict[tuple[int, int], ToolRegistry] = {}
+        #: Keys whose buildability/findings have already been reported, so a
+        #: long-lived process logs one refusal per catalog rather than one per
+        #: run.
+        self._reported: set[tuple[int, int]] = set()
 
     def get(self, snapshot: ConfigSnapshot) -> ToolRegistry:
         """This snapshot's registry, or an empty one it can be degraded to.
@@ -492,14 +522,20 @@ class ToolRegistries:
         degraded state is not the quiet kind.
         """
         version = snapshot.version
-        cached = self._cache.get(version)
+        key = (version, self._mcp.epoch if self._mcp is not None else 0)
+        cached = self._cache.get(key)
         if cached is not None:
             return cached
+        mcp_issues: Sequence[ConfigIssue] = ()
         try:
-            registry = ToolRegistry.build(snapshot, self._specs)
+            specs: list[ToolSpec] = list(self._specs)
+            if self._mcp is not None:
+                extra_specs, mcp_issues = self._mcp.specs(snapshot)
+                specs.extend(extra_specs)
+            registry = ToolRegistry.build(snapshot, specs)
         except ToolRegistryError as exc:
-            if version not in self._reported:
-                self._reported.add(version)
+            if key not in self._reported:
+                self._reported.add(key)
                 _logger.error(
                     "the tool catalog could not be built; runs on this config "
                     "generation get no tools",
@@ -509,13 +545,15 @@ class ToolRegistries:
             registry = ToolRegistry(config_version=version)
         for stale in list(self._cache)[: -REGISTRY_CACHE_GENERATIONS + 1]:
             del self._cache[stale]
-        self._cache[version] = registry
-        if version not in self._reported:
-            # Marked once per generation whether or not it had findings, so a clean
-            # version is not re-examined on every run; the findings themselves go one
-            # line each because a merged line is a list nobody reads.
-            self._reported.add(version)
-            for issue in registry.issues:
+        self._cache[key] = registry
+        if key not in self._reported:
+            # Marked once per catalog whether or not it had findings, so a clean
+            # build is not re-examined on every run; the findings themselves go one
+            # line each because a merged line is a list nobody reads. Bridge
+            # findings (a tool dropped for an unsalvageable name/schema) lead:
+            # they explain WHY the registry-side view is what it is.
+            self._reported.add(key)
+            for issue in (*mcp_issues, *registry.issues):
                 _logger.warning(
                     f"tool registry finding: {issue.message}",
                     extra={
