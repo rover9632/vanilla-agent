@@ -61,7 +61,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -133,6 +133,21 @@ class _SnapshotLike(Protocol):
 
     @property
     def current(self) -> Any: ...
+
+
+class ElicitationHook(Protocol):
+    """The seam :mod:`app.mcp.elicitation` fulfils (T11.4).
+
+    ``callback_for`` is the session-task side (registered on each Client);
+    ``drive`` is the run-task side (the bridge's call goes through it when
+    the deployment wired the channel). Structural on purpose: clients.py
+    must not import the HITL graph, and the hook must not import this one.
+    """
+
+    def callback_for(self, server: str) -> Any: ...
+    async def drive(
+        self, server: str, run: Any, invoke: Callable[[], Awaitable[Any]]
+    ) -> Any: ...
 
 
 class ClientLike(Protocol):
@@ -219,7 +234,12 @@ async def _http_transport(url: str, headers: Mapping[str, str]):
         yield read_stream, write_stream
 
 
-def _sdk_client(spec: MCPServerPlan, *, read_timeout_s: float) -> Client:
+def _sdk_client(
+    spec: MCPServerPlan,
+    *,
+    read_timeout_s: float,
+    elicitation: Any | None = None,
+) -> Client:
     """Build the SDK facade for ONE attempt (it is not re-enterable).
 
     ``mode="legacy"`` is a decision, not a default left standing: M11 is
@@ -237,7 +257,12 @@ def _sdk_client(spec: MCPServerPlan, *, read_timeout_s: float) -> Client:
     into our JSON log is a T11.5-adjacent decision with its own volume
     problem; nothing decides silently here.
     """
-    kwargs = {"read_timeout_seconds": read_timeout_s, "mode": "legacy"}
+    kwargs: dict[str, Any] = {"read_timeout_seconds": read_timeout_s, "mode": "legacy"}
+    if elicitation is not None:
+        # a non-default callback is what makes the SDK ADVERTISE the
+        # elicitation capability at handshake — without it, capability-aware
+        # servers never even ask (T11.4's half of ADR-007's lifecycle list).
+        kwargs["elicitation_callback"] = elicitation
     if spec.transport is MCPTransport.STDIO:
         params = StdioServerParameters(
             command=spec.command or "",
@@ -268,6 +293,7 @@ class MCPClients:
         repo_root: Path,
         config_dir: Path,
         client_factory: ClientFactory | None = None,
+        elicitations: ElicitationHook | None = None,
         heartbeat_s: float = 15.0,
         backoff_base_s: float = 1.0,
         backoff_cap_s: float = 60.0,
@@ -276,13 +302,22 @@ class MCPClients:
         self._store = store
         self._repo_root = repo_root
         self._config_dir = config_dir
+        self._elicitations = elicitations
         self._client_factory: ClientFactory = client_factory or (
             # request timeout rides the entry's own connect budget: it bounds
             # the slow case the ping cannot see (a transport that neither
             # answers nor errors), while a dead stdio pipe fails much sooner
             # on EOF — the connect budget, not the heartbeat, is the honest
             # size for both.
-            lambda spec: _sdk_client(spec, read_timeout_s=spec.connect_timeout_s)
+            lambda spec: _sdk_client(
+                spec,
+                read_timeout_s=spec.connect_timeout_s,
+                elicitation=(
+                    None
+                    if elicitations is None
+                    else elicitations.callback_for(spec.name)
+                ),
+            )
         )
         self._heartbeat_s = heartbeat_s
         self._backoff_base_s = backoff_base_s
@@ -437,6 +472,36 @@ class MCPClients:
         """The in-memory catalog of one connected server (empty otherwise)."""
         entry = self._entries.get(name)
         return entry.tools if entry is not None else ()
+
+    async def call_tool(
+        self,
+        server: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        run: Any = None,
+    ) -> Any | None:
+        """One tool call, through the elicitation rendezvous when wired.
+
+        ``None`` means "no live session for that server right now" — the
+        bridge turns it into an honest tool error. ``run`` is the caller's
+        :class:`~app.mcp.elicitation.MCPCallContext`; only the rendezvous
+        reads it, so it may stay ``None`` for callers that accept the
+        unelicitated path.
+        """
+        entry = self._entries.get(server)
+        if (
+            entry is None
+            or entry.client is None
+            or entry.health is not MCPServerHealth.CONNECTED
+        ):
+            return None
+        client = entry.client
+        if self._elicitations is None:
+            return await client.call_tool(tool, arguments)
+        return await self._elicitations.drive(
+            server, run, lambda: client.call_tool(tool, arguments)
+        )
 
     def client(self, name: str) -> ClientLike | None:
         """The live session facade for T11.3's bridge, or None."""

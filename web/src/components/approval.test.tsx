@@ -72,6 +72,86 @@ beforeEach(() => {
   resetClocks();
 });
 
+describe("the elicitation card (T11.4)", () => {
+  const FORM_PROMPT = {
+    server: "fs-demo",
+    mode: "form",
+    message: "choose a color",
+    fields: [
+      {
+        name: "color",
+        label: "Color",
+        type: "enum",
+        required: true,
+        options: ["red", "green"],
+        minimum: null,
+        maximum: null,
+      },
+      {
+        name: "note",
+        label: "Note",
+        type: "string",
+        required: false,
+        options: [],
+        minimum: null,
+        maximum: null,
+      },
+    ],
+    url: null,
+  };
+
+  function renderElicitation(prompt: Record<string, unknown>): string {
+    return renderToStaticMarkup(
+      <ApprovalCard
+        card={card(makeInterrupt({ type: "elicitation", prompt }))}
+        sending={{}}
+        errors={{}}
+        now={Date.parse("1970-01-01T00:30:00.000Z")}
+        runs={[]}
+        endedRuns={new Set()}
+        onAnswer={NOOP}
+        onDismiss={NOOP}
+      />,
+    );
+  }
+
+  it("renders the server's message, its fields, and the server by name", () => {
+    const html = renderElicitation(FORM_PROMPT);
+    expect(html).toContain("choose a color");
+    expect(html).toContain("fs-demo");
+    expect(html).toContain("Color");
+    expect(html).toContain("<option");
+    expect(html).toContain("red");
+  });
+
+  it("starts with submit off while a required field is empty", () => {
+    const html = renderElicitation(FORM_PROMPT);
+    expect(html).toContain("disabled"); // the submit action, untouched form
+    expect(html).toContain("decline"); // and declining stays honest
+  });
+
+  it("renders URL mode as a consent link, never inline markup of the server's text", () => {
+    const html = renderElicitation({
+      server: "oauth",
+      mode: "url",
+      message: "approve <b>this</b>",
+      url: "https://example.test/approve",
+      fields: [],
+    });
+    expect(html).toContain('href="https://example.test/approve"');
+    expect(html).toContain("noreferrer");
+    // the message is React-rendered text: the tag survives as text, not as markup
+    expect(html).not.toContain("<b>this</b>");
+    expect(html).toContain("approve &lt;b&gt;this&lt;/b&gt;");
+  });
+
+  it("an unreadable elicitation still shows a button-less explanation", () => {
+    const html = renderElicitation({ server: "s", mode: "form" });
+    expect(html).toContain("not in a shape this build can read");
+    expect(html).not.toContain("decline");
+  });
+});
+
 describe("the permission card", () => {
   it("shows what was asked: tool, principal, the engine's sentence, the three outcomes", () => {
     const html = renderPermissionCard();
@@ -338,10 +418,19 @@ describe("the plan approval card", () => {
 
 describe("a card this build cannot answer", () => {
   it("says why, and shows no buttons", () => {
+    // A kind this build has no handler for. The DDL closes the type set today, so the
+    // case is future-facing by construction (a row from a newer server): the card must
+    // still say the wait exists, name why there are no buttons, and offer only dismiss.
     const html = renderToStaticMarkup(
       <ApprovalCard
         card={card(
-          makeInterrupt({ type: "elicitation", toolCallId: null, prompt: {} }),
+          // `type` the union does not know: cardFor must fall to its default branch
+          // (UNSUPPORTED sentence), which is what a newer server's kind would hit.
+          makeInterrupt({
+            type: "some_future_kind" as never,
+            toolCallId: null,
+            prompt: { any: 1 },
+          }),
         )}
         sending={{}}
         errors={{}}

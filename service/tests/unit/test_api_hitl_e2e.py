@@ -418,35 +418,77 @@ async def test_anonymous_resolve_is_refused_by_the_gate(
     assert response.status_code == 401, response.text
 
 
-async def test_an_unrouted_kind_is_refused_with_its_milestone(
+async def test_elicitation_is_now_routed_and_validated_by_its_prompt(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """One endpoint, four kinds, and a kind with no answer schema is *refused* rather than
-    accepted-and-ignored. The row is written by hand because no tool in this build raises
-    one: ``elicitation`` belongs to MCP's client side (T11.x), so the 400 has to name the
-    milestone rather than pretend to be a transient failure — "not yet" and "not ever" are
-    different instructions for the button a frontend puts on the card.
-
-    (``question`` left this list in T8.3 and ``plan_approval`` in T8.4: both are answered for
-    real over in :func:`test_an_ask_user_call_parks_the_run_and_the_answer_reaches_the_model`
-    and :func:`test_a_plan_approval_switches_the_thread_mode_and_the_prompt_follows`.)
+    """``elicitation`` left the "unrouted kind" list in T11.4: the booted app wires
+    :class:`app.mcp.elicitation.Elicitations`, so a row of this kind is *answered* — the
+    400 that used to name a milestone is gone. What remains true is the discipline the old
+    test really guarded: the row's kind and stored prompt decide, never the request's
+    self-description. A malformed answer for a well-formed prompt, and a well-formed answer
+    for an unreadable prompt, are both refused; a valid answer lands (200, recorded — no
+    waiter is parked here because no live MCP call owns the row).
     """
     app, runtime = booted
     parked = await park(app, user, provider)
-    iid = await runtime.interrupts.create(
-        await principal_of(runtime, user),
+    principal = await principal_of(runtime, user)
+    good = await runtime.interrupts.create(
+        principal,
+        parked.run_id,
+        type="elicitation",
+        prompt={
+            "server": "demo",
+            "mode": "form",
+            "message": "choose",
+            "fields": [
+                {
+                    "name": "color",
+                    "label": "Color",
+                    "type": "string",
+                    "required": True,
+                    "options": [],
+                    "minimum": None,
+                    "maximum": None,
+                }
+            ],
+            "url": None,
+            "elicitation_id": None,
+        },
+        timeout_s=60.0,
+    )
+    # a body that is not an elicitation answer at all: refused, not ignored
+    bad = await user.post(
+        f"/interrupts/{good.id}/resolve", json={"response": {"approved": True}}
+    )
+    assert bad.status_code == 400, bad.text
+    # accept with no required value: refused by the STORED prompt
+    incomplete = await user.post(
+        f"/interrupts/{good.id}/resolve",
+        json={"response": {"action": "accept", "content": {}}},
+    )
+    assert incomplete.status_code == 400, incomplete.text
+    # a valid accept: lands (200). Nothing was parked on this hand-made row, so the
+    # run is untouched — the milestone/permission wait is resolved separately below.
+    ok = await user.post(
+        f"/interrupts/{good.id}/resolve",
+        json={"response": {"action": "accept", "content": {"color": "green"}}},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["delivered"] in {"waiter", "recorded"}, ok.json()
+
+    # an unreadable prompt row is refused rather than guessed at
+    broken = await runtime.interrupts.create(
+        principal,
         parked.run_id,
         type="elicitation",
         prompt={"schema": {}},
         timeout_s=60.0,
     )
-    response = await user.post(
-        f"/interrupts/{iid.id}/resolve", json={"response": {"approved": True}}
+    refused = await user.post(
+        f"/interrupts/{broken.id}/resolve", json={"response": {"action": "decline"}}
     )
-    assert response.status_code == 400, response.text
-    details = response.json()["error"]["details"]
-    assert details["lands_with"] == "T11.x", details
-    assert details["interrupt_type"] == "elicitation", details
+    assert refused.status_code in (400, 422), refused.text
+
     await resolve(user, parked.interrupt_id)
     await wait_status(user, parked.run_id, "completed")
 

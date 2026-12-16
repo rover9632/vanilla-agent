@@ -66,6 +66,7 @@ from app.agent.model import TOOL_NAME_PATTERN
 from app.config.issue import ConfigIssue
 from app.config.schema import MCPConfig
 from app.config.snapshot import ConfigSnapshot
+from app.mcp.elicitation import MCPCallContext
 from app.tools.base import (
     MCP_TOOL_PREFIX,
     ToolContext,
@@ -82,12 +83,22 @@ class McpCatalog(Protocol):
 
     Typed structurally because the bridge's unit tests hand in stubs, and a
     protocol keeps that honest without the tests lying about the type.
+    ``call_tool`` is the manager's, not the SDK client's: it carries the
+    per-server call lock and the elicitation rendezvous (T11.4), and returns
+    ``None`` for "no live session" — the bridge's one disconnect signal.
     """
 
     @property
     def epoch(self) -> int: ...
     def tools(self, name: str) -> tuple[mcp_types.Tool, ...]: ...
-    def client(self, name: str) -> Any | None: ...
+    async def call_tool(
+        self,
+        server: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        run: Any = None,
+    ) -> Any | None: ...
 
 
 class RosterSnapshot(Protocol):
@@ -232,21 +243,25 @@ def normalize_call_result(result: Any, *, server: str, tool: str) -> ToolResult:
 def _make_handler(
     manager: McpCatalog, server: str, raw_tool: str
 ) -> Any:  # -> ToolHandler
-    async def _call(_ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
-        client = manager.client(server)
-        if client is None:
-            return ToolResult.error(
-                f"MCP server {server!r} is not connected right now; the call "
-                "did not run",
-                mcp_server=server,
-                mcp_tool=raw_tool,
-            )
+    async def _call(ctx: ToolContext, args: Mapping[str, Any]) -> ToolResult:
+        run = MCPCallContext(
+            principal=ctx.principal,
+            thread_id=ctx.thread_id,
+            run_id=ctx.run_id,
+        )
         try:
-            result = await client.call_tool(raw_tool, dict(args))
+            result = await manager.call_tool(server, raw_tool, dict(args), run=run)
         except Exception as exc:  # noqa: BLE001 — transport death mid-call
             return ToolResult.error(
                 f"MCP call to {server!r}.{raw_tool!r} failed: "
                 f"{type(exc).__name__}: {str(exc)[:200]}",
+                mcp_server=server,
+                mcp_tool=raw_tool,
+            )
+        if result is None:
+            return ToolResult.error(
+                f"MCP server {server!r} is not connected right now; the call "
+                "did not run",
                 mcp_server=server,
                 mcp_tool=raw_tool,
             )

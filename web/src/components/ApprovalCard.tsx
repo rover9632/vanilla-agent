@@ -40,6 +40,7 @@ import { useMemo, useState } from "react";
 import { Markdown } from "@/components/Markdown";
 import {
   deadlineLabel,
+  elicitationBody,
   parkedCall,
   permissionBody,
   planBody,
@@ -197,7 +198,9 @@ export function ApprovalCard({
       ? view.tool
       : view.kind === "question"
         ? "the agent is asking"
-        : KIND_LABEL[interrupt.type];
+        : view.kind === "elicitation"
+          ? `“${view.server}” asks`
+          : KIND_LABEL[interrupt.type];
 
   return (
     <div
@@ -271,6 +274,8 @@ function CardBody({
       return <QuestionBody view={view} choice={choice} answer={answer} />;
     case "plan":
       return <PlanBody view={view} choice={choice} answer={answer} />;
+    case "elicitation":
+      return <ElicitationBody view={view} choice={choice} answer={answer} />;
     default:
       // No buttons: what the row says about itself is all this card can honestly offer.
       return <p className="mt-1 text-xs text-stone-600">{view.detail}</p>;
@@ -584,6 +589,224 @@ function PlanBody({ view, choice, answer }: BodyProps<PlanView>) {
         restart or a configuration reload returns it to the mode the thread was
         created with
       </p>
+    </>
+  );
+}
+
+// — elicitation (T11.4) —————————————————————————————————————————————————————————————
+
+type ElicitationView = Extract<CardView, { kind: "elicitation" }>;
+type FieldValue = string | number | boolean | string[];
+
+/** The mid-call question an MCP server asked (T11.4). The card is the only place the
+ *  server's message is rendered, and it renders as *text*, never as markup — the server
+ *  is untrusted input (§8.5); same for the url, which is an <a> the browser validates
+ *  on click, and which the server-side flattening already restricted to http(s). */
+function ElicitationBody({ view, choice, answer }: BodyProps<ElicitationView>) {
+  const [values, setValues] = useState<
+    Record<string, string | boolean | string[]>
+  >({});
+  const busy = choice !== null;
+
+  const textValue = (name: string): string => {
+    const raw = values[name];
+    return typeof raw === "string" ? raw : "";
+  };
+
+  const setField = (name: string, value: string | boolean | string[]) =>
+    setValues((current) => ({ ...current, [name]: value }));
+
+  const toggleMulti = (name: string, option: string) =>
+    setValues((current) => {
+      const have = Array.isArray(current[name])
+        ? (current[name] as string[])
+        : [];
+      return {
+        ...current,
+        [name]: have.includes(option)
+          ? have.filter((entry) => entry !== option)
+          : [...have, option],
+      };
+    });
+
+  /** The content dict `accept` would send, or `undefined` when the typed values do not
+   *  parse — the button stays off rather than shipping a 400. */
+  const content = (): Record<string, FieldValue> | undefined => {
+    if (view.mode === "url") return undefined;
+    const out: Record<string, FieldValue> = {};
+    for (const field of view.fields) {
+      const raw = values[field.name];
+      if (field.type === "boolean") {
+        out[field.name] = raw === true;
+        continue;
+      }
+      if (field.type === "enum-multi") {
+        out[field.name] = Array.isArray(raw) ? raw : [];
+        continue;
+      }
+      const text = typeof raw === "string" ? raw.trim() : "";
+      if (text === "") continue; // optional and untouched — omit, don't invent
+      if (field.type === "number" || field.type === "integer") {
+        const parsedNum = Number(text);
+        if (!Number.isFinite(parsedNum)) return undefined;
+        if (field.type === "integer" && !Number.isInteger(parsedNum))
+          return undefined;
+        if (field.minimum !== null && parsedNum < field.minimum)
+          return undefined;
+        if (field.maximum !== null && parsedNum > field.maximum)
+          return undefined;
+        out[field.name] = parsedNum;
+        continue;
+      }
+      if (field.type === "enum") {
+        if (!field.options.includes(text)) return undefined;
+        out[field.name] = text;
+        continue;
+      }
+      out[field.name] = text;
+    }
+    return out;
+  };
+
+  const requiredFilled = view.fields.every((field) => {
+    if (!field.required) return true;
+    if (field.type === "boolean") return true; // `false` is an answer too
+    const raw = values[field.name];
+    if (Array.isArray(raw)) return raw.length > 0;
+    return typeof raw === "string" && raw.trim() !== "";
+  });
+  const parsed = content();
+  const opaqueRequired = view.fields.some(
+    (field) => field.type === "opaque" && field.required,
+  );
+  const canSubmit =
+    !opaqueRequired &&
+    requiredFilled &&
+    (view.mode === "url" || parsed !== undefined);
+
+  const inputClass =
+    "w-full rounded border border-stone-300 bg-white px-2 py-1 text-[13px] text-stone-800 disabled:opacity-50";
+
+  return (
+    <>
+      <p className="mt-1 text-xs text-stone-600">
+        {view.message}{" "}
+        <span className="text-stone-400">
+          — asked mid-call by “{view.server}”
+        </span>
+      </p>
+      {opaqueRequired ? (
+        <p className="mt-1 text-xs text-red-700">
+          one required field has a shape this build cannot render — declining is
+          the only honest answer
+        </p>
+      ) : null}
+      {view.mode === "url" ? (
+        <p className="mt-1.5 text-[13px]">
+          <a
+            href={view.url ?? "#"}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-blue-700 underline break-all"
+          >
+            {view.url}
+          </a>
+        </p>
+      ) : (
+        <div className="mt-1.5 flex flex-col gap-2">
+          {view.fields.map((field) => (
+            <label
+              key={field.name}
+              className="flex flex-col gap-0.5 text-[12px] text-stone-600"
+            >
+              <span>
+                {field.label}
+                {field.required ? (
+                  <span className="text-red-600"> *</span>
+                ) : null}
+              </span>
+              {field.type === "boolean" ? (
+                <input
+                  type="checkbox"
+                  className="w-4"
+                  disabled={busy}
+                  checked={values[field.name] === true}
+                  onChange={(event) =>
+                    setField(field.name, event.target.checked)
+                  }
+                />
+              ) : field.type === "enum" ? (
+                <select
+                  className={inputClass}
+                  disabled={busy}
+                  value={textValue(field.name)}
+                  onChange={(event) => setField(field.name, event.target.value)}
+                >
+                  <option value="" disabled>
+                    choose…
+                  </option>
+                  {field.options.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              ) : field.type === "enum-multi" ? (
+                <span className="flex flex-col gap-0.5">
+                  {field.options.map((option) => (
+                    <label
+                      key={option}
+                      className="flex items-center gap-1.5 text-[13px] text-stone-700"
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={busy}
+                        checked={(Array.isArray(values[field.name])
+                          ? (values[field.name] as string[])
+                          : []
+                        ).includes(option)}
+                        onChange={() => toggleMulti(field.name, option)}
+                      />
+                      {option}
+                    </label>
+                  ))}
+                </span>
+              ) : field.type === "opaque" ? (
+                <span className="text-[12px] text-stone-400 italic">
+                  (a shape this build cannot edit)
+                </span>
+              ) : (
+                <input
+                  type={field.type === "string" ? "text" : "number"}
+                  className={inputClass}
+                  disabled={busy}
+                  value={textValue(field.name)}
+                  onChange={(event) => setField(field.name, event.target.value)}
+                />
+              )}
+            </label>
+          ))}
+        </div>
+      )}
+      <div className="mt-2 flex gap-2">
+        <Action
+          token="accept"
+          label={view.mode === "url" ? "done, continue" : "submit"}
+          choice={choice}
+          disabled={!canSubmit}
+          tone="primary"
+          onSubmit={() =>
+            void answer(elicitationBody("accept", content()), "accept")
+          }
+        />
+        <Action
+          token="decline"
+          label="decline"
+          choice={choice}
+          tone="danger"
+          onSubmit={() => void answer(elicitationBody("decline"), "decline")}
+        />
+      </div>
     </>
   );
 }

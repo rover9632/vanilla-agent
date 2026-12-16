@@ -4,9 +4,9 @@
 made the four kinds one mechanism. That leaves one question this file exists to answer in
 exactly one place: **which handler gets the answer.** Leaving it to the route would spread
 an ``if/elif`` over M8's milestones, and a kind that nobody routed is a kind whose rows sit
-pending until they expire. Since T8.4 three of the four are routed; the fourth
-(``elicitation``) belongs to MCP's client, not to this server, so its 400 is permanent rather
-than pending.
+pending until they expire. Since T11.4 all four are routed — the last
+(``elicitation``) lands in :mod:`app.mcp.elicitation`, whose ``answer`` this router calls
+like any other kind's.
 
 The rule it enforces is the boring but load-bearing one: the **row** decides the handler,
 never the request. A client that sent a permission-shaped answer to a question row gets a
@@ -24,7 +24,7 @@ names no pattern.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.core.errors import InvalidRequestError, NotFoundError
 from app.core.principal import Principal
@@ -35,14 +35,15 @@ from app.hitl.plans import PlanModes
 from app.hitl.prompts import PermissionScope
 from app.hitl.questions import QuestionAsks
 
+if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
+    from app.mcp.elicitation import Elicitations
+
 #: Which milestone owns each kind this build cannot answer. Reported in the 400 because
 #: "not yet" and "not ever" are different instructions to a caller — and the difference is
-#: exactly what a frontend decides its button does about. One entry left as of T8.4:
-#: ``elicitation`` is answered by the *remote MCP server's client*, per ADR-007's split, so
-#: it is not merely unimplemented here.
-_UNIMPLEMENTED: dict[str, str] = {
-    "elicitation": "T11.x",
-}
+#: exactly what a frontend decides its button does about. Empty as of T11.4: the fourth
+#: kind (``elicitation``) now has its handler (:mod:`app.mcp.elicitation`). The map stays
+#: so the next kind added gets the same treatment.
+_UNIMPLEMENTED: dict[str, str] = {}
 
 
 class InterruptAnswers:
@@ -55,6 +56,7 @@ class InterruptAnswers:
         permission: PermissionApprovals,
         questions: QuestionAsks | None = None,
         plans: PlanModes | None = None,
+        elicitations: Elicitations | None = None,
     ) -> None:
         self._interrupts = interrupts
         self._permission = permission
@@ -66,6 +68,11 @@ class InterruptAnswers:
         #: assembles this router without the plan channel gets a named refusal instead of a
         #: switch applied by whoever happens to be wired.
         self._plans = plans
+        #: T11.4: the elicitation kind's handler. Lives in :mod:`app.mcp.elicitation`
+        #: because the wait it parks belongs to the MCP call's run — this router only
+        #: needs its ``answer``. Optional like the others: a harness without the MCP
+        #: channel gets a named refusal, not a silent pending row.
+        self._elicitations = elicitations
 
     async def answer(
         self,
@@ -104,6 +111,18 @@ class InterruptAnswers:
                 )
             return await self._plans.answer(
                 principal, interrupt_id, response=response, scope=scope, ip=ip
+            )
+        if prior.type == "elicitation":
+            if self._elicitations is None:
+                raise InvalidRequestError(
+                    "this build cannot answer an elicitation interrupt",
+                    details={
+                        "interrupt_type": prior.type,
+                        "reason": "no Elicitations channel was wired",
+                    },
+                )
+            return await self._elicitations.answer(
+                principal, interrupt_id, response=response, scope=scope
             )
         if prior.type == "question":
             if self._questions is None:

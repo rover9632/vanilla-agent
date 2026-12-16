@@ -40,8 +40,8 @@ unreachable from these fields, and ``tests/unit/test_hitl_permission.py`` guards
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -551,11 +551,276 @@ def permission_prompt(ask: PermissionAsk, *, remember: bool = True) -> Permissio
     )
 
 
+# ---------------------------------------------------------------------------
+# type='elicitation' — an MCP server asks the user mid-call (docs/plan.md T11.4)
+# ---------------------------------------------------------------------------
+
+#: Bounds on what a REMOTE server may push into a local prompt document. The
+#: prompt is authored by an untrusted party (§8.5), so every number here is a
+#: cap on someone else's input, not a style choice: message length, field
+#: count, option count, name length. Oversized input is truncated or dropped
+#: at flattening time — the card stays renderable no matter what a server
+#: advertises.
+ELICIT_MESSAGE_MAX_CHARS: Final = 1024
+ELICIT_FIELDS_MAX: Final = 16
+ELICIT_OPTIONS_MAX: Final = 32
+ELICIT_NAME_MAX_CHARS: Final = 64
+#: The elicitation schema languages this build can render as inputs. An
+#: unrenderable type is kept as an ``opaque`` field (its name/label shown,
+#: accept refused) rather than silently dropped: dropping a REQUIRED field
+#: would mint a form that can never validate, hiding why every submit fails.
+ELICIT_FIELD_TYPES: Final = frozenset(
+    {"string", "number", "integer", "boolean", "enum", "enum-multi"}
+)
+
+
+class ElicitationField(BaseModel):
+    """One renderable input of a form-mode elicitation, flattened from the
+    server's constrained JSON Schema (MCP limits elicitation schemas to
+    primitive properties; we trust that only after checking it)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str
+    label: str
+    #: ``enum`` = one-of options (string enum), ``enum-multi`` = any-of
+    #: options (MCP's typed array), ``opaque`` = a shape we refuse to edit.
+    type: Literal[
+        "string", "number", "integer", "boolean", "enum", "enum-multi", "opaque"
+    ]
+    required: bool = False
+    options: list[str] = Field(default_factory=list)
+    minimum: float | int | None = None
+    maximum: float | int | None = None
+
+
+class ElicitationPrompt(BaseModel):
+    """The row document for ``type='elicitation'``: what the server asked.
+
+    ``server`` is the roster NAME (display-safe); no url query strings, no
+    argv, nothing that §7's redaction rule forbids echoing beyond the single
+    validated ``url`` of URL-mode (scheme-checked at flattening, so a
+    ``javascript:`` link never reaches a card).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    server: str
+    mode: Literal["form", "url"]
+    message: str
+    fields: list[ElicitationField] = Field(default_factory=list)
+    url: str | None = None
+    elicitation_id: str | None = None
+
+
+class ElicitationAnswer(BaseModel):
+    """The §7 response body for an elicitation row.
+
+    ``action`` mirrors the MCP ``ElicitResult`` triad; ``content`` is only
+    meaningful for ``accept`` on a form. Which keys/values are LEGAL is the
+    stored prompt's business — :func:`checked_elicitation_answer` validates
+    against the row, never against the request's self-description.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, str | int | float | bool | list[str] | None] | None = None
+
+    def as_response(self) -> dict[str, Any]:
+        if self.action != "accept" or self.content is None:
+            return {"action": self.action}
+        return {"action": self.action, "content": self.content}
+
+
+class ElicitationAnswerError(ValueError):
+    """An answer the stored prompt does not allow; the route turns it into 400."""
+
+
+def _field_from_property(
+    name: str, prop: Mapping[str, Any], required: bool
+) -> ElicitationField:
+    label_raw = prop.get("title")
+    label = label_raw if isinstance(label_raw, str) and label_raw.strip() else name
+    label = label[:ELICIT_NAME_MAX_CHARS]
+    # MCP's two enum spellings: a plain string enum, or a TYPED enum whose
+    # options live under ``items`` (single- or multi-select). The options are
+    # read where the spec puts them; a sibling-key guess would drift.
+    items = prop.get("items")
+    enum = prop.get("enum")
+    if not isinstance(enum, list) and isinstance(items, Mapping):
+        enum = items.get("enum")
+    if isinstance(enum, list) and enum and all(isinstance(e, str) for e in enum):
+        opts = [e[: ELICIT_NAME_MAX_CHARS * 2] for e in enum[:ELICIT_OPTIONS_MAX]]
+        if prop.get("type") == "array":
+            return ElicitationField(
+                name=name,
+                label=label,
+                type="enum-multi",
+                required=required,
+                options=opts,
+            )
+        return ElicitationField(
+            name=name, label=label, type="enum", required=required, options=opts
+        )
+    ptype = prop.get("type")
+    minimum = (
+        prop.get("minimum") if isinstance(prop.get("minimum"), (int, float)) else None
+    )
+    maximum = (
+        prop.get("maximum") if isinstance(prop.get("maximum"), (int, float)) else None
+    )
+    if ptype in ("string", "number", "integer", "boolean"):
+        bound = minimum if ptype in ("number", "integer") else None
+        ubound = maximum if ptype in ("number", "integer") else None
+        return ElicitationField(
+            name=name,
+            label=label,
+            type=cast(Literal["string", "number", "integer", "boolean"], ptype),
+            required=required,
+            minimum=bound,
+            maximum=ubound,
+        )
+    return ElicitationField(name=name, label=label, type="opaque", required=required)
+
+
+def elicit_prompt(server: str, params: Any) -> ElicitationPrompt | None:
+    """Flatten an SDK elicitation request into a row document, or None.
+
+    None means "this build will not present this request" (unknown mode,
+    non-http(s) url, structurally unusable schema) — the caller answers the
+    server with a clear ErrorData rather than rendering garbage or, worse,
+    an empty card that accepts on the user's behalf.
+    """
+    message_raw = getattr(params, "message", None)
+    message = (message_raw if isinstance(message_raw, str) else "")[
+        :ELICIT_MESSAGE_MAX_CHARS
+    ]
+    if not message.strip():
+        return None
+    mode = getattr(params, "mode", None)
+    if mode == "url":
+        url = getattr(params, "url", "")
+        if not isinstance(url, str) or not url.lower().startswith(
+            ("https://", "http://")
+        ):
+            return None
+        eid = getattr(params, "elicitation_id", None)
+        return ElicitationPrompt(
+            server=server,
+            mode="url",
+            message=message.strip(),
+            url=url,
+            elicitation_id=eid if isinstance(eid, str) else None,
+        )
+    if mode != "form":
+        return None
+    schema = getattr(params, "requested_schema", None)
+    if not isinstance(schema, Mapping) or schema.get("type") not in (None, "object"):
+        return None
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return None
+    req_list = schema.get("required")
+    req_set = (
+        {r for r in req_list if isinstance(r, str)}
+        if isinstance(req_list, list)
+        else set()
+    )
+    fields: list[ElicitationField] = []
+    for key, prop in list(props.items())[:ELICIT_FIELDS_MAX]:
+        if not isinstance(key, str) or not key or len(key) > ELICIT_NAME_MAX_CHARS:
+            continue
+        if not isinstance(prop, Mapping):
+            continue
+        fields.append(_field_from_property(key, prop, key in req_set))
+    return ElicitationPrompt(
+        server=server, mode="form", message=message.strip(), fields=fields
+    )
+
+
+def checked_elicitation_answer(
+    prompt: ElicitationPrompt, answer: ElicitationAnswer
+) -> ElicitationAnswer:
+    """The answer as the STORED prompt allows it, or raise.
+
+    The server validates against its own schema too, but an answer this
+    function refuses is a client bug or a hostile replay, not something to
+    forward: required fields present, no undeclared keys, types and enum
+    membership exact, bounds respected. ``bool`` is checked BEFORE int
+    (``isinstance(True, int)`` is Python's oldest trap).
+    """
+    if answer.action != "accept":
+        return answer
+    if prompt.mode == "url":
+        if answer.content is not None:
+            raise ElicitationAnswerError("a URL-mode elicitation carries no content")
+        return answer
+    content = answer.content
+    if content is None:
+        raise ElicitationAnswerError("accepting a form requires content")
+    declared = {f.name: f for f in prompt.fields}
+    unknown = sorted(set(content) - set(declared))
+    if unknown:
+        raise ElicitationAnswerError(f"fields not declared by the prompt: {unknown}")
+    missing = sorted(
+        f.name for f in prompt.fields if f.required and f.name not in content
+    )
+    if missing:
+        raise ElicitationAnswerError(f"required fields missing: {missing}")
+    for name, field in declared.items():
+        if name not in content or content[name] is None:
+            if field.required:
+                raise ElicitationAnswerError(f"required field {name!r} is null")
+            continue
+        value = content[name]
+        if field.type == "opaque":
+            raise ElicitationAnswerError(f"field {name!r} cannot be answered (opaque)")
+        if field.type == "boolean":
+            if not isinstance(value, bool):
+                raise ElicitationAnswerError(f"field {name!r} wants a boolean")
+        elif field.type in ("number", "integer"):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ElicitationAnswerError(f"field {name!r} wants a number")
+            if field.type == "integer" and float(value) != int(value):
+                raise ElicitationAnswerError(f"field {name!r} wants an integer")
+            if field.minimum is not None and value < field.minimum:
+                raise ElicitationAnswerError(
+                    f"field {name!r} below minimum {field.minimum}"
+                )
+            if field.maximum is not None and value > field.maximum:
+                raise ElicitationAnswerError(
+                    f"field {name!r} above maximum {field.maximum}"
+                )
+        elif field.type == "enum":
+            if not isinstance(value, str) or value not in field.options:
+                raise ElicitationAnswerError(
+                    f"field {name!r} must be one of {field.options}"
+                )
+        elif field.type == "enum-multi":
+            if not isinstance(value, list) or any(
+                not isinstance(v, str) or v not in field.options for v in value
+            ):
+                raise ElicitationAnswerError(
+                    f"field {name!r} must be a list of {field.options}"
+                )
+        else:  # string
+            if not isinstance(value, str):
+                raise ElicitationAnswerError(f"field {name!r} wants a string")
+    return answer
+
+
 __all__ = [
     "BASE_SCOPE",
+    "ELICIT_FIELDS_MAX",
+    "ELICIT_MESSAGE_MAX_CHARS",
     "PLAN_MODE_OFFER_MAX",
     "PLAN_PROMPT_REASON_MAX_CHARS",
     "PROMPT_TARGET_MAX_CHARS",
+    "ElicitationAnswer",
+    "ElicitationAnswerError",
+    "ElicitationField",
+    "ElicitationPrompt",
     "PermissionAnswer",
     "PermissionPrompt",
     "PermissionScope",
@@ -566,7 +831,9 @@ __all__ = [
     "QuestionItem",
     "QuestionOption",
     "QuestionPrompt",
+    "checked_elicitation_answer",
     "display_target",
+    "elicit_prompt",
     "permission_prompt",
     "plan_prompt",
     "question_prompt",

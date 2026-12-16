@@ -116,8 +116,41 @@ export interface PlanCard {
   reason: string;
 }
 
-/** A row this build cannot render an answer for: an unwired kind (`elicitation`, whose
- *  shape lands with T11.x), or a prompt that does not parse. */
+/** One renderable input of an MCP form elicitation (T11.4). Field-by-field narrowed;
+ *  an `opaque` type is a shape the server asked for that this build refuses to edit —
+ *  the card says so and accept stays off. */
+export interface ElicitationFieldView {
+  name: string;
+  label: string;
+  type:
+    | "string"
+    | "number"
+    | "integer"
+    | "boolean"
+    | "enum"
+    | "enum-multi"
+    | "opaque";
+  required: boolean;
+  options: string[];
+  minimum: number | null;
+  maximum: number | null;
+}
+
+/** A mid-call question from an MCP server (T11.4): form mode renders inputs, url mode
+ *  renders a consent link. `server` is the roster name — the only MCP identity a card
+ *  may carry (§7's redaction: no argv, no env, no url besides the one validated field). */
+export interface ElicitationCard {
+  kind: "elicitation";
+  type: Interrupt["type"];
+  server: string;
+  mode: "form" | "url";
+  message: string;
+  fields: ElicitationFieldView[];
+  url: string | null;
+}
+
+/** A row this build cannot render an answer for: a kind with no channel wired, or a
+ *  prompt that does not parse. */
 export interface UnreadableCard {
   kind: "unreadable";
   type: Interrupt["type"];
@@ -126,7 +159,7 @@ export interface UnreadableCard {
 }
 
 export type CardView =
-  PermissionCard | QuestionCard | PlanCard | UnreadableCard;
+  PermissionCard | QuestionCard | PlanCard | ElicitationCard | UnreadableCard;
 
 /** One pending row plus its narrowed card — what the tray renders. */
 export interface PendingCard {
@@ -274,6 +307,89 @@ function planCard(prompt: Dict): CardView {
   };
 }
 
+const ELICITATION_FIELD_TYPES = new Set<ElicitationFieldView["type"]>([
+  "string",
+  "number",
+  "integer",
+  "boolean",
+  "enum",
+  "enum-multi",
+  "opaque",
+]);
+
+function num(source: Dict, key: string): number | null {
+  const value = source[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function elicitationFields(value: unknown): ElicitationFieldView[] | null {
+  if (!Array.isArray(value)) return null;
+  const fields: ElicitationFieldView[] = [];
+  for (const raw of value) {
+    const field = dict(raw);
+    if (field === null) return null;
+    const name = str(field, "name");
+    const type = str(field, "type");
+    if (
+      name === null ||
+      type === null ||
+      !ELICITATION_FIELD_TYPES.has(type as ElicitationFieldView["type"])
+    ) {
+      return null;
+    }
+    fields.push({
+      name,
+      label: str(field, "label") ?? name,
+      type: type as ElicitationFieldView["type"],
+      required: bool(field, "required", false),
+      options: strArray(field, "options"),
+      minimum: num(field, "minimum"),
+      maximum: num(field, "maximum"),
+    });
+  }
+  return fields;
+}
+
+function elicitationCard(prompt: Dict): CardView {
+  const server = str(prompt, "server");
+  const mode = str(prompt, "mode");
+  const message = str(prompt, "message");
+  if (server === null || message === null) {
+    return { kind: "unreadable", type: "elicitation", detail: UNREADABLE };
+  }
+  if (mode === "url") {
+    const url = nullableStr(prompt, "url");
+    if (url === null) {
+      return { kind: "unreadable", type: "elicitation", detail: UNREADABLE };
+    }
+    return {
+      kind: "elicitation",
+      type: "elicitation",
+      server,
+      mode: "url",
+      message,
+      fields: [],
+      url,
+    };
+  }
+  if (mode !== "form") {
+    return { kind: "unreadable", type: "elicitation", detail: UNREADABLE };
+  }
+  const fields = elicitationFields(prompt["fields"]);
+  if (fields === null) {
+    return { kind: "unreadable", type: "elicitation", detail: UNREADABLE };
+  }
+  return {
+    kind: "elicitation",
+    type: "elicitation",
+    server,
+    mode: "form",
+    message,
+    fields,
+    url: null,
+  };
+}
+
 /**
  * The row's prompt as a card. The **row's own `type`** decides the reader, never the
  * payload's shape — the same discipline as `app/hitl/answers.py` on the server, and for
@@ -292,6 +408,8 @@ export function cardFor(interrupt: Interrupt): CardView {
       return questionCard(prompt);
     case "plan_approval":
       return planCard(prompt);
+    case "elicitation":
+      return elicitationCard(prompt);
     default:
       return { kind: "unreadable", type: interrupt.type, detail: UNSUPPORTED };
   }
@@ -353,6 +471,22 @@ export function planBody(choice: PlanChoice): ResolveBody {
         ? { decision: choice.decision }
         : { decision: choice.decision, mode: choice.mode },
   };
+}
+
+/** `POST /resolve` for an elicitation (T11.4). `accept` on a form carries the content;
+ *  every other action carries nothing — the server reads `cancel`/`decline` as "the
+ *  human did not supply values", and a content dict next to them would be a claim the
+ *  user never made. */
+export type ElicitationAction = "accept" | "decline" | "cancel";
+
+export function elicitationBody(
+  action: ElicitationAction,
+  content?: Record<string, string | number | boolean | string[]>,
+): ResolveBody {
+  if (action !== "accept" || content === undefined) {
+    return { response: { action } };
+  }
+  return { response: { action, content } };
 }
 
 // — the queue store ——————————————————————————————————————————————————————————————

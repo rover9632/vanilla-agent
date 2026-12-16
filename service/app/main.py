@@ -101,6 +101,7 @@ from app.hitl.plans import PlanModes
 from app.hitl.questions import QuestionAsks
 from app.mcp.bridge import McpToolBridge
 from app.mcp.clients import MCPClients
+from app.mcp.elicitation import Elicitations
 from app.permissions.grants import SessionGrantStore
 from app.permissions.thread_modes import ThreadModeStore
 from app.sandbox.base import sandbox_limits
@@ -404,20 +405,32 @@ async def build_runtime(
         audits=audit,
         current_version=lambda: store.current.version,
     )
+    # T11.4: the elicitation channel — the rendezvous between an MCP server's
+    # mid-call question (session task) and the interrupt machinery's rule that
+    # waits are raised INSIDE the run's task (invariant #1). Built before both
+    # of its consumers: the answers router (resolve side) and the MCP manager
+    # (callback side).
+    elicitations = Elicitations(hitl, interrupts, runs)
     # One door for four kinds (§7): the route holds no switch, so the row's type is what
     # decides which handler answers — and a kind nobody owns is refused by name rather
-    # than guessed at from the payload. Since T8.4 only `elicitation` (T11.x) is unrouted.
+    # than guessed at from the payload. All four are routed as of T11.4.
     answers = InterruptAnswers(
         interrupts=interrupts,
         permission=approvals,
         questions=questions,
         plans=plans,
+        elicitations=elicitations,
     )
     # 5b'. The MCP manager is built here but touches nothing yet: constructing
     #    it spawns no tasks (those need the running loop, so the lifespan calls
     #    ``start``). The reload hook goes on NOW — ``add_after_reload`` says
     #    "before install", and install happens in the lifespan.
-    mcp = MCPClients(store, repo_root=env.repo_root, config_dir=env.config_dir)
+    mcp = MCPClients(
+        store,
+        repo_root=env.repo_root,
+        config_dir=env.config_dir,
+        elicitations=elicitations,
+    )
     reloader.add_after_reload(mcp.reconcile, name="mcp")
 
     #    T11.3: registries ask the bridge for each generation's connected MCP

@@ -262,7 +262,7 @@ class QuestionAsks:
                     "lands_with": {
                         "permission": "app.hitl.permission.PermissionApprovals",
                         "plan_approval": "app.hitl.plans.PlanModes",
-                        "elicitation": "T11.x",
+                        "elicitation": "app.mcp.elicitation.Elicitations",
                     }.get(prior.type, "a later milestone"),
                 },
             )

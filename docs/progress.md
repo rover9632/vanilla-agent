@@ -20,9 +20,36 @@
 
 - **2026-12-15 r3.92**：**T11.2 跟进 + T11.3 ✅ —— MCP 工具桥接**。`MCPClients` 加 `epoch`（目录变更计数，T11.2 片预留的缓存键面）；`ClientLike` 协议补 `call_tool`。新 `app/mcp/bridge.py`：`build_mcp_specs` + `McpToolBridge`（`ToolRegistries` 缓存键改 `(version, mcp-epoch)`——目录变化只影响未来 run，`app.agent` 经结构协议认识桥、不 import `app.mcp`）；名字 sanitize/collision-drop 带具名 finding；**权限矩阵** fail-closed：destructiveHint⇒write+destructive、readOnlyHint⇒read 且 `read_only=True` 仅在 `requires_approval:false` 的 server、无 hint⇒network；handler 按原始名调用、断连/异常/isError 统一落 `ok=False`→`failed/handler_error`（无新失败码）；结果归一为单条文本（image/audio/blob 具名定量占位、base64 不进 context、structuredContent 仅补空）。fixture 加 `fail` 工具（走 SDK 的 `ToolError`＝isError 通道，崩溃文本留服务器侧的语义写进注释）。SDK 2.x 属性名坑（snake_case 是 Python 属性、alias 读不得）钉进注释与用例。见 §2 T11.3 行。
 
-- **当前状态（2026-12-15，M11 进行中）**：**76 / 92 TODO 完成**，下一项 **T11.4**（`mcp/elicitation.py`：elicitation→interrupt、sampling 明确拒绝，待批）。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M10 的 T10.4b（`todo_write`）经用户明示暂缓。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉"出厂图片门关闭"姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 T11.1 改动的 HEAD 上复现，第三例同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
+- **2026-12-16 r3.93**：**T11.4 ✅ —— elicitation→interrupt，sampling 明确拒绝**。关联问题先实测定调（真 stdio 上 legacy 回调读不到调用方 contextvar；modern era 对经典 back-channel 直接拒），用户圈定 **slot+锁**：新 `app/mcp/elicitation.py`（每 server in-flight 槽 + 调用锁；回调投递、**run task** 走 `raise_interrupt`、答案经私有 future 送回）。`prompts.py` 加 `ElicitationPrompt/Field/Answer` + 有界拍平（typed-array 的 options 在 `items` 里——修过；非 http(s) url 与认不出的 shape 回 ErrorData 不出空卡）；`answers.py` 接第四类（`_UNIMPLEMENTED` 清空、带 scope 400 同 question 判）；`MCPClients.call_tool` 走 drive、注册回调即宣告 elicitation capability、sampling 留 SDK 默认拒绝；main 双端接线；前端 elicitation 卡片（form 逐型渲染 + URL 确认 + 发送前把关）。§7 resolve 行同步改口。见 §2 T11.4 行。
+
+- **当前状态（2026-12-16，M11 进行中）**：**77 / 92 TODO 完成**，下一项 **T11.5**（`GET /mcp/status` + `docs/mcp.md`，待批）。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M10 的 T10.4b（`todo_write`）经用户明示暂缓。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉"出厂图片门关闭"姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 T11.1 改动的 HEAD 上复现，第三例同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
 
 ## 2. 已完成 TODO 的实现与验证记录（M11）
+
+### M11 T11.4：elicitation 走前端 —— 槽与锁把收包 task 的问题交还给 run 自己问
+
+- **任务要求**：§9 T11.4 行——`mcp/elicitation.py`：server→client elicitation 映射为 interrupt；`sampling` 明确 unsupported（返回清晰错误而非静默）。验收：elicitation 走前端审批并回填；sampling 请求返回预期错误。
+
+- **开工前的实测定调**（写进 `elicitation.py` 模块 docstring，决定整个形态）：
+  - **legacy 模式下回调不在调用方 task 里**：真 stdio 传输上，session 的收包 dispatcher task 于 connect 时创建；`call_tool` 外围 set 的 contextvar 在回调里读得 `None`（内存传输"看得见"是假象——同进程共享 task tree 的产物，教训：**关联必须在真传输上证**。
+  - **切 modern 不是出路**：`mode="auto"` 下经典 server 的 `elicitation/create` back-channel 被 SDK 直拒（"no back-channel for server-initiated requests"）；T11.2 的 `mode="legacy"` 三理由原样成立。
+  - 结论：run 归属必须在我们的层垫——用户圈定 **slot+锁**（代价：同一 server 的 MCP 调用跨 run 串行；elicitation 罕见且人驱动，实际几乎不可见；跨 server 与 builtin 不受影响）。
+  - **invariant #1 是这次设计的裁判**：`raise_interrupt` 的 caller contract 写明"必须跑在 run 自己的 task 里"（状态翻转与事件宣告都是己方动作）——回调 task 顺手 raise 在最开始就是禁路，slot 方案不是为了优雅，是为了这条不变量。
+
+- **实现口径**：
+  - **两段式会合**：`callback_for(server)`（session task 侧）把 `(params, future)` 投进该 server 的槽并 await——槽不在（只可能是非 call_tool 触发的请求）就回 `ErrorData` 说明原委；`drive(server, run_ctx, invoke)`（**run task 侧**，bridge handler 经 `MCPClients.call_tool` 进入）持 per-server `asyncio.Lock` 装槽、起 `invoke()`、循环 `asyncio.wait(call_task, queue_get)`：调用先到就撤 getter 返回，请求先到就 `_park`（真 `raise_interrupt`，run task 里），行 settled 后把 SDK 形状的 `ElicitResult` set 回 future。
+  - **收口规则**：`finally` 里未回答的 outstanding future 一律 `action:"cancel"`（回调永不胜出调用而活）；行 expired/cancelled 对 server 都译作 `cancel`——server 只需要一句"人没答"，差别住在行里给审计读；dispatcher 的 per-call `timeout_s` 天然罩住整段人等待（工具调用就是被计时的单元；刻意不开 self_bounded——T8 那条豁免属于自己握有耐久期限的等待）。
+  - **拍平即消毒**：`elicit_prompt` 把远端 schema 读成 bounded 文档（message 1024、字段 16、选项 32、名字 64；**typed-array 的 options 住在 `items` 里**——spec 把它放那里，读错层就全体 opaque；非 http(s) 的 url、认不出的 mode/shape ⇒ `ErrorData`，**不出空卡**——空卡的 accept 按钮等于替用户签字）。opaque 字段保留可见但拒绝 accept（required 且 opaque ⇒ 卡片明说只能 decline）。
+  - **resolve 侧与 §7 同步改口**：`ElicitationAnswer{action, content?}` 先过形状再过**行上存的 prompt**（required/未知键/类型/枚举/数值边界；`isinstance(True, int)` 老坑按 bool-first 挡；URL 带 content 400）；带 `scope` 一律 400（与 question 同判）。`answers.py` 的第四类接上，`_UNIMPLEMENTED` 清空但机制留着（下一类仍会被点名）；旧的两处"elicitation＝未接门"钉桩按新契约重钉——questions 套件改为"harness 没接该缆线 ⇒ 具名拒绝 reason"、真 app hitl e2e 改为"已路由：坏 body 与不可读 prompt 各 400、好 accept 200 recorded"（存量 prompt 不可读的行以 400 收口，不让 500 冒头）。
+  - **capability 的两半**：注册 elicitation 回调即让 SDK 在握手里宣告该能力（不宣告则守规矩的 server 压根不问）；sampling 反向——**留 SDK 默认**：不宣告、来了就 `INVALID_REQUEST "Sampling not supported"`。fixture 的 `sample` 工具把这句 refusal 原样带进 tool 结果，e2e 断言的是"错误是一句话，不是沉默"。
+  - **前端**：`interrupts.ts` 新增 `elicitation` 卡片（form/url 两态逐字段窄化，认不出 ⇒ 无按钮的 unreadable，沿用 T8.5 纪律）+ `elicitationBody`（accept 才带 content，别的动作什么都不带）；`ApprovalCard.tsx` 的 `ElicitationBody`：enum→select、typed-array→复选组、number/integer 边沿**发送前**把关（提交后吃 400 是坏产品）、URL 模式渲染带 `rel="noreferrer"` 的外链、server 消息按纯文本渲染（测试里那个 `<b>` 活着到 HTML 转义即证据）。
+
+- **验证**：`test_mcp_elicitation.py` **13 例**（真 sqlite + 真 `InterruptService`：form 往返、decline、URL 无 content、七种坏 answer 逐条 400 且行仍 pending、跨 principal 404、replay 幂等、无槽回调 ErrorData 且零行、不可拍平请求不出卡、drive 取消收口、per-server 锁串行、拍平 bounds、sampling 默认文案在场）+ `test_mcp_elicitation_e2e.py` **4 例**（真子进程两段式：先批 network-kind 调用再答表单 → `picked:green`；visit URL 态（带 content 在 HTTP 面真 400）；sample 无 elicitation 卡且结果含 "Sampling not supported"；decline → `action:decline`）；web +8 用例（三态解析 + 四态渲染，含 unreadable 无按钮），`make web-check` 全链绿（vitest **331**）；全仓 hermetic 除 §1 记账的三例预存在失败外全绿；`make lint`（ruff check/format、全项目 pyright **0 error**）；config-check 0 error；gen-ts **无漂移 550 行**——elicitation 的 prompt/response 走 `Interrupt.prompt: dict` 的既有窄化通道，本片**没有**新增 WIRE 模型（"新 kind 不必新线型"是 §6/§7 当年留 dict 的兑现）。
+
+- **交下去的账**：
+  - **T11.5**：status 面把 parked elicitation 数并进去（"连接活着但慢着"的信号）；`docs/mcp.md` 必须写两条代价——**同一 server 的调用串行** 与 **elicitation 的人等待计入工具调用超时**——外加 sampling 是既定不做；§7 行的 elicitation 语义已改口，端点文档与之对齐。
+  - **并发升级路径**（若将来嫌 per-server 锁太粗）：现代 era 把输入请求嵌在 `call_tool` 返回值里（调用方 task 驱动，关联免费）——但那是 server 侧的选择；等生态迁移再连同 mode 决定一起重开。
+  - **重启语义**（写明而非暗示）：回调 future 是进程记忆；进程死回调随会话一同死，boot sweep 把行过期；resume 重派调用、server 重新问——与权限等待的重启姿态一致。
 
 ### M11 T11.3：MCP 工具桥接 —— 名字是权限语法，注解是证词不是钥匙
 

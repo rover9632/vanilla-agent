@@ -368,8 +368,15 @@ async def test_stdio_fixture_connects_lists_and_stops_cleanly(
 
     (status,) = mcp.status()
     assert status.health is MCPServerHealth.CONNECTED
-    assert status.tool_count == 3
-    assert {t.name for t in mcp.tools("fixture")} == {"echo", "wipe", "fail"}
+    assert status.tool_count == 6
+    assert {t.name for t in mcp.tools("fixture")} == {
+        "echo",
+        "wipe",
+        "fail",
+        "pick",
+        "visit",
+        "sample",
+    }
     pid = read_pid(pid_file)
     assert pid is not None and alive(pid)
 
@@ -401,7 +408,7 @@ async def test_stdio_child_killed_reconnects(tmp_path: Path) -> None:
     pid2 = read_pid(pid_file)
     assert pid2 is not None
     (status,) = mcp.status()
-    assert status.tool_count == 3 and status.attempts >= 1
+    assert status.tool_count == 6 and status.attempts >= 1
     await mcp.stop()
     await wait_until(lambda: not alive(pid2), 5.0, "reconnected child reaped too")
 

@@ -55,6 +55,14 @@ class StubManager:
     def client(self, name: str) -> Any | None:
         return self.clients.get(name)
 
+    async def call_tool(
+        self, server: str, tool: str, arguments: dict[str, Any], *, run: Any = None
+    ) -> Any | None:
+        client = self.clients.get(server)
+        if client is None:
+            return None
+        return await client.call_tool(tool, arguments)
+
 
 class StubClient:
     def __init__(self, results: list[Any], raises: BaseException | None = None) -> None:
@@ -149,6 +157,14 @@ def normalize(*args: Any, **kwargs: Any) -> Any:
     kwargs.setdefault("server", "demo")
     kwargs.setdefault("tool", "t")
     return normalize_call_result(*args, **kwargs)
+
+
+class CtxShim:
+    """The three attributes the handler reads off ToolContext (T11.4)."""
+
+    principal = object()
+    thread_id = "thread-1"
+    run_id = "run-1"
 
 
 class BlockShim:
@@ -348,16 +364,16 @@ async def test_handler_addresses_raw_name_and_survives_absence() -> None:
     client = cast(StubClient, manager.clients["demo"])
     client.results = [result(types.TextContent(type="text", text="DATA"))]
 
-    out = await handler(cast(Any, object()), {"x": "1"})
+    out = await handler(cast(Any, CtxShim()), {"x": "1"})
     assert out.ok and out.content == "DATA"
     assert client.calls == [("read.file", {"x": "1"})]  # RAW name, not the wire name
 
     del manager.clients["demo"]  # disconnected between registration and call
-    out = await handler(cast(Any, object()), {"x": "2"})
+    out = await handler(cast(Any, CtxShim()), {"x": "2"})
     assert out.ok is False and "not connected" in out.content
 
     manager.clients["demo"] = StubClient([], raises=ConnectionError("pipe died"))
-    out = await handler(cast(Any, object()), {"x": "3"})
+    out = await handler(cast(Any, CtxShim()), {"x": "3"})
     assert out.ok is False and "ConnectionError" in out.content
 
 
@@ -368,7 +384,7 @@ async def test_handler_error_text_is_length_bounded() -> None:
     specs, _ = build_mcp_specs(manager, snap_for("demo"))
     handler = specs[0].handler
     assert handler is not None
-    out = await handler(cast(Any, object()), {})
+    out = await handler(cast(Any, CtxShim()), {})
     assert out.ok is False and len(out.content) < 400
 
 

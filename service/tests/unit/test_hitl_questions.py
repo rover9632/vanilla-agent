@@ -630,13 +630,19 @@ def test_the_replies_value_refuses_incoherent_reports() -> None:
         )
 
 
-async def test_an_unrouted_kind_names_the_milestone_that_answers_it(h: Harness) -> None:
+async def test_an_unwired_channel_refuses_by_name(h: Harness) -> None:
+    # This questions harness wires permission + question but NOT the elicitation
+    # channel (the T11.4 handler). A row of a kind whose handler is absent is
+    # refused by name with the reason, never silently answered by a stranger —
+    # the same posture as a plan_approval row against a harness without plans.
     created = await h.interrupts.create(
         U1, RUN_ID, type="elicitation", prompt={"schema": {}}, timeout_s=60.0
     )
     with pytest.raises(InvalidRequestError) as excinfo:
-        await h.answers.answer(U1, created.id, response={"approved": True})
-    assert excinfo.value.details["lands_with"] == "T11.x"  # type: ignore[attr-defined]
+        await h.answers.answer(U1, created.id, response={"action": "decline"})
+    details = excinfo.value.details  # type: ignore[attr-defined]
+    assert details["interrupt_type"] == "elicitation"
+    assert details["reason"] == "no Elicitations channel was wired"
 
 
 async def test_a_question_is_not_answered_by_the_approval_handler(h: Harness) -> None:

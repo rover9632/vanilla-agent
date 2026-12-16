@@ -31,6 +31,7 @@ import {
   outcomesFor,
   parkedCall,
   pendingFor,
+  elicitationBody,
   permissionBody,
   planBody,
   questionBody,
@@ -268,23 +269,87 @@ describe("narrowing a prompt into a card", () => {
     expect(card.kind).toBe("unreadable");
   });
 
-  it("gives elicitation a card with no buttons and names why", () => {
-    // §7 routes four kinds and `answers.py` refuses the fourth until T11.x; the tray must
-    // show that the wait exists rather than hiding it.
+  it("renders a form elicitation as an answerable card (T11.4)", () => {
     const card = cardFor(
       makeInterrupt({
         type: "elicitation",
         toolCallId: null,
-        prompt: { any: 1 },
+        prompt: {
+          server: "fs-demo",
+          mode: "form",
+          message: "choose a color",
+          fields: [
+            {
+              name: "color",
+              label: "Color",
+              type: "enum",
+              required: true,
+              options: ["red", "green"],
+              minimum: null,
+              maximum: null,
+            },
+            {
+              name: "note",
+              label: "Note",
+              type: "string",
+              required: false,
+              options: [],
+              minimum: null,
+              maximum: null,
+            },
+          ],
+          url: null,
+        },
       }),
     );
-    expect(card.kind).toBe("unreadable");
-    // The sentence is for the person looking at it: what the wait is, that this screen
-    // cannot answer it, and that it stays pending rather than vanishing. A milestone number
-    // would be a developer-facing fact in a user-facing card.
-    expect(card.kind === "unreadable" && card.detail).toContain(
-      "cannot be answered from the chat yet",
+    expect(card.kind).toBe("elicitation");
+    if (card.kind !== "elicitation") return;
+    expect(card.server).toBe("fs-demo");
+    expect(card.mode).toBe("form");
+    expect(card.fields.map((f) => f.name)).toEqual(["color", "note"]);
+    expect(card.fields[0].options).toEqual(["red", "green"]);
+    // The card carries exactly the declared fields — nothing invented, nothing echoed.
+    expect(JSON.stringify(card)).not.toContain("argv");
+  });
+
+  it("renders a URL elicitation and refuses non-http targets structurally server-side", () => {
+    const card = cardFor(
+      makeInterrupt({
+        type: "elicitation",
+        toolCallId: null,
+        prompt: {
+          server: "oauth-demo",
+          mode: "url",
+          message: "approve this connection",
+          url: "https://example.test/approve",
+          fields: [],
+        },
+      }),
     );
+    expect(card.kind === "elicitation" && card.mode).toBe("url");
+    expect(card.kind === "elicitation" && card.url).toBe(
+      "https://example.test/approve",
+    );
+  });
+
+  it("gives an unreadable elicitation a card with no buttons and names why", () => {
+    // The kind is answerable now, but a row whose prompt does not parse still has to
+    // say so rather than render a half-form: approving from a card you cannot read is
+    // worse than waiting.
+    for (const prompt of [
+      { server: "s", mode: "form" }, // no message
+      { server: "s", mode: "url", message: "m" }, // no url
+      { server: "s", mode: "magic", message: "m", fields: [] }, // unknown mode
+      {
+        server: "s",
+        mode: "form",
+        message: "m",
+        fields: [{ name: "x", type: "wat" }], // unknown field type
+      },
+    ]) {
+      const card = cardFor(makeInterrupt({ type: "elicitation", prompt }));
+      expect(card.kind).toBe("unreadable");
+    }
   });
 
   it("treats a non-object prompt as unreadable rather than throwing", () => {
@@ -344,6 +409,21 @@ describe("building the /resolve body", () => {
       { index: 1, selected: [], other: null },
     ]);
     expect(body.response?.["answers"]).toEqual([{ index: 0 }, { index: 1 }]);
+  });
+
+  it("elicitation: accept carries content, every other action carries none", () => {
+    expect(elicitationBody("accept", { color: "green" })).toEqual({
+      response: { action: "accept", content: { color: "green" } },
+    });
+    expect(elicitationBody("accept")).toEqual({
+      response: { action: "accept" },
+    });
+    expect(elicitationBody("decline")).toEqual({
+      response: { action: "decline" },
+    });
+    expect(elicitationBody("cancel")).toEqual({
+      response: { action: "cancel" },
+    });
   });
 
   it("omits the mode from a plan denial and includes it on an approval", () => {

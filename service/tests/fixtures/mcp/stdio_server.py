@@ -17,9 +17,15 @@ from __future__ import annotations
 import asyncio
 import os
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import SamplingMessage, TextContent, ToolAnnotations
+from pydantic import BaseModel
+
+
+class ColorSchema(BaseModel):
+    color: str = "red"
+
 
 server = MCPServer("vanilla-test-fixture")
 
@@ -52,6 +58,45 @@ def fail(why: str = "boom") -> str:
     # reach the client as CallToolResult(isError=True). A crash (bare
     # RuntimeError) would stay server-side by design — this tool tests words.
     raise ToolError(f"fixture failure: {why}")
+
+
+@server.tool(
+    name="pick",
+    description="Asks the user to pick a color via a form elicitation.",
+)
+async def pick(ctx: Context) -> str:
+    r = await ctx.elicit("choose a color", ColorSchema)
+    if r.action == "accept":
+        chosen = getattr(r, "data", None) or getattr(r, "content", None)
+        color = getattr(chosen, "color", None) if chosen is not None else None
+        return f"picked:{color}"
+    return f"action:{r.action}"
+
+
+@server.tool(
+    name="visit",
+    description="Asks the user to consent to a URL via URL-mode elicitation.",
+)
+async def visit(ctx: Context) -> str:
+    r = await ctx.elicit_url(
+        "approve this connection", "https://example.test/approve", "el-fixture-1"
+    )
+    return f"action:{r.action}"
+
+
+@server.tool(
+    name="sample",
+    description="Attempts a sampling request; expects the client's clear refusal.",
+)
+async def sample(ctx: Context) -> str:
+    try:
+        out = await ctx.session.create_message(
+            [SamplingMessage(role="user", content=TextContent(type="text", text="hi"))],
+            max_tokens=16,
+        )
+        return f"unexpected-sampling-success:{out}"
+    except Exception as exc:  # noqa: BLE001 — the refusal IS the fixture output
+        return f"sampling-refused:{type(exc).__name__}: {exc}"
 
 
 def _record_pid() -> None:
