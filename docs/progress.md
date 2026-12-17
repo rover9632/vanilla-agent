@@ -22,9 +22,32 @@
 
 - **2026-12-16 r3.93**：**T11.4 ✅ —— elicitation→interrupt，sampling 明确拒绝**。关联问题先实测定调（真 stdio 上 legacy 回调读不到调用方 contextvar；modern era 对经典 back-channel 直接拒），用户圈定 **slot+锁**：新 `app/mcp/elicitation.py`（每 server in-flight 槽 + 调用锁；回调投递、**run task** 走 `raise_interrupt`、答案经私有 future 送回）。`prompts.py` 加 `ElicitationPrompt/Field/Answer` + 有界拍平（typed-array 的 options 在 `items` 里——修过；非 http(s) url 与认不出的 shape 回 ErrorData 不出空卡）；`answers.py` 接第四类（`_UNIMPLEMENTED` 清空、带 scope 400 同 question 判）；`MCPClients.call_tool` 走 drive、注册回调即宣告 elicitation capability、sampling 留 SDK 默认拒绝；main 双端接线；前端 elicitation 卡片（form 逐型渲染 + URL 确认 + 发送前把关）。§7 resolve 行同步改口。见 §2 T11.4 行。
 
-- **当前状态（2026-12-16，M11 进行中）**：**77 / 92 TODO 完成**，下一项 **T11.5**（`GET /mcp/status` + `docs/mcp.md`，待批）。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口；④ T13.2 接住"加载次数/正文每轮付费"的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M10 的 T10.4b（`todo_write`）经用户明示暂缓。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉"出厂图片门关闭"姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 T11.1 改动的 HEAD 上复现，第三例同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
+- **2026-12-16 r3.94**：**T11.5 ✅ —— M11 收官（status 端点 + 运维文档）**。`/mcp/status` 的 T1.8 占位字段转正：`state` 扩为 `not_connected/connecting/connected/degraded`（manager 的 disabled **折进** not_connected——`enabled` 位是唯一事实）、`tool_count`/`last_error`（净化文本）来自 `MCPClients`；view 以 roster 驱动行、manager 填活状态（幽灵 entry 造不出行）；`build_router(store, mcp=None)` 可选协作者，gen-ts 再生成（union 扩宽 1 行，**M11 全程唯一一次线改动**）。新 `docs/mcp.md`：改动清单五步、§7 脱敏字段表、权限矩阵（annotations 是证词、`requires_approval` 是钥匙）、elicitation 两条明码代价 + sampling 拒绝、信任边界、七行排障表；`config/README.md` MCP 行改写成运维口径 + 指针。见 §2 T11.5 行。
+
+- **当前状态（2026-12-16，M11 收官）**：**78 / 92 TODO 完成**。M11 五片全部落地（T11.1–T11.5 ✅）；**手动验收项留用户**：按 `docs/mcp.md` 接一个真实第三方 server，核对 `/mcp/status` 与 config report 一致。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），T10.4b（`todo_write`）仍暂缓；开 M12 时按维护规则 3 把本文件 M11 各节移入 `progress-history.md`。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（M11 后语义再+1：还要并「已连 MCP 工具」，registry 的 MCP 门与桥接 findings 是现成读面）；④ T13.2 接住「加载次数/正文每轮付费」的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉「出厂图片门关闭」姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 M11 改动的 HEAD 上复现，第三例是同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
 
 ## 2. 已完成 TODO 的实现与验证记录（M11）
+
+### M11 T11.5：status 端点与运维文档 —— roster 驱动行，manager 填活状态
+
+- **任务要求**：§9 T11.5 行——`GET /mcp/status` 只读端点（server/状态/工具数/last_error）+ `docs/mcp.md`（加 server 的改动清单 = 改 `mcp.yaml` + reload；信任边界；排障）。验收：按文档手动接入一个真实 server；status 与 report 一致。
+
+- **实现口径**：
+  - **T1.8 当年留的占位字段原位转正**（`state: Literal["not_connected"]` + `tool_count`/`last_error` 空转了三个里程碑，等的就是这一刻）：`state` 值集扩为 `not_connected/connecting/connected/degraded`。**manager 的 `disabled` 健康态折进 `not_connected`**——行上已有 `enabled` 位，状态字段再复述一遍就是两个作者；`not_connected` 的语义因此是「roster 认识它、此刻没有活连接」（未启动/已关/被摘）。
+  - **join 的方向是死的**：roster（`store.current.mcp.servers`）驱动**行**，manager 按名字填活状态。幽灵 entry（reload 摘掉后 manager 里残留的名字）造不出行；manager 缺席（没接线的 harness）时整列 `not_connected`、`tool_count=None`——`None` 与 `0` 是两件事（「不知道」不是「零个工具」）。
+  - **脱敏三层，层层独立成立**：结构上模型没有 command/args/env 字段（§7 的「命令与环境变量名不外泄」是形状保证不是过滤保证）；`last_error` 在 manager 侧就已净化（异常组拆到叶、含 `://` 整段替换、300 字符封顶——T11.2 的 `_sanitize_error`，本片零新增逻辑）；e2e 对 **RAW body** 反泄漏 grep（fixture 路径、`command`、env 名、`.yaml`、`config/` 一个都不许出现）。
+  - **`build_router(store, mcp=None)`**：可选协作者，主装配传 `runtime.mcp`；capabilities 路由器的「纯 `store.current` 读」性质对 `/capabilities` 原样保留，status 是显式的第二个数据源。
+  - **`docs/mcp.md` 的写法**：每节回答一个运维问题而不是复述架构——五步改动清单（含 local overlay 与 config-check 自检）、status 字段表（含「不出现什么」）、权限矩阵（**annotations 是证词、`requires_approval` 是钥匙**这句是 T11.3 裁决的用户可读形）、elicitation 的**两条明码代价**（同 server 跨 run 串行；人等待计入工具 `timeout_s`，等不到就以超时收场、server 收到 cancel）与 sampling 的明确拒绝、信任边界（stdio server = service 权限运行、路径口径、外部输入四处消毒）、七行排障表（每行「症状→先看→常见原因」）。
+  - **`config/README.md`** 的 MCP 行从「一行占位」改写成与技能/子代理行同级的运维口径（装配期校验、requires_approval 语义、生效方式），细节指针到 `docs/mcp.md`；文件职责表的 `mcp.yaml` 行同步去掉「连接随 T11」的将来时。
+  - **线改动账**：gen-ts 再生成，`MCPServerStatus.state` union 扩宽——**M11 五个片合计唯一一次线改动**（elicitation 走 `Interrupt.prompt: dict` 的既有窄化通道、工具行走既有 `tool_call.*` 帧）。前端无组件消费此端点（`getMcpStatus` 在 api.ts 备着），CapabilitiesPanel 未动。
+
+- **验证**：`test_config_exits.py` **+1**（`test_mcp_status_joins_live_state_onto_the_roster`：ghost entry 不成行、degraded 行带净化错误、connected 行 `tool_count=3` 来自 `tools()` 而非 status 的计数——两个读面各自对账；旧 roster-truth 用例改口为「无 manager ⇒ 占位态」）；`test_mcp_bridge_e2e.py` **+2**（真子进程：`connected` + `tool_count=6` + RAW 反泄漏五连 grep；`sleep` 假 server 拖到 `degraded`，`last_error` 含 "timed out" 且 body 不含 `time.sleep`/`args`/`command`/`.yaml`）。全仓 hermetic `make test` 除 §1 待决账三例外全绿；`make lint`（ruff、全项目 pyright **0 error**）；config-check 0 error；`make gen-ts-check` 再生成后**无漂移**；`make web-check` 全链绿（vitest **331**）。**手动验收项（按文档接真实第三方 server、status 与 report 一致）留用户**——脚本化替身（fixture stdio server 全链路）已在上列用例。
+
+- **M11 整体交下去的账**（散在各片的汇总，避免收官即失忆）：
+  - **T12.4/T12.5（插件贡献 MCP server）**：manifest 的 `mcpServers[]` 进 merge 后，路径口径要在 **manifest 校验侧**复用 `declared_path_problems`（装配期报错优于 lifespan 降级）；`build_mcp_plan` 的 `MCPPlanError` 复读兜底仍在，但它不该是插件路径的第一道门。`enabled_tool_names`（欠账③）届时扩成「内置 ∪ 插件 ∪ 已连 MCP」，registry 的 MCP 门与桥接 findings 是现成读面。
+  - **T13.6（部署）**：systemd 单元无需为 MCP 特设——stdio 子进程随连接关闭被 SDK 回收（进程树 terminate），`WorkingDirectory` 与 plan 的 `cwd` 冗余但无害；`docs/mcp.md` 的排障表已按「服务日志 + status 端点」两个入口写。
+  - **T13.7（安全演练）**：三个新演练候选——elicitation 表单的注入面（server 文案进审批卡，React text 语义已挡 tag，但值得一次红队过）、per-server 锁的饥饿（一个 park 住的 elicitation 卡死同 server 所有 run 直到工具超时）、`last_error` 净化规则的绕过样本（含 `://` 才替换——不带 scheme 的敏感串是已知残余）。
+  - **SDK 升级时**：`mode="legacy"` + ping 探针 + 窄化的 deprecation 过滤（`clients.py` 顶部）是一组耦合决定；`elicitation` 的 slot+锁方案绑在「回调不在调用方 task」这个实测事实上，现代 era 的 server 若普及 input_required 嵌回路径，关联可以免费——届时连同 mode 一起重开（`elicitation.py` 模块 docstring 有全部实测依据）。
 
 ### M11 T11.4：elicitation 走前端 —— 槽与锁把收包 task 的问题交还给 run 自己问
 

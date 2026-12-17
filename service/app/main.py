@@ -653,7 +653,7 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
             secure_cookie=runtime.env.session_cookie_secure,
         )
     )
-    api.include_router(build_capabilities_router(runtime.store))
+    api.include_router(build_capabilities_router(runtime.store, mcp=runtime.mcp))
     # T5.2b's routes. Repositories are rebuilt here rather than carried on `Runtime`:
     # they are stateless wrappers over the one shared `SqliteDatabase` handle, so a
     # second instance shares everything that matters (the writer thread, the read pool,

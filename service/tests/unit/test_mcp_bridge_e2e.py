@@ -264,3 +264,85 @@ async def test_server_side_failure_is_a_tool_call_failed_frame(
         assert [f for f in frames if f.get("event") == "run.finished"]
     finally:
         await teardown(app, runtime)
+
+
+# ---------------------------------------------------------------------------
+# GET /mcp/status (T11.5): live state on the wire, roster redaction intact
+# ---------------------------------------------------------------------------
+
+
+async def test_status_endpoint_reports_the_live_connection_redacted(
+    tmp_path: Path,
+) -> None:
+    app, runtime, _provider, user = await boot_mcp(tmp_path, requires_approval=False)
+    try:
+        response = await user.get("/mcp/status")
+        assert response.status_code == 200, response.text
+        raw = response.text
+        rows = {row["name"]: row for row in response.json()}
+        assert set(rows) == {"demo"}
+        demo = rows["demo"]
+        assert demo["state"] == "connected"
+        assert demo["tool_count"] == 6
+        assert demo["transport"] == "stdio"
+        assert demo["last_error"] is None
+        # §7's red line, on the RAW body: no launch line, no env names, no paths
+        for leak in (
+            "stdio_server.py",
+            "command",
+            "VANILLA_FIXTURE",
+            ".yaml",
+            "config/",
+        ):
+            assert leak not in raw, leak
+    finally:
+        await teardown(app, runtime)
+
+
+async def test_status_endpoint_shows_degraded_with_a_sanitized_error(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    (config / "mcp.yaml").write_text(
+        "connect_timeout_s: 1\n"
+        "servers:\n"
+        "  - name: hang\n"
+        "    transport: stdio\n"
+        f"    command: {sys.executable}\n"
+        "    args: ['-c', 'import time; time.sleep(120)']\n",
+        encoding="utf-8",
+    )
+    env = EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
+    provider = Scripts()
+    app, runtime = await boot(env, provider)
+    client = open_client(app)
+    user = await sign_in(client, "ada@example.test")
+    await runtime.mcp.start()
+    try:
+        deadline = time.monotonic() + 30.0
+        row = None
+        response = None
+        while time.monotonic() < deadline:
+            response = await user.get("/mcp/status")
+            row = response.json()[0]
+            if row["state"] == "degraded":
+                break
+            await asyncio.sleep(0.1)
+        assert row is not None and row["state"] == "degraded"
+        assert response is not None
+        assert "timed out" in (row["last_error"] or "").lower()
+        # the sanitized error names the failure, never the launch line
+        raw = response.text
+        for leak in ("time.sleep", "args", "command", ".yaml"):
+            assert leak not in raw, leak
+    finally:
+        await teardown(app, runtime)

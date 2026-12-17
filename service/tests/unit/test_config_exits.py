@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -114,11 +115,12 @@ async def boot(tmp_path: Path) -> ConfigStore:
     )
 
 
-def client_for(store: ConfigStore) -> TestClient:
-    # T10.1: the capabilities router takes the store and nothing else — every row is a
-    # read of ``store.current``, so there is no path argument left to pass.
+def client_for(store: ConfigStore, mcp: Any = None) -> TestClient:
+    # T10.1 made the capabilities rows pure reads of ``store.current``; T11.5 adds one
+    # optional collaborator — the live connection manager — which the status view joins
+    # onto the roster by name.
     app = FastAPI()
-    app.include_router(build_router(store))
+    app.include_router(build_router(store, mcp=mcp))
     return TestClient(app)
 
 
@@ -278,9 +280,64 @@ async def test_mcp_status_reports_roster_truth_only(tmp_path: Path) -> None:
     assert [s["name"] for s in data] == ["fs-demo", "remote-demo"]
     assert data[0]["transport"] == "stdio"
     assert data[0]["requires_approval"] is True
-    # live state lands with T11.2; until then the placeholder is explicit
+    # no manager wired: the roster renders with the honest placeholder state,
+    # and tool_count stays null rather than claiming zero tools
     assert all(s["state"] == "not_connected" for s in data)
     assert all(s["tool_count"] is None for s in data)
+
+
+async def test_mcp_status_joins_live_state_onto_the_roster(tmp_path: Path) -> None:
+    """T11.5's join: the roster drives the ROWS, the manager fills state/counts/errors.
+    A disabled entry folds to ``not_connected`` (the ``enabled`` bit owns that fact),
+    an unknown live entry cannot invent a row, and the red line still holds: nothing
+    from the plan (command/args/env names) may ride the joined fields."""
+    from types import SimpleNamespace
+
+    tree = make_tree(tmp_path)
+    store = await boot(tree)
+
+    class FakeManager:
+        def status(self):
+            return [
+                SimpleNamespace(
+                    name="fs-demo",
+                    health=SimpleNamespace(value="connected"),
+                    tool_count=3,
+                    attempts=1,
+                    last_error=None,
+                    connected_at=None,
+                ),
+                SimpleNamespace(
+                    name="remote-demo",
+                    health=SimpleNamespace(value="degraded"),
+                    tool_count=0,
+                    attempts=2,
+                    last_error="MCPError: Request 'initialize' timed out",
+                    connected_at=None,
+                ),
+                SimpleNamespace(
+                    name="ghost",
+                    health=SimpleNamespace(value="connected"),
+                    tool_count=9,
+                    attempts=0,
+                    last_error=None,
+                    connected_at=None,
+                ),
+            ]
+
+        def tools(self, name):
+            return {"fs-demo": ("a", "b", "c")}.get(name, ())
+
+    data = client_for(store, mcp=FakeManager()).get("/mcp/status").json()
+    by_name = {row["name"]: row for row in data}
+    assert set(by_name) == {"fs-demo", "remote-demo"}  # ghost cannot invent a row
+    assert by_name["fs-demo"]["state"] == "connected"
+    assert by_name["fs-demo"]["tool_count"] == 3
+    assert by_name["remote-demo"]["state"] == "degraded"
+    assert by_name["remote-demo"]["last_error"] == (
+        "MCPError: Request 'initialize' timed out"
+    )
+    assert by_name["remote-demo"]["tool_count"] == 0
 
 
 def test_capability_tools_are_a_subset_of_the_catalog_names() -> None:

@@ -34,9 +34,14 @@ The consequence for the router's shape: it needs no filesystem arguments any mor
 `agents/` directory per request; with `AgentIndex` in the snapshot the last reader is
 gone, so `GET /capabilities` is now a pure read of `store.current`.
 
-* `/mcp/status` carries roster truth only (name/transport/enabled/
-  approval); live connection state, tool counts and last-error arrive
-  with the client lifecycle (T11.2).
+* `/mcp/status` joins two truths per server (T11.5): the ROSTER (what the
+  generation's files say — name/transport/enabled/approval, read from
+  ``store.current``) and the LIVE state (what the connections are doing right
+  now — ``MCPClients``' health, catalog count, sanitized last error). A server
+  the roster knows but the manager has no live entry for reads
+  ``not_connected``; the reverse (a live entry the roster lost) cannot render,
+  because the roster drives the rows — a server removed by reload disappears
+  from this view with its generation, which is the honest reading.
 
 The routers read ``store.current`` per request: after a SIGHUP reload the
 very next call reflects the new generation, while executing runs keep
@@ -45,7 +50,7 @@ theirs (invariant #6).
 
 from __future__ import annotations
 
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -53,6 +58,9 @@ from pydantic import BaseModel
 from app.config.snapshot import ConfigStore
 from app.tools.base import ToolSpec
 from app.tools.builtin import BUILTIN_TOOL_SPECS
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only (PEP 563)
+    from app.mcp.clients import MCPClients
 
 # ---------------------------------------------------------------------------
 # Builtin tools, derived from their specs (T6.8)
@@ -135,8 +143,15 @@ class MCPServerStatus(BaseModel):
     transport: Literal["stdio", "streamable_http"]
     enabled: bool
     requires_approval: bool
-    #: live states (connected / counts / errors) arrive with T11.2.
-    state: Literal["not_connected"] = "not_connected"
+    #: Live state (T11.5), from :class:`app.mcp.clients.MCPClients`:
+    #: ``not_connected`` = rostered but no live entry (disabled, not yet
+    #: started, or removed); the manager's ``disabled`` health folds into it —
+    #: the row's own ``enabled`` bit is the fact, the state must not restate
+    #: it as a second truth. ``last_error`` is the manager's SANITIZED text
+    #: (§7: no command line, no env names, no endpoint details).
+    state: Literal["not_connected", "connecting", "connected", "degraded"] = (
+        "not_connected"
+    )
     tool_count: int | None = None
     last_error: str | None = None
 
@@ -183,19 +198,44 @@ def capabilities_view(store: ConfigStore) -> CapabilitiesResponse:
     return CapabilitiesResponse(tools=tools, skills=skills, agents=agents)
 
 
-def mcp_status_view(store: ConfigStore) -> list[MCPServerStatus]:
-    return [
-        MCPServerStatus(
-            name=server.name,
-            transport=server.transport.value,
-            enabled=server.enabled,
-            requires_approval=server.requires_approval,
+#: Live-state vocabulary this view publishes; ``disabled`` is deliberately
+#: absent (the row's ``enabled`` bit owns that fact).
+_STATE_TO_WIRE: Final[dict[str, str]] = {
+    "connecting": "connecting",
+    "connected": "connected",
+    "degraded": "degraded",
+}
+
+
+def mcp_status_view(
+    store: ConfigStore, manager: MCPClients | None = None
+) -> list[MCPServerStatus]:
+    live = {s.name: s for s in manager.status()} if manager is not None else {}
+    rows: list[MCPServerStatus] = []
+    for server in store.current.mcp.servers:
+        health = live.get(server.name)
+        state = (
+            _STATE_TO_WIRE.get(health.health.value, "not_connected")
+            if health
+            else "not_connected"
         )
-        for server in store.current.mcp.servers
-    ]
+        rows.append(
+            MCPServerStatus(
+                name=server.name,
+                transport=server.transport.value,
+                enabled=server.enabled,
+                requires_approval=server.requires_approval,
+                state=state,  # type: ignore[arg-type]  # literal-checked by the map
+                tool_count=len(manager.tools(server.name))
+                if manager is not None
+                else None,
+                last_error=health.last_error if health is not None else None,
+            )
+        )
+    return rows
 
 
-def build_router(store: ConfigStore) -> APIRouter:
+def build_router(store: ConfigStore, mcp: MCPClients | None = None) -> APIRouter:
     """Read-only routers. Mount them FIRST when assembling `app.main`
     (T5.2) and let the session/CSRF middleware (T3) wrap them — §7's
     exemption whitelist is only `login/register/healthz`; these endpoints
@@ -213,6 +253,6 @@ def build_router(store: ConfigStore) -> APIRouter:
 
     @router.get("/mcp/status", response_model=list[MCPServerStatus])
     async def mcp_status() -> list[MCPServerStatus]:
-        return mcp_status_view(store)
+        return mcp_status_view(store, mcp)
 
     return router

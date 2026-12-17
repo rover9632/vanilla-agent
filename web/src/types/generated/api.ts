@@ -217,7 +217,7 @@ export interface MCPServerStatus {
   transport: "stdio" | "streamable_http";
   enabled: boolean;
   requires_approval: boolean;
-  state: "not_connected";
+  state: "not_connected" | "connecting" | "connected" | "degraded";
   tool_count: number | null;
   last_error: string | null;
 }
