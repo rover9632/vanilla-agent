@@ -230,6 +230,7 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "base_image",
         "pip_index_url",
         "apt_mirror",
+        "build_proxy",
     },
     RegistrationConfig: {"open", "per_ip_rate", "per_ip_daily"},
     LoginConfig: {

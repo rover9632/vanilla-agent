@@ -355,6 +355,11 @@ class SandboxConfig(BaseModel):
     base_image: NonEmptyStr | None = None
     pip_index_url: HttpUrlStr | None = None
     apt_mirror: HttpUrlStr | None = None
+    #: Build-time curl proxy (M16, docs/sandbox.md §3). The field exists for
+    #: the deploy host's *local overlay*; tracked config must never set it
+    #: (deployment fact + possible userinfo credentials). Truthy-only —
+    #: unlike the mirror knobs there is no meaningful empty value.
+    build_proxy: NonEmptyStr | None = None
 
 
 class RegistrationConfig(BaseModel):

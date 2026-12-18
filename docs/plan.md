@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**82 / 96 TODO 完成**（r3.100）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），开 M12 时按维护规则 3 把本文件 M15 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**84 / 98 TODO 完成**（r3.104）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。**M16 沙箱镜像工具链扩容收官**（r3.101 插入：镜像 apt/pip 扩容 + yq Go 版钉版 + `BUILD_PROXY` 构建期代理 + 合同文档/守卫；**T16.1–T16.2 全部 ✅**；真机 `make sandbox-build` + `make test-docker` 全绿）。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），开 M12 时按维护规则 3 把本文件 M16 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14、M15）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -1146,6 +1146,23 @@ SSE 细节：
 | T15.4 | 收口：`test_tools_net.py` 涉"名单准入"的用例改按免卡语义（`deny` 模式保留全套硬拒回归）；`net.py` 模块 docstring 重写威胁模型段（残差条目移"已关闭"）；§13.2-12 关闭记录、§12 风险表"抓取内容操纵工具"行与 §8.5 第 5 条同步改口；`make test`/`make lint` 全绿。**落地**：前两项已在 T15.1/T15.2 兑现（此处只核对不留尾巴）；本片完成文档同步五处+——plan §8.4③/§8.5⑤/§5 注/§12 两行、architecture 配置表行/威胁模型/injection 加固三处、skills.md 评审清单第 6 条、`net.py` 头部段（roster≠reach 的新表述）与 `builtin/__init__.py` 指针——并修掉两处 **`docs/sandbox.md §7` 误指（实为 §6，plan 与代码注释各一处）**。两态漂移探针：出厂树改 `unlisted: deny`+denied 条目 ⇒ 全仓绿且公网 config-check 出网告警按预期消音；改回 ask+填名单（`*.` 条目须 YAML 引号——flow 序列裸 `*` 是 alias，装载器正确报为 syntax error）⇒ shipped/check/net/engine 四套绿 | 全仓 hermetic `make test` 绿（3222）、`make lint` 全绿、doc 隐私 grep 过；M15 收官 | ✅ |
 
 依赖次序：T15.1（pinning，前置）→ T15.2（门形）→ T15.3/T15.4。每项单独审批，一次只做一项。
+
+### M16 沙箱镜像工具链扩容（r3.101 插入里程碑）
+
+> 用户诉求（2026-12-18）：初始镜像只有极简 CLI + requests/httpx，agent 处理数据/
+> 文档/图片类任务处处碰壁；要求扩容 bash 工具与 Python 包（科学栈、Excel、图像等）。
+> 这是对 T6.3 时"宁缺勿滥"基线（排除科学栈/curl/wget）的**显式决策翻转**——原则保留、
+> 判定标准改变。范围审过的要点：`yq` 用 mikefarah Go 版（apt 同名包是另一方言）、
+> opencv 用 headless + `libglib2.0-0t64`（trixie 包名）、网络诊断类（nc/dnsutils/
+> iproute2）**刻意不收**——放宽网络档下它们是绕过 ADR-017 `http_fetch` 门形的裸 socket
+> 通道；mirror ARG 的默认值烘焙进 Dockerfile（裸 build 即完整），"未传=上游"的旧语义
+> 随之下线，强制上游改为显式空串覆盖。逐包取舍与体量注记住在 `docs/sandbox.md` §2 与
+> `sandbox/image/requirements.txt` 注释，不在本表重复。
+
+| ID | TODO | 验证 | 状态 |
+|---|---|---|---|
+| T16.1 | 镜像扩容 + 合同同步：`sandbox/image/Dockerfile` apt 段重写（curl/wget、xz/zip/unzip/file/tree/less/patch/procps/sqlite3、poppler-utils、pandoc、ffmpeg、fonts-noto-cjk、libglib2.0-0t64；保留 fd-find/ripgrep 契约锚点）+ yq Go 版钉 `v4.55.1` 双架构 SHA-256（对官方多哈希账本的 SHA-256 列做过实测核验）；新 `sandbox/image/requirements.txt`（30+ 包精确钉版，逐包核实存在 py3.13 可用 wheel，体量/AGPL 注记）；`app/sandbox/build.py` 注入语义改口（未传 → Dockerfile 烘焙默认；`APT_MIRROR`/`PIP_INDEX_URL` 显式空串 → 空 build-arg 强制上游；`BASE_IMAGE` 空串视同未传）+ 失败诊断建议同步 + 单测更新；`docs/sandbox.md` §2 重写为三张表（CLI/Python/刻意不装）+ §3/§4 口径、`config/settings.yaml` 注释、`scripts/sandbox_build.py` 帮助文本；新 `tests/unit/test_sandbox_image_contract.py`（§2 ↔ Dockerfile ↔ requirements 漂移守卫，hermetic）；`tests/docker/test_sandbox_image.py` 探针矩阵扩容（新 CLI 版本探针、pip 分组 import 冒烟、zip/Excel/parquet+duckdb/PDF 写读/matplotlib Agg+CJK 像素断言的功能回路、yq 方言指纹）与构建 fixture 超时上调 | hermetic：`make test` 全绿、`make lint` 全绿（ruff/pyright/config-check/gen-ts）；合同守卫对三处真相逐一咬合。**验证**：见 [progress.md](progress.md) §2 T16.1 | ✅ |
+| T16.2 | 真机验证：`make sandbox-build` 全量构建成功（apt+pip+yq 三层；验证中补 `BUILD_PROXY` 构建期 curl 代理 + 自动 `--network host`、yq 层 curl 重试/限速、`describe_build_failure` 补 yq 与 No-matching-distribution 指纹，并把个别钉版调到默认索引可解析的自洽集）；`make test-docker` 全绿（扩容后的工具链探针矩阵在 `--network none` 下逐一可跑，任何偷偷依赖网络的步骤算缺陷） | 构建实测成功（3.13GB）；`make test-docker` 全绿（用户实测；首轮 TestReconcile 2 例因先前会话残留的 label 容器占全局容量名额而红，清理后复跑绿——容量按 label 全局计数是 ADR-005 设计）。**验证**：见 [progress.md](progress.md) §2 T16.2 | ✅ |
 
 ### 延后（v1.1+，不在本计划审批范围）
 

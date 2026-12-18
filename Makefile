@@ -91,15 +91,17 @@ gen-ts-check:
 	cd service && $(UV) run python ../scripts/gen_typescript.py --check
 
 sandbox-build:
-	@# T6.3: build inputs (image_tag/base_image/apt_mirror/pip_index_url) are
-	@# resolved from settings.sandbox by the script; make vars below are
+	@# T6.3/M16: build inputs (image_tag/base_image/apt_mirror/pip_index_url)
+	@# are resolved from settings.sandbox by the script; make vars below are
 	@# explicit CLI overrides and win over config. `SANDBOX_IMAGE=` keeps
-	@# working as a tag override.
+	@# working as a tag override. `BUILD_PROXY=` (deployment fact, never
+	@# committed) reaches the build-time curl for the yq fetch.
 	cd service && $(UV) run python ../scripts/sandbox_build.py \
 		$(if $(SANDBOX_IMAGE),--tag $(SANDBOX_IMAGE)) \
 		$(if $(BASE_IMAGE),--base-image $(BASE_IMAGE)) \
 		$(if $(APT_MIRROR),--apt-mirror $(APT_MIRROR)) \
-		$(if $(PIP_INDEX_URL),--pip-index-url $(PIP_INDEX_URL))
+		$(if $(PIP_INDEX_URL),--pip-index-url $(PIP_INDEX_URL)) \
+		$(if $(BUILD_PROXY),--build-proxy $(BUILD_PROXY))
 
 test-docker:
 	@# T6.3/T6.4 的 docker 用例：需要可用的 Docker daemon，默认 `make test`

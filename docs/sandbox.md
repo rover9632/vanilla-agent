@@ -1,6 +1,6 @@
 # 沙箱镜像与运行环境
 
-> 对应 `docs/plan.md` T6.3 / ADR-005 / §8.4 / §13-D8。
+> 对应 `docs/plan.md` T6.3（初版基线）/ **M16（2026-12 工具链扩容）** / ADR-005 / §8.4 / §13-D8。
 > 本文件是**镜像工具链的合同**：这里写了什么，容器里就有什么；
 > 没写的就是没有——因为缺省的 `network_mode: none` 下运行时装不了任何东西。
 
@@ -17,20 +17,62 @@
 
 ## 2. 工具链清单
 
+> **2026-12 扩容（plan M16）**：原"宁缺勿滥"基线（排除科学栈 / curl / wget）已被
+> 显式决策翻转——数据、文档、图片处理就是这个 agent 的主工作量，"真实需求"变了，
+> 原则本身（不为想象的需求先备着）仍生效。范围是审过的：一次加齐常用面，
+> 明确**继续不装**的清单与理由见本节末。本表与 `sandbox/image/Dockerfile` +
+> `sandbox/image/requirements.txt` 是同一份合同的三个视图，
+> `tests/unit/test_sandbox_image_contract.py` 对名字与钉版做漂移守卫（hermetic，
+> `make test` 内）。
+
+### 命令行工具（apt，随 Debian stable——基础镜像现为 trixie）
+
 | 组件 | 版本口径 | 谁在用 |
 |---|---|---|
 | `bash` | Debian stable | shell 工具（T6.6 落地；权限引擎 T7.3 已接线，T8.2 起 default 模式命中属性表的 ask 会**挂起等审批**而不是终局拒绝——批准后进 handler，本部署若无容器则回答 `sandbox_unavailable`；kind=exec 是它需要审批的原因，非沙箱缺失） |
-| coreutils / grep / tar / gzip | Debian stable | 通用文件与归档操作 |
-| `find`（findutils） | Debian stable | glob 的兜底路径（T6.6 实际用 `fd`） |
+| `coreutils` / `tar` / `gzip` / `ca-certificates` | Debian stable | 通用文件与归档操作、TLS 信任根（`grep`/`sed`/`diff` 等 base 自带，不重复声明） |
+| `find`（`findutils`） | Debian stable | glob 的兜底路径（T6.6 实际用 `fd`） |
 | `git` | Debian stable | 仓库类任务；镜像已设 system `safe.directory='*'`（bind mount 的属主与容器 uid 不同，信任边界是沙箱本身） |
-| `rg`（ripgrep） | Debian stable | `grep` 工具（T6.6 已落地，argv 直传 + `--sort path`） |
+| `rg`（`ripgrep`） | Debian stable | `grep` 工具（T6.6 已落地，argv 直传 + `--sort path`） |
 | `fd` | Debian `fd-find`，镜像内补 `fd` 软链 | `glob` 工具（T6.6 已落地） |
 | `jq` | Debian stable | JSON 处理 |
+| `yq` | **mikefarah Go 版 `v4.55.1`**，构建期下载 + SHA-256 钉死 | YAML 查询。注意方言：Debian 源的 `yq` 包是另一个同名工具（kislyuk 的 jq-wrapper），**不装它**；钉版与校验账本在 Dockerfile，换源走 `YQ_DOWNLOAD_BASE`（第 3 节） |
 | `python3` | 基础镜像 `python:3.13-slim` | 脚本执行 |
-| `requests==2.32.4` / `httpx==0.28.1` | pip 精确钉版 | agent 脚本的 HTTP 库（注意：运行期无网 ⇒ 只在显式放宽网络档时有实际意义） |
+| `xz-utils` / `zip` / `unzip` | Debian stable | 归档补全（tar/gzip 之外的 zip/xz） |
+| `file` / `tree` / `less` / `patch` / `procps` / `sqlite3` | Debian stable | 文件识别 / 目录展示 / 分页 / 打补丁 / 进程查看 / sqlite 命令行 |
+| `curl` / `wget` | Debian stable | agent 脚本的 HTTP 客户端（两者都备：脚本惯用不一）。**只在显式放宽网络档时可达**；agent 本体的出网政策仍走 `http_fetch` 门形（ADR-017），见第 6 节的不对称说明 |
+| `libglib2.0-0t64` | Debian stable | `import cv2` 的运行库（trixie 起包名带 `t64`；bookworm 系基础镜像需换旧名） |
+| `poppler-utils` | Debian stable | `pdftotext`/`pdftoppm` CLI 兜底（Python 侧见 PyMuPDF/pypdf 行） |
+| `pandoc` | Debian stable | 文档格式转换通用件（体量 ~100 MB，装它是因为"格式互转"是高频文档任务） |
+| `ffmpeg` | Debian stable | 音视频处理（**本清单最大的 apt 项**，~250–350 MB；砍它的理由只在镜像体量吃紧时成立） |
+| `fonts-noto-cjk` | Debian stable | 中文字体：matplotlib/Pillow/ffmpeg 渲染中文文本，缺了出方框（~90–150 MB） |
 
-刻意**不装**的（宁缺勿滥，§1.2）：pandas/numpy 科学栈、node/npm、curl/wget、
-编译工具链（gcc/make）。有真实需求时按第 7 节的动作加，不是先验地备着。
+### Python 包（pip 精确钉版；单一事实源是 `sandbox/image/requirements.txt`）
+
+| 组 | 组件（=钉版） | 备注 |
+|---|---|---|
+| 数据 | `numpy==2.5.5`、`pandas==3.1.2`、`scipy==1.18.1`、`pyarrow==26.0.1`、`duckdb==2.0.1` | pandas 是 **3.x**（CoW/字符串 dtype 语义与 2.x 有差）；polars 评估后不收（与 pandas+duckdb 重叠） |
+| Excel/表 | `openpyxl==3.1.5`、`xlsxwriter==3.3.6`、`python-calamine==0.10.0` | 读主力 calamine（含 .xls，xlrd 退役不收）；富格式写 xlsxwriter |
+| 图像 | `Pillow==13.0.0`、`opencv-python-headless==5.1.0.95`、`scikit-image==0.26.0`、`imageio==2.38.2` | opencv 用 **headless** 变体（免 libGL/Mesa 百 MB 级依赖），需上面的 `libglib2.0-0t64` |
+| 文档 | `python-docx==1.2.0`、`python-pptx==1.0.2`、`PyMuPDF==2.2`、`pypdf==7.4.0`、`reportlab==5.1.3` | **PyMuPDF 是 AGPL-3.0**（内部使用无碍；镜像本身若对外分发要先复核）；pdfplumber 不收（与 PyMuPDF 重叠） |
+| Web/HTML | `requests==2.32.4`、`httpx==0.28.1`、`beautifulsoup4==4.15.0`、`lxml==6.2.1`、`trafilatura==2.4.0` | 运行期无网 ⇒ HTTP 库只在放宽档有意义；bs4/trafilatura 对本地 HTML 缓存文件离线可用；aiohttp 不收（httpx 已覆盖异步） |
+| 格式 | `orjson==3.13.0`、`PyYAML==6.0.5`、`jsonschema==4.26.0` | pydantic 刻意不收——那是服务层建模，沙箱脚本校验数据用 jsonschema |
+| 可视化 | `matplotlib==3.11.2`、`plotly==7.2.0`、`tabulate==0.10.0` | plotly 不出静态图（不收 kaleido，产物走 HTML 路线）；中文渲染靠 `fonts-noto-cjk` |
+| 工具 | `rich==15.0.0`、`tqdm==4.70.2`、`python-dateutil==4.0.0` | dateutil 同时是 pandas 依赖 |
+| 开发 | `pytest==9.2.0` | agent 写的代码可在沙箱内自测；ipython 不收（exec 路径非交互） |
+
+### 刻意不装（2026-12 扩容后仍然排除的）
+
+| 项 | 理由 |
+|---|---|
+| node/npm、其它语言运行时 | 沙箱合同只承诺 Python + shell 面 |
+| 编译工具链（gcc/make/cmake/pkg-config/build-essential） | 清单内全部包有 cp313 manylinux wheel（钉版时逐一验证过）；运行期无网也装不了需要现场编译的东西 |
+| `netcat-openbsd` / `dnsutils` / `iproute2` | 默认档 `network_mode: none` 用不上；放宽档下它们提供**绕过 `http_fetch` 卡片闸的裸 socket 出网通道**，与 ADR-017 的门形直接冲突——要装先解决这个矛盾 |
+| `gawk` | base 的 `awk`（mawk）够用，gawk 扩展语法有真实需求再加 |
+| kaleido、imagemagick、libreoffice | 各自都重；被现有组合（matplotlib/plotly-HTML/Pillow/ffmpeg/pandoc/poppler）覆盖 |
+| xlrd、pdfplumber、polars、aiohttp、pydantic、ipython、chardet | 与已收项功能重叠或场景不成立（逐条理由见上表备注） |
+
+有真实新需求时按第 7 节的动作加，不是先验地备着。
 
 镜像以非 root 用户 `agent`（uid 10001）运行，工作目录 `/work`（bind mount 自
 该用户的 workspace，见 §8.4 的跨用户文件隔离）。`/work` 之外不保证可写
@@ -46,11 +88,28 @@ make sandbox-build
 
 它调用 `scripts/sandbox_build.py`，输入按以下优先级解析（高 → 低）：
 
-1. 命令行覆盖：`make sandbox-build SANDBOX_IMAGE=<tag> BASE_IMAGE=... APT_MIRROR=... PIP_INDEX_URL=...`
-   （空串 = 显式要求用上游默认）；
+1. 命令行覆盖：`make sandbox-build SANDBOX_IMAGE=<tag> BASE_IMAGE=... APT_MIRROR=... PIP_INDEX_URL=... BUILD_PROXY=...`。
+   要**强制上游源**（`APT_MIRROR`/`PIP_INDEX_URL` 传空串 = 显式传空 build-arg，走
+   Dockerfile 的空值分支）得直接跑脚本：`sandbox_build.py --apt-mirror ""`——
+   `make` 的变量存在性测试分不出"空串"和"没给"；`BASE_IMAGE` 的空串无意义，等同未传；
 2. `config/settings.yaml` 的 `sandbox.image_tag / base_image / apt_mirror / pip_index_url`；
 3. 部署环境变量 `SANDBOX_IMAGE`（`core/env.py` 的白名单项）；
-4. `Dockerfile` 内的默认值（上游 debian / PyPI / 官方 registry）。
+4. 都未给出时不传 build-arg，落 `Dockerfile` 内烘焙的默认值——**自 2026-12 起
+   mirror ARG 的默认是参考部署的公共镜像站**（不是上游），为的是"裸 `docker build`
+   即完整"；要上游就显式传空（第 1 条）。
+
+`yq` 的下载源（`YQ_DOWNLOAD_BASE`/`YQ_VERSION`/两个 SHA-256）只活在 Dockerfile 的
+ARG 里，不经 `settings.sandbox` 注入：它的默认是上游 GitHub；到不了 GitHub 的部署
+先试 `BUILD_PROXY`（下），仍不行才 `docker build --build-arg YQ_DOWNLOAD_BASE=...`
+（路径布局要守恒）——后者是一次评审过的配置级变更。
+
+`BUILD_PROXY`（M16）：**仅构建期 curl**（yq 下载层）用的代理，缺省空 = 直连。
+`make sandbox-build BUILD_PROXY=<scheme://host:port>`（宿主代理常用形如 `socks5://127.0.0.1:<port>`）或脚本 `--build-proxy`。
+两条口径：① 代理 URL 是**部署事实**，只从命令行/本地 overlay 传，**不进跟踪的
+config 文件**，构建前打印的 sources note 也会把 URL 里的凭据段抹掉只留 scheme+host；
+② 一旦传了代理，构建命令自动加 `--network host`——构建容器在默认 bridge 网络里，
+`127.0.0.1` 是它自己而不是宿主，宿主回环代理够不着。构建期用宿主网络不触碰
+运行期隔离（容器网络仍由 `settings.sandbox.network_mode` 定死，ADR-005）。
 
 **镜像 tag 的真相是 `settings.sandbox.image_tag`**（配置级决策，随快照代际生效）；
 `DockerSandbox`（T6.4）启动容器时消费的 `SandboxLimits.image` 来自同一解析函数
@@ -82,8 +141,11 @@ make test-docker
 ```
 
 覆盖：build + `echo` 回显、非 root uid、`/work` 可写、`--network none` 下
-第 2 节全部组件可用（任何步骤偷偷依赖网络都算缺陷）、`none` 档下出网与
-DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**不对称取证**
+第 2 节全部组件可用（任何步骤偷偷依赖网络都算缺陷；M16 起按工具组 + Python
+import 冒烟 + CJK 渲染扩展了探针矩阵）、`none` 档下出网与
+DNS 确实失败、坏 mirror 构建失败且诊断指名源；`make test` 里另有
+`tests/unit/test_sandbox_image_contract.py` 守住第 2 节 ↔ Dockerfile ↔
+requirements.txt 的名单与钉版一致。另有 T6.7 的**不对称取证**
 （第 6 节：容器可直连 `http_fetch` 永远拒绝的宿主站点）。无 daemon 的机器上
 整模块跳过——默认 `make test` 不含它（hermetic 纪律同 `live`）。
 
@@ -198,8 +260,8 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**
 
 ## 7. 加一个依赖的标准动作
 
-1. 改 `sandbox/image/Dockerfile`（apt 段或 pip 段）；
-2. 更新本文件的清单（第 2 节）；
+1. 改 `sandbox/image/Dockerfile`（apt 段 / yq 段）或 `sandbox/image/requirements.txt`（pip 段）——新包要确认有 cp313 可装 wheel，否则先想清楚是否真值得为此拖进编译链；
+2. 更新本文件的清单（第 2 节）——名字与钉版逐字对齐，`make test` 的合同守卫会盯；
 3. `make sandbox-build` 成功；
-4. 给它加一条 `TestToolchainOffline` 用例（docker 套件）；
+4. 给它加一条 `TestToolchainOffline` 用例（docker 套件）——有运行期依赖的包（如需系统库的 `import cv2`）要探到 import 面；
 5. 提交。评审 diff 即"agent 能力面变了"的全部证据（ADR-015）。

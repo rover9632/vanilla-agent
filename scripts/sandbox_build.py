@@ -39,9 +39,11 @@ EXAMPLES = """examples:
   sandbox_build.py                  # settings.sandbox decides everything
   sandbox_build.py --dry-run        # show the plan + docker argv, build nothing
   sandbox_build.py --apt-mirror https://mirror.internal/debian
+  sandbox_build.py --build-proxy socks5://127.0.0.1:1080   # yq fetch via proxy
   sandbox_build.py --tag vanilla-agent/sandbox:2026-12-01
-  (CLI overrides beat settings.sandbox; an empty string forces the
-   Dockerfile's upstream default)
+  (CLI overrides beat settings.sandbox; an unset knob keeps the
+   Dockerfile's baked-in default — pass an empty string to force the
+   upstream source, e.g. --apt-mirror "")
 """
 
 
@@ -61,6 +63,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--pip-index-url", dest="pip_index_url", help="Dockerfile ARG PIP_INDEX_URL"
+    )
+    parser.add_argument(
+        "--build-proxy",
+        dest="build_proxy",
+        help=(
+            "Dockerfile ARG BUILD_PROXY — curl proxy for the build-time yq "
+            "fetch, e.g. socks5://127.0.0.1:1080. Sets it for docker build "
+            "only (not written anywhere); also adds --network host so a "
+            "host-loopback proxy is reachable."
+        ),
     )
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--config-dir", type=Path, default=None)
@@ -125,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
             "base_image": args.base_image,
             "apt_mirror": args.apt_mirror,
             "pip_index_url": args.pip_index_url,
+            "build_proxy": args.build_proxy,
         },
     )
     print(f"tag:    {plan.tag} (from {plan.tag_source})")

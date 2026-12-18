@@ -46,9 +46,6 @@ attachments:
   staged_ttl_s: 86400
 
 sandbox:
-  base_image: python:3.12-slim
-  apt_mirror: https://mirrors.aliyun.com/debian
-  pip_index_url: https://mirrors.aliyun.com/pypi/simple/
   # ADR-005 §8.4 的执行限额。
   memory: 2g
   cpus: 1.0
@@ -60,7 +57,12 @@ sandbox:
   # 定值原则（§8.10b）：max_live_containers × memory ≲ 宿主可用内存的 1/3。
   # 8×2g 是通用缺省；部署时按实际宿主复核（TODO：T1.6 config-check 报越界，
   # T13.6 部署验收复算）。pip_index_url / apt_mirror / base_image / image_tag
-  # 是 build 期可选项（T6.3，见 docs/sandbox.md），需要镜像源代理的部署再显式声明。
+  # 是 build 期可选项（T6.3，见 docs/sandbox.md 第 3 节）：缺省不声明时走
+  # Dockerfile 内烘焙的默认源；与参考部署不同的镜像源在此显式覆盖，要退回
+  # 上游官方源用 `sandbox_build.py --apt-mirror ""` 这类显式空值覆盖。
+  # build 期 curl 代理（BUILD_PROXY，M16）刻意不在这里：代理 URL 是部署事实
+  # 且可能含凭据，只走 `make sandbox-build BUILD_PROXY=...`/脚本参数或
+  # settings.local.yaml，不进跟踪文件。
   max_live_containers: 8
   idle_ttl_s: 900
 
