@@ -54,7 +54,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Annotated, Final, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -518,13 +518,83 @@ class BashToolEntry(ToolEntry):
 
 class HttpFetchToolEntry(ToolEntry):
     """Host-side fetch (§8.4③: *not* governed by the sandbox network mode).
-    Empty ``allowed_domains`` means deny-all — fail closed (T6.7)."""
+
+    ADR-017 (M15) reshaped the gate from "roster admits, everything else is
+    structurally refused" to "**default ask + roster exemption**":
+
+    * ``allowed_domains`` is the pre-approved, **card-exempt** list — a hit
+      passes the permission gate without a card (projected into the rule layer
+      by :func:`http_fetch_scope_rules`). It is NOT the reach of the tool any
+      more; what a site may never reach is ``denied_domains`` plus the handler's
+      per-hop address guard, which no list exempts.
+    * ``unlisted`` decides what a domain on no list does: ``ask`` (the default)
+      raises the normal approval card — the session-grant machinery then
+      remembers the host per thread; ``deny`` keeps the handler refusing
+      unlisted names, which is byte-for-byte the pre-M15 posture
+      (``unlisted: deny`` + empty roster = old deny-all).
+    * ``denied_domains`` is the hard list: highest precedence in every mode
+      including ``bypass``, and it beats an operator's own hand-written allow
+      rule (effect precedence ``deny > ask > allow``, ADR-009). Its reason for
+      existing is the one SSRF shape the address guard cannot see: internal
+      services that answer on public names.
+    """
 
     model_config = MODEL_CONFIG
 
     allowed_domains: list[DomainStr] = Field(default_factory=list)
+    unlisted: Literal["ask", "deny"] = "ask"
+    denied_domains: list[DomainStr] = Field(default_factory=list)
     max_redirects: Annotated[int, Field(ge=0, le=20)] = 5
     max_response_bytes: PositiveInt = 1024 * 1024
+
+
+def http_fetch_scope_rules(
+    entry: HttpFetchToolEntry,
+) -> tuple[tuple[PermissionRule, str], ...]:
+    """ADR-017 (T15.2): the fetch gate's projection into the rule layer.
+
+    Returns ``(rule, knob)`` pairs — ``knob`` is the provenance suffix
+    (``allowed_domains``/``denied_domains``) the engine stamps into an
+    :class:`~app.config.merge.Origin` so audit labels read
+    ``config/tools.yaml:http_fetch.allowed_domains#0``. The projection is
+    exact rather than convenient:
+
+    * a wildcard entry ``*.example.com`` becomes **two** rules (the apex and
+      the suffix) because the two vocabularies read the star differently —
+      this list's ``*.` includes the apex (T6.7's chosen reading), the rule
+      grammar's ``*.x`` is a plain ``endswith``. Projecting both keeps
+      "card-exempt" and "fetchable" the same set, so a host is never carded
+      then allowed (or exempted then refused) because the vocabularies
+      disagree.
+    * denied entries become DENY rules, which win the effect precedence in
+      every mode and against every other rule — that is what makes the hard
+      list hard without new engine machinery.
+
+    Deliberately NOT folded into ``snapshot.permissions.rules``: the operator
+    rule list is the model-visible and CLI-visible one (§13-D6's audience
+    split; ``compose_permission_rule_lines`` renders it), and synthesized
+    convenience entries are neither. Only the permission engine consumes this
+    function's output.
+    """
+    out: list[tuple[PermissionRule, str]] = []
+    for knob, domains, effect in (
+        ("denied_domains", entry.denied_domains, PermissionEffect.DENY),
+        ("allowed_domains", entry.allowed_domains, PermissionEffect.ALLOW),
+    ):
+        seen: set[str] = set()
+        for domain in domains:
+            shapes = (domain[2:], domain) if domain.startswith("*.") else (domain,)
+            for shape in shapes:
+                if shape in seen:
+                    continue
+                seen.add(shape)
+                out.append(
+                    (
+                        PermissionRule(effect=effect, pattern=f"http_fetch({shape})"),
+                        knob,
+                    )
+                )
+    return tuple(out)
 
 
 def _unimplemented_entry() -> ToolEntry:

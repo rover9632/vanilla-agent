@@ -133,26 +133,74 @@ async def fetch(ctx: ToolContext, url: str) -> ToolResult:
 
 
 class TestAllowlist:
+    """The roster's two postures, ADR-017 (T15.2): ``unlisted: deny`` is the
+    pre-M15 structural refusal (these cases pass the knob explicitly — it is no
+    longer the default), ``unlisted: ask`` makes the handler NOT refuse and the
+    approval card (engine side, ``TestFetchScope`` in test_permissions_engine)
+    the gate. What both postures share — denied_domains outranking everything,
+    the address guard, the per-hop rule — is asserted below without a knob.
+    """
+
     async def test_empty_allowlist_denies_before_anything_happens(
         self, ws, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         explode_resolver(monkeypatch)
         seen = use_transport(monkeypatch, lambda r: ok())
-        result = await fetch(context(ws, net_snapshot(allowed=())), ALLOWED_URL)
+        result = await fetch(
+            context(ws, net_snapshot(allowed=(), unlisted="deny")), ALLOWED_URL
+        )
         assert not result.ok
         assert "empty allowlist" in result.content
+        assert "unlisted: deny" in result.content
         assert "config/tools.yaml" in result.content
         assert seen == []
+
+    async def test_empty_allowlist_with_ask_is_not_a_configured_off(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ask mode's empty roster: no short-circuit, the handler proceeds and
+        the gate is the card the engine raised before this run reached here."""
+        set_resolver(monkeypatch, PUBLIC)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        result = await fetch(context(ws, net_snapshot(allowed=())), ALLOWED_URL)
+        assert result.ok, result.content
+        assert len(seen) == 1
 
     async def test_host_outside_the_allowlist_is_named_and_not_requested(
         self, ws, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         explode_resolver(monkeypatch)
         seen = use_transport(monkeypatch, lambda r: ok())
-        result = await fetch(context(ws, net_snapshot()), "https://evil.example.org/x")
+        result = await fetch(
+            context(ws, net_snapshot(unlisted="deny")), "https://evil.example.org/x"
+        )
         assert not result.ok
         assert "evil.example.org" in result.content
         assert "not on this run's http_fetch allowlist" in result.content
+        assert seen == []
+
+    async def test_unlisted_host_in_ask_mode_reaches_the_gate_above_the_handler(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The handler's answer for an unlisted host under ask is "proceed":
+        refusing here would be the deny posture wearing the ask knob's name.
+        (That proceeding is safe is the card's claim, proved engine-side.)"""
+        set_resolver(monkeypatch, PUBLIC)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        result = await fetch(context(ws, net_snapshot()), "https://other.example.org/x")
+        assert result.ok, result.content
+        assert len(seen) == 1
+
+    async def test_denied_domains_outrank_the_allowlist(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The hard list beats the exempt list — and the refusal is structural
+        (before any resolution), so a card approval could never have lifted it."""
+        explode_resolver(monkeypatch)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        snap = net_snapshot(denied_domains=["docs.example.com"])
+        result = await fetch(context(ws, snap), ALLOWED_URL)
+        assert not result.ok and "deny list" in result.content
         assert seen == []
 
     async def test_exact_entry_does_not_imply_subdomains(
@@ -160,8 +208,9 @@ class TestAllowlist:
     ) -> None:
         set_resolver(monkeypatch, PUBLIC)
         use_transport(monkeypatch, lambda r: ok())
-        assert (await fetch(context(ws, net_snapshot()), ALLOWED_URL)).ok
-        sub = await fetch(context(ws, net_snapshot()), "https://cdn.docs.example.com/x")
+        deny = net_snapshot(unlisted="deny")
+        assert (await fetch(context(ws, deny), ALLOWED_URL)).ok
+        sub = await fetch(context(ws, deny), "https://cdn.docs.example.com/x")
         assert not sub.ok and "not on this run" in sub.content
 
     async def test_wildcard_covers_apex_and_every_subdomain(
@@ -229,7 +278,9 @@ class TestAllowlist:
         # A ``*.`` pattern can never light up an IP: wildcards speak hostnames.
         explode_resolver(monkeypatch)
         use_transport(monkeypatch, lambda r: ok())
-        result = await fetch(context(ws, net_snapshot()), f"http://{PUBLIC}/x")
+        result = await fetch(
+            context(ws, net_snapshot(unlisted="deny")), f"http://{PUBLIC}/x"
+        )
         assert not result.ok and "not on this run" in result.content
 
     async def test_allowlisted_public_ip_is_fetched(
@@ -581,9 +632,31 @@ class TestRedirects:
             )
 
         seen = use_transport(monkeypatch, route)
-        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        result = await fetch(context(ws, net_snapshot(unlisted="deny")), ALLOWED_URL)
         assert not result.ok and "evil.example.net" in result.content
         assert len(seen) == 1  # the second site was never contacted
+
+    async def test_redirect_onto_a_denied_host_is_refused_at_the_hop(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Per-hop denied_domains under ask mode.
+
+        The engine gated the FIRST hop only; the redirect's destination never
+        saw a card, so approving hop 1 must not read as approving hop 2 — the
+        handler's own list is the hop boundary's gate.
+        """
+        set_resolver(monkeypatch, PUBLIC)
+
+        def route(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                302, headers={"location": "https://blocked.example.net/x"}
+            )
+
+        seen = use_transport(monkeypatch, route)
+        snap = net_snapshot(denied_domains=["*.example.net"])
+        result = await fetch(context(ws, snap), ALLOWED_URL)
+        assert not result.ok and "deny list" in result.content
+        assert len(seen) == 1  # the denied hop was never contacted
 
     async def test_redirect_into_internal_space_is_refused(
         self, ws, monkeypatch: pytest.MonkeyPatch
@@ -933,7 +1006,17 @@ class TestSpec:
     def test_description_states_the_contract(self) -> None:
         spec = SPECS["http_fetch"]
         text = spec.description.lower()
-        for needle in ("allowlist", "redirect", "untrusted", "sandbox"):
+        # ADR-017's contract, in the text the model reads: approval is the gate
+        # (not a roster), the hard list and the address classes refuse whatever
+        # approval said, per-hop re-checks, untrusted everything.
+        for needle in (
+            "approval",
+            "deny-listed",
+            "redirect",
+            "untrusted",
+            "sandbox",
+            "re-checked",
+        ):
             assert needle in text, needle
 
 

@@ -83,6 +83,7 @@ def snapshot(
     lines: list[int | None] | None = None,
     presets: dict[str, list[dict[str, Any]]] | None = None,
     disallow_bypass: bool = False,
+    tools: ToolConfig | None = None,
 ) -> ConfigSnapshot:
     """A real ``ConfigSnapshot`` (validated models, aligned origins) with the
     rule provenance carrying T7.3 line marks — the way the loader produces
@@ -111,7 +112,7 @@ def snapshot(
                 }
             }
         ),
-        tools=ToolConfig(),
+        tools=tools or ToolConfig(),
         permissions=perms,
         hooks=HookConfig(),
         mcp=MCPConfig(),
@@ -740,3 +741,191 @@ def test_engine_does_not_reach_into_the_loop_or_api_layers() -> None:
         if m.startswith(("app.agent", "app.api", "app.db", "app.sandbox", "app.skills"))
     }
     assert not offenders, f"engine reached upward: {offenders}"
+
+
+# ---------------------------------------------------------------------------
+# T15.2: the fetch gate projected into the rule layer (ADR-017)
+# ---------------------------------------------------------------------------
+
+
+FETCH = spec("http_fetch", ToolKind.NETWORK, target="host")
+
+
+def fetch_tools(**entry: Any) -> ToolConfig:
+    return ToolConfig.model_validate(
+        {"tools": {"http_fetch": {"enabled": True, **entry}}}
+    )
+
+
+def fetch_call(host: str = "docs.example.com") -> dict[str, Any]:
+    return {"host": host}
+
+
+async def test_allowlisted_host_passes_card_exempt_with_its_own_provenance() -> None:
+    engine = PermissionEngine(
+        snapshot=snapshot(tools=fetch_tools(allowed_domains=["docs.example.com"])),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), FETCH, fetch_call())
+    assert result.decision.value == "allow"
+    # Rule-layer provenance, tools.yaml-namespaced: the audit label says which
+    # knob answered, and no prompt or CLI ever lists this as an operator rule.
+    assert result.rule is not None
+    assert result.rule.label == "config/tools.yaml:http_fetch.allowed_domains#0"
+
+
+async def test_wildcard_entry_exempts_apex_and_subdomains_alike() -> None:
+    """The projection's two-shape rule (schema docstring): the list's `*.`
+    includes the apex, the rule grammar's suffix star does not — so both are
+    synthesized, and "card-exempt" matches "fetchable" host for host."""
+    engine = PermissionEngine(
+        snapshot=snapshot(tools=fetch_tools(allowed_domains=["*.docs.example.com"])),
+        mode=PermissionMode.DEFAULT,
+    )
+    for host in ("docs.example.com", "cdn.docs.example.com"):
+        result = engine.evaluate(ctx(), FETCH, fetch_call(host))
+        assert result.decision.value == "allow", host
+    # A lookalike suffix is neither fetchable nor exempt — one gate, one set.
+    assert (
+        engine.evaluate(
+            ctx(), FETCH, fetch_call("evil-docs.example.com")
+        ).decision.value
+        == "ask"
+    )
+
+
+async def test_unlisted_host_asks_then_a_session_grant_exempts_it() -> None:
+    """The full ask-mode chain the plan's e2e line names, closed at the seam
+    that makes the decision: first call asks and offers to remember the host;
+    after the user's session approval is minted, the SAME engine lets the next
+    call through on the grant (provenance `granted`, not a rule) — this is what
+    "批一次同 host 免问" means, and it is unmodified by the projection."""
+    from app.permissions.grants import SessionGrantStore
+
+    grants = SessionGrantStore()
+    engine = PermissionEngine(
+        snapshot=snapshot(tools=fetch_tools(allowed_domains=["docs.example.com"])),
+        mode=PermissionMode.DEFAULT,
+        grants=grants,
+    )
+    first = engine.evaluate(pctx(), FETCH, fetch_call("other.example.org"))
+    assert first.decision.value == "ask"
+    assert first.suggested_grant == "session"
+    assert first.grant_pattern == "http_fetch(other.example.org)"
+
+    grants.grant(
+        user_id="user-1",
+        thread_id="thread-1",
+        pattern=first.grant_pattern,
+        generation=1,  # the test snapshot is version 1 (invariant #6's key)
+    )
+    second = engine.evaluate(pctx(), FETCH, fetch_call("other.example.org"))
+    assert second.decision.value == "allow"
+    assert second.granted is True
+    assert second.rule is None  # the grant, not a synthesized rule, answered
+    assert "session grant" in second.reason
+    # A DIFFERENT unlisted host still asks — the grant is per-host, not per-tool.
+    assert (
+        engine.evaluate(pctx(), FETCH, fetch_call("yetanother.org")).decision.value
+        == "ask"
+    )
+
+
+async def test_denied_host_refuses_over_an_operators_allow_rule() -> None:
+    """denied_domains is the hard list: effect precedence (deny > allow) makes
+    even the operator's own allow line for that host lose — which is the plan's
+    "优先级最高" stated as a composition fact, not a special case."""
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "allow", "pattern": "http_fetch(blocked.example)"}],
+            tools=fetch_tools(denied_domains=["blocked.example"]),
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), FETCH, fetch_call("blocked.example"))
+    assert result.decision.value == "deny"
+    assert result.rule is not None
+    assert result.rule.label == "config/tools.yaml:http_fetch.denied_domains#0"
+
+
+async def test_denied_host_refuses_in_bypass_mode_too() -> None:
+    """The bypass downgrade lives below the rule layer; an operator deny —
+    authored or synthesized — stays hard in every mode (modes.py's own claim,
+    here pinned for the derived rules as well)."""
+    engine = PermissionEngine(
+        snapshot=snapshot(tools=fetch_tools(denied_domains=["blocked.example"])),
+        mode=PermissionMode.BYPASS,
+    )
+    result = engine.evaluate(ctx(), FETCH, fetch_call("blocked.example"))
+    assert result.decision.value == "deny"
+
+
+async def test_operator_ask_rule_outranks_the_synthesized_exemption() -> None:
+    """名单免卡，但规则更响: an ask the operator wrote beats the projection's
+    allow (effect precedence), and the reporting ref is the operator's line."""
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            rules=[{"effect": "ask", "pattern": "http_fetch(docs.example.com)"}],
+            lines=[41],
+            tools=fetch_tools(allowed_domains=["docs.example.com"]),
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    result = engine.evaluate(ctx(), FETCH, fetch_call())
+    assert result.decision.value == "ask"
+    assert result.rule is not None and result.rule.label == "config/permissions.yaml:41"
+
+
+async def test_plan_floor_still_refuses_an_exempted_host() -> None:
+    """The plan floor outranks allow rules alike — card-exemption never buys a
+    fetch inside planning."""
+    engine = PermissionEngine(
+        snapshot=snapshot(tools=fetch_tools(allowed_domains=["docs.example.com"])),
+        mode=PermissionMode.PLAN,
+    )
+    result = engine.evaluate(ctx(), FETCH, fetch_call())
+    assert result.decision.value == "deny"
+
+
+async def test_deny_posture_leaves_the_engine_decisions_untouched() -> None:
+    """``unlisted: deny`` adds nothing at this layer: exempt hosts still pass
+    card-free, everything else still asks — the refusal is the handler's, and
+    the old posture's card-then-refuse shape survives byte for byte (ADR-017)."""
+    engine = PermissionEngine(
+        snapshot=snapshot(
+            tools=fetch_tools(allowed_domains=["docs.example.com"], unlisted="deny")
+        ),
+        mode=PermissionMode.DEFAULT,
+    )
+    assert engine.evaluate(ctx(), FETCH, fetch_call()).decision.value == "allow"
+    assert (
+        engine.evaluate(ctx(), FETCH, fetch_call("x.example.org")).decision.value
+        == "ask"
+    )
+
+
+async def test_projection_does_not_pollute_the_published_rule_list() -> None:
+    """§13-D6's audience split: the snapshot's operator rules (what prompts and
+    CLIs render) never gain a synthesized line; only the engine sees them."""
+    snap = snapshot(
+        rules=[{"effect": "deny", "pattern": "http_fetch"}],
+        tools=fetch_tools(allowed_domains=["docs.example.com"]),
+    )
+    assert len(snap.permissions.rules) == 1
+    assert len(snap.rule_origins) == 1
+    # And the operator's blanket deny beats the exemption (deny > allow).
+    engine = PermissionEngine(snapshot=snap, mode=PermissionMode.DEFAULT)
+    assert engine.evaluate(ctx(), FETCH, fetch_call()).decision.value == "deny"
+
+
+async def test_fetch_projection_is_inert_for_other_tools() -> None:
+    """The synthesized patterns are all ``http_fetch(...)``; a bash call under
+    the same snapshot must compose exactly as if the knob had never been set."""
+    tools = fetch_tools(allowed_domains=["docs.example.com"])
+    plain = PermissionEngine(snapshot=snapshot(), mode=PermissionMode.DEFAULT)
+    gated = PermissionEngine(
+        snapshot=snapshot(tools=tools), mode=PermissionMode.DEFAULT
+    )
+    a = plain.evaluate(ctx(), BASH, {"path": "ls"})
+    b = gated.evaluate(ctx(), BASH, {"path": "ls"})
+    assert a.decision is b.decision and a.reason == b.reason

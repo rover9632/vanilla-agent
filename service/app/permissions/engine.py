@@ -7,7 +7,14 @@ run's resolved permission mode (invariant #6 — a reload between calls
 changes neither the rules nor the mode the model was promised).
 
 The rule source is the snapshot and nothing else: no DB table, no runtime
-writable store, no per-user override (ADR-015). ``ctx`` was unread through T7.3 —
+writable store, no per-user override (ADR-015). **T15.2 extends "nothing
+else" with a DERIVED rule set, still snapshot-only**: the http_fetch roster
+projects into the rule layer (:func:`app.config.schema.http_fetch_scope_rules`,
+ADR-017) — allowlisted hosts gain an ALLOW rule (card-exempt), denied hosts a
+DENY rule (refused in every mode, over an operator's own allow). The derived
+rules are consumed here and nowhere else: the operator rule list that prompts
+and CLIs render (§13-D6) never gains a synthesized line.
+``ctx`` was unread through T7.3 —
 the decision was a pure function of (snapshot, mode, spec, args), which is what
 made "the same rule answers the same call identically for every user" true by
 construction. **T7.4 reads it, and only for the grant lookup**: identity enters
@@ -81,7 +88,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
-from app.config.schema import PermissionEffect, PermissionMode
+from app.config.merge import Origin
+from app.config.schema import (
+    PermissionEffect,
+    PermissionMode,
+    PermissionRule,
+    http_fetch_scope_rules,
+)
 from app.config.snapshot import ConfigSnapshot
 from app.permissions import modes
 from app.permissions.grants import (
@@ -267,6 +280,29 @@ class PermissionEngine:
         self._mode = mode
         self._grants = grants
         self._thread_modes = thread_modes
+        # ADR-017 (T15.2): the fetch gate's projection into the rule layer —
+        # allowlisted hosts pass card-exempt, denied hosts refuse in every mode.
+        # Derived from the snapshot (config→config), identity-free like every
+        # other rule input; built once per run because the snapshot is frozen.
+        # The rules are stamped with ``tools.yaml`` provenance the way
+        # ``modes.preset_source_label`` stamps presets: an audit label, never a
+        # published rule line (§13-D6's audience split stays intact — the
+        # operator list is what prompts and CLIs render).
+        self._fetch_rules: tuple[PermissionRule, ...]
+        self._fetch_origins: tuple[Origin, ...]
+        scope = http_fetch_scope_rules(snapshot.tools.tools.http_fetch)
+        counters: dict[str, int] = {}
+        rules: list[PermissionRule] = []
+        origins: list[Origin] = []
+        for rule, knob in scope:
+            index = counters.get(knob, 0)
+            counters[knob] = index + 1
+            rules.append(rule)
+            origins.append(
+                Origin(source=f"config/tools.yaml:http_fetch.{knob}", index=index)
+            )
+        self._fetch_rules = tuple(rules)
+        self._fetch_origins = tuple(origins)
 
     @property
     def mode(self) -> PermissionMode:
@@ -331,8 +367,12 @@ class PermissionEngine:
         outcome = modes.decide(
             mode=mode,
             policy=self._snapshot.permissions.policy,
-            rules=self._snapshot.permissions.rules,
-            origins=self._snapshot.rule_origins,
+            # Operator rules first (ties of equal effect report the operator's
+            # line), then the fetch-gate projection (ADR-017): an `ask`/`deny`
+            # rule the operator wrote still outranks a synthesized `allow` by
+            # effect precedence, which is the "名单免卡，但规则更响" contract.
+            rules=(*self._snapshot.permissions.rules, *self._fetch_rules),
+            origins=(*self._snapshot.rule_origins, *self._fetch_origins),
             presets=self._snapshot.permissions.mode_presets,
             presets_source=self._snapshot.source_for("permissions.yaml"),
             tool_name=spec.name,

@@ -59,6 +59,7 @@ from app.config.schema import (
     ToolConfig,
     ToolDefaults,
     ToolEntry,
+    http_fetch_scope_rules,
 )
 
 # ---------------------------------------------------------------------------
@@ -254,6 +255,8 @@ EXPECTED_FIELDS: dict[type[BaseModel], set[str]] = {
         "max_result_bytes",
         "max_args_bytes",
         "allowed_domains",
+        "unlisted",
+        "denied_domains",
         "max_redirects",
         "max_response_bytes",
     },
@@ -565,6 +568,50 @@ def test_hook_and_fetch_bounds() -> None:
     assert parse(HttpFetchToolEntry, max_redirects=0).max_redirects == 0
     with pytest.raises(ValidationError):
         parse(HttpFetchToolEntry, max_redirects=21)
+
+
+def test_fetch_gate_knobs_are_closed_and_default_to_ask() -> None:
+    # ADR-017: the exemption/deny gate's own surface. ``ask`` is the default —
+    # a deployment gets it without writing anything, and the ONLY other value
+    # is the explicit old posture. Domain validation is shared with the
+    # allowlist: the hard list cannot spell shapes the soft one refuses.
+    entry = parse(HttpFetchToolEntry)
+    assert entry.unlisted == "ask"
+    assert entry.denied_domains == []
+    assert parse(HttpFetchToolEntry, unlisted="deny").unlisted == "deny"
+    for bad in ["allow", "ASK", "", "ask|deny"]:
+        with pytest.raises(ValidationError):
+            parse(HttpFetchToolEntry, unlisted=bad)
+    with pytest.raises(ValidationError):
+        parse(HttpFetchToolEntry, denied_domains=["*.evil.com/path"])
+
+
+def test_http_fetch_scope_projection() -> None:
+    """The rule-layer projection (schema docstring contract, exact shapes):
+    denied first, wildcard entries as apex+suffix pairs, dedup per knob, every
+    generated pattern legal by construction (``PermissionRule`` validates the
+    grammar, so a bad projection would raise here, not at a gate)."""
+    rules = http_fetch_scope_rules(
+        parse(
+            HttpFetchToolEntry,
+            allowed_domains=["docs.example.com", "*.api.example.com"],
+            denied_domains=["blocked.example"],
+        )
+    )
+    assert [(r.pattern, r.effect.value, knob) for r, knob in rules] == [
+        ("http_fetch(blocked.example)", "deny", "denied_domains"),
+        ("http_fetch(docs.example.com)", "allow", "allowed_domains"),
+        ("http_fetch(api.example.com)", "allow", "allowed_domains"),
+        ("http_fetch(*.api.example.com)", "allow", "allowed_domains"),
+    ]
+    dup = http_fetch_scope_rules(
+        parse(HttpFetchToolEntry, allowed_domains=["example.com", "*.example.com"])
+    )
+    assert [r.pattern for r, _ in dup] == [
+        "http_fetch(example.com)",
+        "http_fetch(*.example.com)",
+    ]
+    assert http_fetch_scope_rules(parse(HttpFetchToolEntry)) == ()
 
 
 def test_list_items_are_strict_too() -> None:
