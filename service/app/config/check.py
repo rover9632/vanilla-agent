@@ -504,6 +504,46 @@ def _listen_issues(
     ]
 
 
+def _fetch_egress_issues(*, fetch, listen_addr: str | None) -> list[ConfigIssue]:
+    """ADR-017's visibility gate (§8.11 family, warning not error).
+
+    ``unlisted: ask`` moved http_fetch's default from "silent structural
+    refusal" to "a human answers for every new site". On a non-loopback bind
+    that human is remote and the card is the ONLY gate between the service
+    host and the whole routable internet — the failure mode is no longer an
+    attacker finding a hole, it's approval muscle-memory. That deserves a
+    standing reminder, not a rule.
+
+    Deliberate scopes:
+    * ``enabled=false`` — no egress exists, nothing to warn about;
+    * ``unlisted: deny`` — the pre-M15 posture, the roster IS the gate;
+    * ``listen_addr is None`` — config-check guesses nothing (§8.11's own
+      discipline); the registration gate already nags for the declaration,
+      and two findings for one missing fact is noise that teaches people to
+      skim the report.
+    """
+    if not getattr(fetch, "enabled", False):
+        return []
+    if getattr(fetch, "unlisted", None) != "ask" or listen_addr is None:
+        return []
+    host = _listen_host(listen_addr)
+    if _is_loopback_host(host):
+        return []
+    return [
+        ConfigIssue.warning(
+            "config/tools.yaml",
+            "tools.http_fetch.unlisted",
+            f"http_fetch is enabled with unlisted: ask while the service "
+            f"listens on {host!r} (non-loopback): every site outside "
+            "allowed_domains is gated only by whoever clicks the approval "
+            "card — a remote human answering for the whole routable "
+            "internet. Card fatigue is a policy hole; if this deployment "
+            "means to fetch only a few sites, set unlisted: deny and name "
+            "them in allowed_domains (docs/sandbox.md §6)",
+        )
+    ]
+
+
 def _sizing_issues(
     *, sandbox: SandboxConfig, memory_bytes: int | None
 ) -> list[ConfigIssue]:
@@ -663,6 +703,11 @@ def run_config_check(
             _listen_issues(
                 registration_open=snapshot.settings.registration.open,
                 listen_addr=listen_addr,
+            )
+        )
+        issues.extend(
+            _fetch_egress_issues(
+                fetch=snapshot.tools.tools.http_fetch, listen_addr=listen_addr
             )
         )
         issues.extend(

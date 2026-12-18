@@ -145,33 +145,53 @@ DNS 确实失败、坏 mirror 构建失败且诊断指名源；另有 T6.7 的**
 层，互不覆盖，文档和测试都不许把它们混成一句安心话（§8.4③ 的原话）。
 
 - **`http_fetch` 跑在 service 进程（host 侧）**，与 `settings.sandbox.network_mode`
-  的三档**完全无关**：`none` 挡住容器，但挡不住它——只要 allowlist 放行、目标是
-  公网地址，`none` 档下它照样出网；反过来 `per_user_bridge` 也不会给它多开任何
-  域名。容器侧同理：`bash` 里一条 `curl` 不受 `http_fetch` 的 allowlist 约束，
-  放宽档（尤其 `per_user_bridge`）后容器可达的站点集合与这份 allowlist 无关，
-  只能靠第 1 节与 §12 的部署前提兜底。**收紧任何一侧都不影响另一侧。**
-- **`http_fetch` 自己的控制点**（`app/tools/builtin/net.py`，全部在发出请求之前）：
-  1. `tools.yaml → tools.http_fetch.allowed_domains` 为空 = 全拒绝（缺省姿态，fail closed）；
-  2. 仅 http(s)；URL 内嵌凭据一律拒绝（不转发也不剥离）；
-  3. 域名匹配语义（T6.7 定稿）：裸条目 `example.com` **只匹配该主机**；
+  的三档**完全无关**：`none` 挡住容器，但挡不住它——只要站点被放行（进免卡名单，或未列
+  站点经 `unlisted: ask` 的审批卡被人批准）、目标是公网地址，`none` 档下它照样出网；
+  反过来 `per_user_bridge` 也不会给它多开任何域名。容器侧同理：`bash` 里一条 `curl`
+  不受 `http_fetch` 的名单约束，放宽档（尤其 `per_user_bridge`）后容器可达的站点集合与
+  这份名单无关，只能靠第 1 节与 §12 的部署前提兜底。**收紧任何一侧都不影响另一侧。**
+  ADR-017 之后这句更要紧：名单已从"可达集"降为"免卡集"，所以"配了 allowlist"离
+  "出网受控"比 T6.7 时更远——真正封顶的是 `unlisted`/`denied_domains`/地址闸三件套。
+- **`http_fetch` 自己的控制点**（`app/tools/builtin/net.py`，除响应处理外全部在发出请求之前）。
+  门形是 **ADR-017（T15.2）的"默认询问 + 名单免卡"**，不是 T6.7 的"名单准入"：
+  1. **免卡名单** `tools.yaml → tools.http_fetch.allowed_domains`：命中即由权限引擎放行、
+     不弹审批卡；**空名单不再=全拒绝**，只是"没有站点免卡"。它圈的是"哪些站不烦人"，
+     不再是"能到哪儿"；
+  2. **未列名单的去向** = `unlisted`（缺省 `ask`）：`ask` 让站点走正常审批卡（一次批准可
+     按 host 落 session grant，同 host 后续免问），`deny` 才由 handler 结构性拒绝未列域名
+     （逐字节复刻 T6.7 旧姿态）。`denied_domains` 是**硬拒名单**，优先级最高——压过
+     allowed_domains、压过手写 allow 规则、bypass 模式也放行不了；它补的是地址闸看不见
+     的那一类：**有公网 IP/域名的内部服务**；
+  3. 仅 http(s)；URL 内嵌凭据一律拒绝（不转发也不剥离）；
+  4. 域名匹配语义（T6.7 定稿）：裸条目 `example.com` **只匹配该主机**；
      `*.example.com` 覆盖 **apex 及全部子域**；比较用归一化主机名（小写、去尾点、IDNA）；
-  4. SSRF 地址闸：主机解析出的**每一个**地址（含 IP 字面量）必须全局可路由——
+  5. SSRF 地址闸：主机解析出的**每一个**地址（含 IP 字面量）必须全局可路由——
      loopback、RFC1918/unique-local、link-local（`169.254.169.254` 在此）、multicast、
-     reserved、unspecified 一律拒绝，**即使该地址被显式写进 allowlist**：条目命名的
+     reserved、unspecified 一律拒绝，**即使该站点被写进免卡名单或用户批了卡**：条目命名的
      是"站点"，不是"可以探测部署内网的许可"；
-  5. 重定向手动逐跳跟随，每一跳重跑 2–4 全套校验，`max_redirects` 封顶；
-  6. 响应体 `max_response_bytes` 封顶（到限即断流、截断返回并标注），HTML 粗提取为
+  6. **连接钉连（T15.1）**：地址闸校验通过的 IP 就是拨号的目标——请求 URL 改写为已验证
+     的 IP 字面量，站点名改走 `Host` 头与 httpcore `sni_hostname` 扩展（SNI/证书校验/虚拟
+     主机仍按名）。httpcore 按 URL 的 origin 建连、对 IP 不再查 DNS，故"校验的 IP"与
+     "连接的 IP"是同一个：旧文档里那条 **rebinding 残差已关闭**（§13.2-12），不再有
+     "可参与竞态的域名被 allowlist 界住"这层兜底逻辑——它当初正是 `unlisted: ask` 缺省
+     的前置条件。连接期失败按解析序逐地址回退，连接建立后不重试；
+  7. 重定向手动逐跳跟随，每一跳重跑 2–6 全套校验（免卡/硬拒名单、地址闸、重新钉连），
+     `max_redirects` 封顶——审批只答第一跳的目标，302 落在哪个域是 handler 逐跳重查的事；
+  8. 响应体 `max_response_bytes` 封顶（到限即断流、截断返回并标注），HTML 粗提取为
      纯文本，非文本类型点名拒绝；超时 = 注册表预算（connect 阶段另有更小的上限）。
-- **已知残余（写明，不粉饰）**：校验通过后 httpx 自己还会解析一次 DNS，
-  "校验的 IP" 与 "连接的 IP" 之间存在极短的 rebinding 竞态。本切片定稿**不做
-  IP 钉连**（代价/收益见 §13 决策记录）；可参与竞态的只有**运维已放行域名**的
-  DNS，攻击面被 allowlist 本身界住。要关死这条 = 改 `net.py` 钉连 + 同步本节。
-- **授权（引擎接线在 T7.3）**：`permission_target` 是 URL 的规范化小写 hostname
-  （不是整条 URL），规则形如 `http_fetch(docs.example.com)`；spec 标
-  `read_only: False`，缺省姿态 ask。T7.1 的规则语法允许后缀通配
-  `http_fetch(*.example.com)`——注意它**不含裸 apex**（`example.com` 不匹配），
-  而 `tools.yaml` 的 `allowed_domains` 里 `*.` 前缀**含** apex（T6.7 定稿）：
-  两套域名语法刻意不同，见 `config/README.md` 的规则语法节。
+- **可见性闸（T15.3）**：`unlisted: ask` × 非 loopback 监听时 `make config-check` 报
+  warning——此时出网的每一站都要人点卡，卡片疲劳就是政策洞；要收紧就设 `unlisted: deny`
+  并把要放的站点写进 `allowed_domains`。（`LISTEN_ADDR` 未声明时不猜、也不额外报，
+  registration 那条已就同一缺失提醒过一次。）
+- **授权（引擎接线在 T7.3，门形翻转在 T15.2）**：`permission_target` 是 URL 的规范化小写
+  hostname（不是整条 URL）。免卡/硬拒经 `schema.http_fetch_scope_rules` 投影成规则层的
+  allow/deny **内部条目**（provenance 标 `config/tools.yaml:http_fetch.<knob>#i`，
+  **不并入**发布给 prompt/CLI 的操作者名单，§13-D6）；`*.` 条目展成 apex+suffix 两条，
+  使"免卡"与"可抓"逐站对齐。spec 仍标 `read_only: False`、kind=network ⇒ 未列站点
+  缺省落 ask 卡。运维手写的规则形如 `http_fetch(docs.example.com)`；注意手写规则的
+  后缀通配 `http_fetch(*.example.com)` **不含裸 apex**（`example.com` 不匹配），而
+  `tools.yaml` 名单的 `*.` **含** apex（投影会自动补上两条）——两套域名语法刻意不同，
+  见 `config/README.md` 的规则语法节。
 - **取证**：`service/tests/docker/test_tools_net_e2e.py` 把不对称**执行**成断言
   （`internal` 档容器可直连宿主测试站点，而 `http_fetch` 对同一地址在 host 侧
   拒绝且未发出连接）；规则矩阵在 `tests/unit/test_tools_net.py`。

@@ -77,9 +77,10 @@ principal := 精确串 | "前缀*" | "*后缀"     # 至多一个 *，且只能�
   直接拒绝——typo 的 deny 不能"生效但什么都不拦"。名字/server 是否指向
   真实工具/已注册 server（引用完整性）另在 `make config-check` 校验。
 - `http_fetch` 的 principal 是**规范化后的小写主机名**（不含路径/端口）。
-  注意它与 `tools.yaml` 的 `http_fetch.allowed_domains` 域名语法有一处刻意
-  不同：规则后缀 `*.example.com` **不含**裸 apex（`example.com` 不匹配），
-  而 allowlist 的 `*.` 前缀含 apex（T6.7 定稿）。要连裸域一起处置，写两条。
+  注意手写规则与 `tools.yaml` 的 `http_fetch.allowed_domains`（免卡名单，ADR-017）
+  域名语法有一处刻意不同：规则后缀 `*.example.com` **不含**裸 apex（`example.com`
+  不匹配），而免卡名单的 `*.` 前缀含 apex（T6.7 定稿）。手写规则要连裸域一起处置
+  得写两条；免卡名单不用——引擎的投影（`http_fetch_scope_rules`）会自动补 apex。
 
 出厂三条规则各示范一种效果：`deny bash(rm -rf *)`、`ask bash(git *)`、
 `allow read_file`（无 principal = 整个工具）。
@@ -188,9 +189,11 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   即 handler 一次都没跑），run 行转 `awaiting_input`，一条 `interrupt` 行带着本文件那条
   规则的 `pattern` 与 `note` 等用户回答（默认 1800s，超时落 `expired`）；`permission_effect`
   始终记 `ask`，与规则 `deny` 分列——"为审批被拦下"与"被规则禁止"是两个可查的事实。
-  **运维后果**：出厂配置下 `bash`/`http_fetch` 的每次调用都会挂起等审批，没有用户在前端
-  点确认时该 thread 就停在那里；要让某类命令不烦人，改的是本文件的规则（allow/deny），
-  不是运行时——运行时能给的只有 once/session；
+  **运维后果**：出厂配置下 `bash`/`http_fetch` 的每次调用都会挂起等审批（`http_fetch`
+  免卡名单为空 ⇒ 每个站点都算"未列"，除非该 host 进了 `tools.yaml` 的 `allowed_domains`
+  或本文件的 `http_fetch(<host>)` allow 规则，见下面 ADR-017 那条），没有用户在前端
+  点确认时该 thread 就停在那里；要让某类命令不烦人，改的是本文件的规则（allow/deny）
+  或工具的免卡名单，不是运行时——运行时能给的只有 once/session；
 - **`ask_user` 的提问通道已开（T8.3）**：它 `read_only: true`、kind=`interactive`，
   因此属性表直接 allow（见上面的 mode 表）——**问题之上不会再叠一层审批**，否则一次
   决策要弹两个卡。它落的是同一条 `interrupt` 通道，只是 `type='question'`、
@@ -204,10 +207,14 @@ run 表里的 `config_version` 能回答"那一轮用的哪套能力"。
   这是 fail-closed 的降级：少的是能力，不是保证（`docs/sandbox.md` 第 5 节）；
   `bash` 则更早——被上面的权限闸**停在 handler 之前等审批**，批准后才会撞到缺容器这件事
   （所以批准一条 `bash` 得到的答案是 `sandbox_unavailable` 而不是结果，这是接线状态而非闸的失效）；
-- `http_fetch` 启用但 `allowed_domains: []` = 全拒绝（fail closed）；且它是
-  read_only=false、kind=network，default 模式下**先被权限闸按 ask 挂起等审批**，
-  批准后 allowlist 才是 handler 侧的第二道。它是 host 侧工具，这份 allowlist 与容器
-  网络档互不覆盖——"allowlist 存在"不等于"出网受控"（不对称的成文与取证见
+- `http_fetch` 的门形是 ADR-017（T15.2）的"**默认询问 + 名单免卡**"：`allowed_domains`
+  是**免卡名单**（命中直发、不弹卡），不是可达集；空名单不再等于全拒绝——它只是
+  "没有站点免卡"，每个站都要走一次审批卡。真正封顶的是 `unlisted`（缺省 ask=每次问人、
+  批后可 session 记住同 host；设 deny 才复刻旧的名单外结构性拒绝）、`denied_domains`
+  硬拒名单（压过一切含 bypass），以及 handler 每跳的 SSRF 地址闸 + T15.1 连接钉连（不可
+  路由地址即使被写进免卡名单也拒，且连接不会再解析第二次）。`make config-check` 在
+  `unlisted: ask`×非 loopback 监听时报 warning（卡片成了唯一闸）。它是 host 侧工具，这份
+  名单与容器网络档互不覆盖——"名单存在"不等于"出网受控"（不对称的成文与取证见
   `docs/sandbox.md` 第 6 节）；
 - `policy.disallow_bypass: true` 且 `allowed_modes` 不含 bypass——引擎里
   bypass×disallow 是 `ModePolicyError`（第三道运行时闸，前两道是快照校验与

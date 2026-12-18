@@ -18,10 +18,23 @@
 - **2026-12-18 r3.96**：**M15（出网策略改造）插入计划**，未开始实施。定案进 `plan.md`：§2 **ADR-017**（`http_fetch` 从"名单准入"改"默认询问 + 名单免卡"：`allowed_domains` 降为 pre-approved 免卡名单、新增 `unlisted: ask|deny`（缺省 **ask**，用户明示）与 `denied_domains` 硬拒名单；scheme/每跳地址检查/大小与超时界/untrusted 包裹原样保留）；§9 **M15 T15.1–T15.4**（实施序 T15.1 connection pinning → T15.2 门形翻转 → T15.3 配置面/config-check/README → T15.4 测试与文档收口；`unlisted: deny`+空名单逐字节复刻旧姿态）；§13.2-12 rebinding 残差改记"由 M15 回答，T15.1 先行"；§9 头部进度行 92→96。背景与"全球信任域名名单为何不存在/不顶用"的论证留在会话记录。
 - **2026-12-18 r3.97**：**T15.1 connection pinning ✅**（`net.py`；对计划文字有一处成形偏离：不新增 transport 层，改为请求 URL 改写为已验证 IP + `Host` 头 + httpcore `sni_hostname` 扩展——"钉"落在 origin 选择上而非 socket 层，理由与形状选择写进 §2）。§13.2-12 rebinding 残差关闭记录回写 `plan.md`；M11 各节与 r3.90–r3.95 入档（维护规则 3），本文件自此只装 M15。见 §2 T15.1 行。
 - **2026-12-18 r3.98**：**T15.2 门形翻转 ✅**（ADR-017 落地）。schema `HttpFetchToolEntry` 加 `unlisted: ask|deny`（缺省 ask）+ `denied_domains`，纯函数 `http_fetch_scope_rules` 把名单投影成规则层的 allow/deny（wildcard 展 apex+suffix 两条，与 fetchable 集精确对齐）；`PermissionEngine` 每 run 派生一次并盖 `tools.yaml` provenance，**不并入** `snapshot.permissions.rules`（发布名单不变，§13-D6）；`net._authorize` 每跳先查硬名单再查免卡名单、`unlisted: deny` 保旧拒绝文案。**已知中间态**：shipped `tools.yaml` 注释仍写 deny-all、config-check 尚无 `unlisted: ask` 告警——T15.3 收口。见 §2 T15.2 行。
+- **2026-12-18 r3.99**：**T15.3 配置面/门/文档 ✅**（收掉 T15.2 的已知中间态）。`check.py` 新 `_fetch_egress_issues`（§8.11 listen gate 姊妹门，warning：`unlisted: ask`×非 loopback；deny 档/工具关/loopback/未声明四态各自消音，不猜、不为同一缺失重复报）；`config/tools.yaml` http_fetch 注释重写为免卡/unlisted/denied/钉连四段；`config/README.md` 两条 posture 行 + 规则语法注改口；`docs/sandbox.md` **第 6 节**（计划原写 §7，实际不对称节是 §6）整段重写为 ADR-017 门形：控制点 6→8 条、rebinding 残差段改记"已关闭（T15.1）"、加"可见性闸"条。§8.5 不变量行与 §12 风险表的同步按计划留 T15.4。见 §2 T15.3 行。
 
-- **当前状态（2026-12-18，M15 进行中）**：**80 / 96 TODO 完成**。T15.1 ✅（pinning）、T15.2 ✅（门形翻转：`unlisted` 缺省 ask + `denied_domains` + 免卡合成规则，投影落权限层不外泄）。下一项 **T15.3**（`tools.yaml` 注释块重写 + `config/README.md` 口径 + config-check `unlisted: ask`×非 loopback 告警——含 T15.2 已知中间态收口）或回原序 **M12 T12.1**，由用户圈定；T10.4b（`todo_write`）仍暂缓。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（还要并「已连 MCP 工具」）；④ T13.2 接住「加载次数/正文每轮付费」的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M11 的手动验收项（接真实 MCP server 核对 `/mcp/status`）随其各节入档，仍留用户。
+- **当前状态（2026-12-18，M15 进行中）**：**81 / 96 TODO 完成**。T15.1 ✅（pinning）、T15.2 ✅（门形翻转，投影落权限层不外泄）、T15.3 ✅（`tools.yaml`/README/sandbox §6 改口 + config-check `unlisted: ask`×非 loopback 告警——T15.2 的已知中间态已清）。下一项 **T15.4**（测试收口 + plan §8.5/§12 同步）或回原序 **M12 T12.1**，由用户圈定；T10.4b（`todo_write`）仍暂缓。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（还要并「已连 MCP 工具」）；④ T13.2 接住「加载次数/正文每轮付费」的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。M11 的手动验收项（接真实 MCP server 核对 `/mcp/status`）随其各节入档，仍留用户。
 
 ## 2. 已完成 TODO 的实现与验证记录（M15）
+
+### M15 T15.3：配置面与可见性闸 —— 文案跟上门形，公网弹卡不再无声
+
+- **任务要求**：§9 T15.3 行——`tools.yaml` 注释块重写、`config/README.md` http_fetch 行改口径、config-check 新 warning（`unlisted: ask`×非 loopback）、sandbox.md 不对称说明随之改。同时收掉 T15.2 留的"行为已翻、文案未翻"中间态。
+
+- **实现口径**：
+  - **新门是 §8.11 listen gate 的姊妹，不是新族**：`_fetch_egress_issues` 与 `_listen_issues` 同处、同用 `_listen_host`/`_is_loopback_host`、同守"config-check 不猜"的纪律——`LISTEN_ADDR` 未声明时**沉默**（registration 那条已经就"未声明"提醒过一次，同一空缺报两条是让人学会略过报告的噪音）。级别是 **warning 不是 error**：ask 是合法缺省，公网部署选它就要接受卡片是唯一闸这个事实，提醒即可，拦门反而把缺省变成需要绕过的障碍。
+  - **消音出口显式化**：`enabled=false`（无出网可言）、`unlisted: deny`（名单即闸）、loopback（人就在旁边）三条路径各自返回空——warning 文案里直接点名 `unlisted: deny` 出口，报告读得到解法。
+  - **文档同步的落点选择**：`tools.yaml` 注释重写为"免卡名单/unlisted/denied_domains/钉连+每跳重查"四段（YAML 值本身不动——出厂空名单+缺省 ask 是有意的出厂姿态，行为在 T15.2 已翻，注释只是追认）；README 改两处 posture 行（"空名单=全拒绝"那句整体作废）+ 规则语法注（手写规则仍需两条、名单投影自动补 apex）；`docs/sandbox.md` 第 6 节整段重写——控制点 6→8 条、rebinding 残差段从"已知残余，不粉饰"改为"已关闭（T15.1），且它正是 ask 缺省的前置条件"、新增可见性闸条。**计划文字纠错**：T15.3 原文写 "sandbox.md §7"，实际的不对称节是 §6，落地按 §6 执行并在 plan 行里记了这笔。
+  - **刻意不动的**：plan §8.5 不变量行与 §12 风险表里 http_fetch 的措辞（"SSRF 过滤"等）——T15.4 的收口清单里有它们，跨片改文档会让本片的 diff 混入不属于它的评审面。
+
+- **验证**：`test_config_check.py` 新增 `test_fetch_egress_ask_gate_warns_only_on_public_bind`（默认树×0.0.0.0 恰 1 条 warning 且文案带出口、三种 loopback 形态/`deny` 档/`enabled: false`/未声明全静默）；`test_closed_registration_needs_no_listen_declaration` 的断言按 path 收窄（新告警与 registration 门不同族，不许互相遮蔽）。`make config-check` 三态实测：unset=2 warning（不变）、`LISTEN_ADDR=0.0.0.0`=1 error（既有 §8.11）+2 warning（新增出网条）、loopback=1 warning。全仓 hermetic **3222 passed**、docker net 绿、`make lint` 全绿；tools.yaml/README/sandbox 改动过隐私 grep（无本机拓扑/registry/路径事实）。
 
 ### M15 T15.2：门形翻转 —— 名单管免卡，卡片管放行，硬名单管拒绝
 

@@ -718,7 +718,53 @@ registration:
 """
         },
     )
-    assert check(tree, listen_addr="0.0.0.0") == []
+    # Closed registration ⇒ no LISTEN finding at all (§8.11's gate is about
+    # open signup, not the bind). Scoped to registration findings so the
+    # unrelated fetch-egress warning (ADR-017, its own case below) cannot
+    # mask a regression in the gate this case is about.
+    assert [
+        i for i in check(tree, listen_addr="0.0.0.0") if "registration" in i.path
+    ] == []
+
+
+def test_fetch_egress_ask_gate_warns_only_on_public_bind(tmp_path: Path) -> None:
+    """ADR-017's visibility gate: ``unlisted: ask`` × non-loopback bind nags —
+    and every one of the three exits silences it (deny posture, tool off,
+    loopback bind). An unset LISTEN_ADDR stays silent too: config-check
+    guesses nothing, and the registration gate already nags that missing
+    fact once — two findings for one blank would be report noise."""
+
+    def egress() -> list[ConfigIssue]:
+        return [
+            i
+            for i in check(tree, listen_addr=addr)
+            if i.path == "tools.http_fetch.unlisted"
+        ]
+
+    tree = build_tree(tmp_path, {})
+    # Default catalog: http_fetch enabled, unlisted defaults to ask.
+    addr = "0.0.0.0"
+    hits = egress()
+    assert len(hits) == 1 and hits[0].level == "warning"
+    assert "unlisted: deny" in hits[0].message  # the finding names its own exit
+    # Loopback forms are silent…
+    for addr in ("127.0.0.1", "::1", "localhost:3000"):
+        assert egress() == [], addr
+    # …as is the unset declaration…
+    addr = None
+    assert egress() == []
+    # …the deny posture…
+    addr = "0.0.0.0"
+    build_tree(tmp_path, {"tools.yaml": "tools:\n  http_fetch:\n    unlisted: deny\n"})
+    assert egress() == []
+    # …and a switched-off tool.
+    build_tree(
+        tmp_path,
+        {
+            "tools.yaml": "tools:\n  http_fetch:\n    enabled: false\n    unlisted: ask\n"
+        },
+    )
+    assert egress() == []
 
 
 def test_container_sizing_warns_on_overshoot_and_unknown_ram(tmp_path: Path) -> None:

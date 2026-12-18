@@ -23,16 +23,26 @@ tools:
     hard_timeout_s: 300 # 单次执行的硬超时上限（T6.6 并把无网失败翻译成人话）
   http_fetch:
     enabled: true
-    # 空 allowlist = 拒绝一切域名（fail closed）。语义（T6.7 定稿，见
-    # docs/sandbox.md 第 6 节）：裸条目只匹配该主机；`*.example.com` 覆盖
-    # apex 与全部子域；比较用小写/去尾点/IDNA 归一化的主机名。
-    # 无论列了什么，解析到 loopback/私有/link-local（含 169.254.169.254）等
-    # 非公网地址的目标一律被 SSRF 闸拒绝——allowlist 圈的是"站点"，不是
-    # 探测内网的许可。重定向逐跳重跑全套校验（max_redirects 封顶）、
-    # 响应体按 max_response_bytes 截断。
+    # 门形（ADR-017，T15.2；语义全文见 docs/sandbox.md 第 6 节）：
+    # - allowed_domains = **免卡名单**：命中的站点直发，不弹审批卡。裸条目
+    #   只匹配该主机；`*.example.com` 覆盖 apex 与全部子域；比较用小写/
+    #   去尾点/IDNA 归一化主机名。列几条只决定"哪几条不烦人"，不再决定
+    #   "能到哪儿"——那是 unlisted 与地址闸的事。
+    # - unlisted（缺省 ask）：名单外站点的去向。ask = 每次弹卡由人批准
+    #   （session 批准后同 host 免问）；deny = 逐字节复刻旧姿态（名单外
+    #   结构性拒绝，审批也到不了 handler）。公网监听 + ask 会被
+    #   `make config-check` 提醒：卡片是唯一闸时，别把审批点成肌肉记忆。
+    # - denied_domains（可选，缺省空）：硬拒名单，优先级最高——压过
+    #   allowed_domains、压过手写 allow 规则、bypass 模式也放行不了。
+    #   地址闸看不见的那类归它管：有公网 IP/域名的内部服务。
+    #   例：denied_domains: [intranet.example-internal.com]
+    # 无论名单怎么写：解析到 loopback/私有/link-local（含 169.254.169.254）
+    # 等不可路由地址的目标一律被 SSRF 闸拒绝——且连接**钉在通过校验的地址**
+    # 上（T15.1 pinning），DNS 翻脸没有第二次解析可钻。重定向逐跳重跑全套
+    # 校验（max_redirects 封顶），响应体按 max_response_bytes 截断。
     # 注意 http_fetch 是 host 侧工具，**不受 sandbox.network_mode 约束**
-    # （§8.4③）；同样，容器里的 curl 不受本 allowlist 约束——要出网在这里
-    # 逐条评审加域名，并知道这不等于"agent 出网受控"。
+    # （§8.4③）；同样，容器里的 curl 不受这份名单约束——它圈的是"本工具
+    # 哪些站免卡"，不是"agent 出网受控"。
     allowed_domains: []
   # —— 写类工具——
   # 权限引擎（T7.2）的默认姿态由
