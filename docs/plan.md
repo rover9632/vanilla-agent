@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**78 / 92 TODO 完成**（r3.94）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server；下一项由用户圈定，按原序 **M12 T12.1**，T10.4b 仍暂缓）。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M10、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**78 / 96 TODO 完成**（r3.96）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server）。**M15 出网策略改造插入**（r3.96，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"，T15.1–T15.4 ⬜，实施序 T15.1 → T15.2 → T15.3/T15.4）。下一项由用户圈定：按原序 **M12 T12.1**、或 **M15 T15.1**，T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M10、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -67,6 +67,7 @@
 | ADR-014 | **单节点部署** | run 状态在进程内，重启靠 `event_log` + `interrupt` 恢复；跨节点需要外部队列，不在 v1。reload 语义也因此天然是"本进程"。 |
 | **ADR-015** | **config-as-code：装配面 = 仓库文件，DB 只存运行时事实，服务端不接受配置写入**（用户选定） | 一句话原则：**"agent 能做什么"进 git，"agent 做了什么"进 SQLite。** 收益：能力变更天然可评审、可回滚、可 diff；启动即可确定完整能力面（skills/tools/MCP/plugins/hooks/permission rules 全在 `ConfigSnapshot` 里），`config-check` 能在 CI 抓到"skill 引用了被关掉的工具"这类错；DB schema 大幅瘦身（25→14 表），去掉自研 at-rest 加密与主密钥管理（注意：`cryptography` 仍经 `mcp→pyjwt[crypto]` 作为**传递依赖**存在，但不再是我们的直接依赖，也不被 `app/**` 使用 —— 见 ADR-007）；不存在"配置被运行时篡改导致提权"的攻击面（除了文件本身）。代价（三条均已确认接受）：改配置要 reload/重启（SIGHUP，见 §7）；无法 per-user 定制；**provider 花费无法按用户区分 —— 只有一把全局 key（§13-D2），所以账户级隔离靠 per-user token 预算兜底（§8.10），不是靠凭据**。**新增的信任边界：`config/` 目录的文件权限**（§8.7）。 |
 | **ADR-016** | **附件 = workspace 单一所有者 + staged 上传通道 + 每回合 ≤3 张图片进模态（能力配置声明）**（用户选定 2026-12-14） | 流程：`POST /threads/{id}/attachments` 先把字节落进 `data/workspaces/<user>/attachments/<thread_id>/<attachment_id>/<sanitized_name>`（容器里就是 `/work/...`，ADR-006 ⇒ 文件工具与 bash 天然可消费，不需要第二条通道），`attachment` 表记 staged→consumed 生命周期；`POST /messages` 以**保序数组**引用附件 id 并消费（写 `message_part` 的 `image`/`file` 行，`artifact_id` 留空）。**不复用 `artifact` store**：它是内容寻址全局去重（`sha256` UQ），两个用户上传同字节会撞约束，且 `artifacts/` 不在 workspace 内、工具看不见 —— 附件的事实是 workspace 文件，不是仓库工件。**图片模态两条口径（用户已定）**：① **每回合计** —— 本次发送的 user 消息里按上传先后取最多 `max_images_per_message`（默认 3）张进 image parts，历史回合不重挂（渲染成 `<file path=…>` 文本行，模型需要时用工具再读）：成本有界，且"早回合占掉后面名额"这种反直觉不会发生。**附件清单段随消息走**（用户补充 2026-12-14）：只要本次消息带附件，模型可见文本里就注入一段附件清单，逐个列 name / media_type / size / workdir_path 与**去向**（`已进图片模态` / `超出 N 张上限未注入，可用文件工具读` / `非图片文件`）——动机不止"超限落选会让附件隐身"：**进了模态的图片，模型看得见像素却看不见文件名与路径**，没有清单它不知道该拿哪个路径去调 `read_file`/bash。清单由 `render_history` 从 part 行现算（行是事实、渲染是唯一作者），在世开局轮与重放逐字节一致的守卫同样覆盖它；能力门降级（非 vision 模型）时清单就是模型唯一的知晓渠道；② **能力声明** —— `provider.image_models` 名单外的模型一律降级为文本，不拿 provider 的 400 当探测手段（空名单 = 谁都不发图，与 DeepSeek 类非视觉端点的现实对齐）。字节每次从 workspace 读 ⇒ **附件是可变的文件，不是不可变快照**：模型可用 write/bash 改它，历史渲染跟随改动；sha256 只在上传时记作审计，不做双份拷贝（双写一致性的代价高于"回放字节钉死"的价值，而 `/work` 可编辑正是本功能的题中之义）。代价（均已确认接受）：开放注册 ⇒ 磁盘是新的滥用面（staged 洪水不烧 token），首线防线是每文件/每消息限额 + 类型嗅探（magic bytes，不信客户端自报）+ staged TTL 清理（T14.4），per-user 磁盘预算留给部署复核（与 T13.4 同族）；不做病毒扫描，执行面仍由沙箱与权限引擎挡（§8.4）；文件工具读上传内容仍走 `<untrusted>` 包裹（不变量#5），进模态的字节本身不经文本通道 |
+| **ADR-017** | **http_fetch 出网 = "默认询问 + 名单免卡"（用户选定 2026-12-18，修订 ADR-009 的门形）** | `allowed_domains` 从"准入名录"降为 **pre-approved 免卡名单**；新增 `unlisted: ask|deny`（缺省 **ask**）决定未列名单的公网目标是弹卡问人还是硬拒；新增 `denied_domains` 硬拒名单优先级最高（治"有公网 IP/域名的内部服务"——地址检查挡不住的那类）。保留不动：scheme 限制、每跳地址检查（私网/回环/link-local/元数据一律拒，**免卡名单也不赦免**）、重定向逐跳重查、响应尺寸/超时上限、untrusted 包裹、`read_only=False` 姿态。理由：域名名录在运维规模上不可维护、在安全语义上也不是真边界——真边界是"地址空间的结构性拒绝 + 每次新目的地由人决定"（session grant 已提供按 host 的记忆）。**前置条件**：rebinding 残差（§13.2-12）由 T15.1 connection pinning 关闭后，`unlisted` 缺省才翻到 ask；bypass 模式下 ask 自然放行（D8 的双重要求不变，非新增面）。`unlisted: deny` + 空名单 = 逐字节复刻 ADR-009 旧姿态，随时可退。 |
 
 ---
 
@@ -1133,6 +1134,19 @@ SSE 细节：
 
 依赖次序：T14.1 → T14.2 → T14.3 → T14.4（存储面）与 T14.5 → T14.6 → T14.7（模型面），T14.8/T14.9 收尾。每项单独审批，一次只做一项。
 
+### M15 出网策略改造（r3.96 插入里程碑，ADR-017）
+
+> 用户诉求（2026-12-18）：`allowed_domains` 逐站维护不现实，只放几站又让 `http_fetch` 形同虚设；询问过"全球信任域名名单"——不存在这种东西（热度名单≠信任，且经任一在册域的查询参数即可外泄）。定案走"默认询问 + 名单免卡"：安全边界交给**每跳地址检查 + 人工审批卡 + connection pinning**，名单只承担"哪些站不必每次问"的便利性。完整取舍见 ADR-017；`unlisted` 缺省 `ask` 为用户明示，旧姿态经 `unlisted: deny` 一键可退。
+
+| ID | TODO | 验证 | 状态 |
+|---|---|---|---|
+| T15.1 | **Connection pinning**：`net.py` 把校验过的解析结果**钉进连接**——`getaddrinfo` 检查（步骤 4）之后不再让 OS 二次解析（自建 `httpx` transport/网络后端：连已验证 IP，SNI/Host/authority 保持原域名；重定向每跳重新解析+重新钉）。语义零改动：五层门次序、拒绝码、文案原样；只把 docstring 承认的残差（"check 与连接之间重新解析"）变成构造事实上的不可能。**这是 T15.2 翻缺省的前置**：残差过去"有界"靠的就是名单本身。IPv4/IPv6、解析为空、连接失败沿用现有 fault 形状 | 单测：fake transport 模拟 rebinding（解析一次公网、二次内网）→ 拒且报在 hop；既有 `test_tools_net.py` 全套逐拒绝码回归；docker 套真网冒烟可选 | ⬜ |
+| T15.2 | 门形翻转：`HttpFetchToolEntry` 新增 `unlisted: Literal["deny","ask"] = "ask"` 与 `denied_domains: list[DomainStr] = []`；`_authorize` 次序改为 **denied 硬拒 → scheme/地址每跳检查（保留，名单不赦免）→ allowed 命中=免卡 → 未列走 `unlisted` 分支**（ask：放行到权限层，吃既有 `read_only=False` 的 ask 卡，target=host；deny：现有硬拒文案）。**免卡的实现落在权限层**：装配期把每个 allowed_domains 条目合成内部 allow 规则（provenance 标 `tools.yaml:http_fetch.allowed_domains`，deny/ask 规则与 mode 优先级恒高于合成规则；session grant 机制复用，批一次同 host 免问）。工具描述（模型可见文本）改口 | schema 单测（缺省值/值集/坏 DomainStr）；`_authorize` 各层拒绝与放行矩阵（deny×allow×unlisted 三态 × 在册/私网/元数据）；合成规则的 provenance 与优先级用例；e2e：未列域 fetch→卡→allow once→同 host 二次 session 免卡；`unlisted: deny` 回归旧行为 | ⬜ |
+| T15.3 | 配置面与门：`config/tools.yaml` 注释块重写（空名单+缺省 ask = "都能问、每站一次卡"；`deny` 档用法；`denied_domains` 例）；`config-check` 新 warning：`unlisted: ask` 且 `LISTEN_ADDR` 非 loopback（§8.11 同族——出网卡是人工闸，公网部署别批成肌肉记忆）；`config/README.md` http_fetch 行改口径；`docs/sandbox.md` §7 的"allowlist 只管本工具"不对称说明随之改 | config-check fixture 一条 warning 样本；README/注释过隐私 grep | ⬜ |
+| T15.4 | 收口：`test_tools_net.py` 涉"名单准入"的用例改按免卡语义（`deny` 模式保留全套硬拒回归）；`net.py` 模块 docstring 重写威胁模型段（残差条目移"已关闭"）；§13.2-12 关闭记录、§12 风险表"抓取内容操纵工具"行与 §8.5 第 5 条同步改口；`make test`/`make lint` 全绿 | 全仓 hermetic 绿；漂移探针：改 `unlisted: deny` 后相关用例仍绿（两态皆一等公民） | ⬜ |
+
+依赖次序：T15.1（pinning，前置）→ T15.2（门形）→ T15.3/T15.4。每项单独审批，一次只做一项。
+
 ### 延后（v1.1+，不在本计划审批范围）
 
 管理控制台（**当前架构下无对应 API，若要做得先推翻 ADR-015**）、后台 bash 任务与 `bash_output`、MCP resources、跨 run 长期记忆、worktree 隔离、OTel/Langfuse 追踪、多节点调度、配置变更的 git-PR 自动化、建议规则片段渲染（原 T7.5，§13-D6 取消），以及任何“用户自助改权限”的产品面（连“替代方案”都不给）。
@@ -1252,6 +1266,7 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
     修法是先看 `sub.signalled`：唤醒是"还有耐久行没读"的证据，行状态不是。
     → 三条都属唤醒路径，T6.8 接工具确实把它们放大了（每调用多 3–5 帧边界事件），这也是它必须在这
     一片被解决而不是排到后面的原因。
+12. **`http_fetch` 的 DNS rebinding 残差**（T6.7 记为"可接受"：地址检查与实际连接之间 OS 二次解析，名单封住了能参赛的域名）。→ **M15 回答**：`unlisted: ask`（ADR-017）把封套撤走，残差变无界，故由 **T15.1 connection pinning 关闭**，且 T15.1 必须先于 T15.2 的缺省翻转落地。回答时机：已排定，不再是开放问题。
 
 ### 13.3 此前轮次已关闭（保留以便追溯编号）
 
