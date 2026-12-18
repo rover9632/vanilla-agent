@@ -71,9 +71,12 @@ from app.agent.model import (
     ToolCallDelta,
 )
 from app.config.loader import compose_permission_rule_lines
+from app.config.schema import BUILTIN_TOOL_NAMES
 from app.core.env import EnvSettings
 from app.core.principal import Principal
 from app.db.tool_calls import ToolCallRepo
+from app.skills.frontmatter import SKILL_FILENAME
+from app.tools.builtin import BUILTIN_TOOL_SPECS
 from app.workspace.paths import ensure_workspace_root
 
 pytestmark = pytest.mark.anyio
@@ -371,14 +374,20 @@ async def test_the_tool_result_goes_back_to_the_model_wrapped_as_data(
     client = provider.client
     assert len(client.requests) == 2, [r.summary() for r in client.requests]
     # Turn one had to be *told* the tool exists — the catalog projection T6.8 wired in.
-    # The negative half is `todo_write`, not a write tool: which names are offered is the
-    # `enabled` bit, and the only builtin the shipped config still switches off is the one with
-    # no handler behind it (`EXPECTED_DISABLED` in test_shipped_config.py — `task` was the other
-    # until T10.2 gave it one). Offering that name would promise the model a call that cannot
-    # run, which is also why the prompt's agents section keys off the same catalog.
-    names = [tool.name for tool in client.requests[0].tools]
-    assert "read_file" in names and "todo_write" not in names, (
-        "the shipped config disables todo_write, so it must not be offered"
+    # The expected offer is derived from the booted snapshot, not from a list: which names
+    # are on is the `enabled` bit in config, and the projection must mirror it exactly. The
+    # one name pinned by hand is `todo_write` — the builtin with no handler in this build,
+    # which must stay un-offered however the roster moves (offering it would promise the
+    # model a call that cannot run; see EXPECTED_DISABLED in test_shipped_config.py).
+    _app, runtime = booted
+    catalog = runtime.store.current.tools.tools
+    enabled = {n for n in BUILTIN_TOOL_NAMES if getattr(catalog, n).enabled}
+    offered = {tool.name for tool in client.requests[0].tools}
+    assert offered & set(BUILTIN_TOOL_NAMES) == enabled, (
+        "the projection must match the snapshot's enabled bit, name for name"
+    )
+    assert "todo_write" not in offered, (
+        "todo_write has no handler in this build, so it must not be offered"
     )
     second = client.requests[1]
     tool_messages = [m for m in second.messages if m.role == "tool"]
@@ -501,20 +510,25 @@ async def test_a_skill_is_loaded_then_followed(tmp_path: Path) -> None:
 
 
 async def test_a_shipped_skill_completes_a_task_end_to_end(tmp_path: Path) -> None:
-    """T9.5's acceptance row: 端到端用 skill 完成一次任务 — with the skill the repo SHIPS.
+    """T9.5's acceptance row: 端到端用 skill 完成一次任务 — with a skill the repo SHIPS.
 
     The case above writes its own ``point-form`` skill so it can assert text it authored;
-    this one asserts against ``config/skills/repo-map`` as committed, which is the other
-    half of "示例 skills … 文档步骤可复现": an example that no test ever loads is a sample,
-    not a feature. ``repo-map`` is the pick because its procedure is host-side only
-    (``list_dir``/``read_file``), so the task completes with ``sandbox_mode: off`` — the
-    shipped skill is not secretly requiring a container to be demonstrated.
+    this one loads from the shipped tree, the other half of "示例 skills … 文档步骤可复现":
+    an example that no test ever loads is a sample, not a feature. But NOTHING here names
+    a shipped example by hand: the slug, body bytes, declared version and companion list
+    are read back off the assembled snapshot, so rewording or adding examples breaks this
+    test only when the rewrite violates a contract (one index line per skill, body
+    returned unwrapped, the companion listing matches the directory) — never when prose
+    moves. The pick is the first skill whose declared tools are all read-only, so the
+    task completes under ``sandbox_mode: off`` with no approval: the examples stay
+    demonstrable on the shipped posture, whichever of them is load-bearing.
 
     What has to be true, in order:
-    * request 1 carries the index line for EVERY shipped skill and none of their procedures
+    * request 1 carries the index line for EVERY shipped skill and none of their bodies
       (ADR-008's cost claim, measured against the real bytes);
-    * loading ``repo-map`` returns that committed body unwrapped (§8.5's exemption) and says
-      it has no companions — the other half of the listing contract;
+    * loading the chosen skill returns its committed body unwrapped (§8.5's exemption)
+      with a companion listing that agrees with the directory — the other half of the
+      listing contract;
     * following the procedure works, and what it reads stays quarantined data;
     * nothing parked: all three calls are ``read_only``, so no card was raised.
     """
@@ -535,8 +549,22 @@ async def test_a_shipped_skill_completes_a_task_end_to_end(tmp_path: Path) -> No
     try:
         user = await sign_in(client, "cartographer@example.test")
         h = await served((app, runtime), user, provider)
+        # The pick is derived, not named: the first skill whose declared tools are all
+        # read-only, so the whole arc completes on the host with no approval and no
+        # container — whichever example the tree happens to ship.
+        snap = runtime.store.current
+        read_only = {spec.name for spec in BUILTIN_TOOL_SPECS if spec.read_only}
+        picks = [
+            (slug, snap.skills.get(slug))
+            for slug in snap.skills.slugs
+            if set(snap.skills.get(slug).doc.frontmatter.allowed_tools or ())
+            <= read_only
+        ]
+        assert picks, "no shipped skill demonstrates an all-read-only procedure"
+        slug, entry = picks[0]
+
         run_id, _thread, frames = await h.run(
-            call_turn("skill_load", '{"slug": "repo-map"}', call_id="c0"),
+            call_turn("skill_load", f'{{"slug": "{slug}"}}', call_id="c0"),
             call_turn("list_dir", '{"path": "."}', call_id="c1"),
             call_turn("read_file", '{"path": "notes/a.txt"}', call_id="c2"),
             ScriptedTurn.text("导览：notes/ 一个目录，一个文本文件。"),
@@ -548,22 +576,34 @@ async def test_a_shipped_skill_completes_a_task_end_to_end(tmp_path: Path) -> No
             return [m.content or "" for m in request.messages if m.role == "tool"]
 
         system = requests[0].messages[0].content or ""
-        for slug in ("code-review", "repo-map", "summarize-file"):
-            assert f"- {slug}: " in system, slug
-        # …and none of their procedures: one line each is the whole claim. These markers
-        # come from the committed bodies, so rewriting an example without touching this
-        # test breaks the *right* thing (the index line stays one line per skill).
-        for procedure_bytes in ("抽一条主线", "references/checklist.md", "只读四件套"):
-            assert procedure_bytes not in system, procedure_bytes
+        for listed in snap.skills.slugs:
+            assert f"- {listed}: " in system, listed
+        # …and none of the bodies: one index line each is the whole claim. Compared on the
+        # real bytes rather than quoted phrases, so an example's prose may move freely —
+        # only a body leaking into every prompt fails here.
+        for listed in snap.skills.slugs:
+            assert snap.skills.get(listed).doc.body not in system, listed
         assert any(t.name == "skill_load" for t in requests[0].tools)
 
         loaded = tool_contents(requests[1])
         assert len(loaded) == 1
-        assert loaded[0].startswith("# skill: repo-map (")
-        assert "declared version 1.0.0" in loaded[0]
-        assert "抽一条主线" in loaded[0]
+        assert loaded[0].startswith(f"# skill: {slug} (")
+        assert f"declared version {entry.doc.frontmatter.version}" in loaded[0]
+        assert entry.doc.body in loaded[0], "the body comes back whole and unwrapped"
         assert "<untrusted" not in loaded[0]
-        assert "Companion files: none." in loaded[0]
+        # The companion half of the listing contract, checked against the directory the
+        # snapshot was assembled from: what the tool says and what the files are agree.
+        skill_dir = config / "skills" / slug
+        companions = sorted(
+            p.relative_to(skill_dir).as_posix()
+            for p in skill_dir.rglob("*")
+            if p.is_file() and p.relative_to(skill_dir).as_posix() != SKILL_FILENAME
+        )
+        if companions:
+            for rel in companions:
+                assert rel in loaded[0], rel
+        else:
+            assert "Companion files: none." in loaded[0]
 
         listed = tool_contents(requests[2])
         assert len(listed) == 2

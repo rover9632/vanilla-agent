@@ -22,6 +22,7 @@ from contextlib import suppress
 from typing import Any
 
 import httpx
+import yaml
 from fastapi import FastAPI
 
 from app.agent.assembly import ClientFactory
@@ -30,9 +31,32 @@ from app.core.env import REPO_ROOT, EnvSettings
 from app.main import create_app
 
 PW = "a-long-enough-signup-passphrase"
-#: From the shipped config, asserted rather than assumed: a test that hardcoded its
-#: own model name would pass even if the deployment default moved.
-DEFAULT_MODEL = "deepseek-flash"
+
+
+def _shipped_default_model() -> str:
+    """The deployment default model name, READ rather than restated.
+
+    The suite's claim is "the API follows the configured default" — who that
+    default is belongs to ``config/``, so a deployment moving ``model_name``
+    moves the tests with it instead of turning a routine config edit into a
+    test edit. The local overlay is applied the way the loader defines it —
+    replacement, the last existing file wins (``config_allow_local=True`` in
+    :func:`test_env`).
+    """
+    provider: dict[str, Any] = {}
+    for name in ("settings.yaml", "settings.local.yaml"):
+        path = REPO_ROOT / "config" / name
+        if path.exists():
+            block = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get(
+                "provider"
+            )
+            provider = block if isinstance(block, dict) else {}
+    model = provider.get("model_name")
+    assert isinstance(model, str) and model, "no provider.model_name in the config tree"
+    return model
+
+
+DEFAULT_MODEL = _shipped_default_model()
 API = "/api/v1"
 MAX_PAGE = 100  # app.api.threads.MAX_PAGE, restated so the bound is named in tests
 

@@ -24,9 +24,23 @@
 
 - **2026-12-16 r3.94**：**T11.5 ✅ —— M11 收官（status 端点 + 运维文档）**。`/mcp/status` 的 T1.8 占位字段转正：`state` 扩为 `not_connected/connecting/connected/degraded`（manager 的 disabled **折进** not_connected——`enabled` 位是唯一事实）、`tool_count`/`last_error`（净化文本）来自 `MCPClients`；view 以 roster 驱动行、manager 填活状态（幽灵 entry 造不出行）；`build_router(store, mcp=None)` 可选协作者，gen-ts 再生成（union 扩宽 1 行，**M11 全程唯一一次线改动**）。新 `docs/mcp.md`：改动清单五步、§7 脱敏字段表、权限矩阵（annotations 是证词、`requires_approval` 是钥匙）、elicitation 两条明码代价 + sampling 拒绝、信任边界、七行排障表；`config/README.md` MCP 行改写成运维口径 + 指针。见 §2 T11.5 行。
 
-- **当前状态（2026-12-16，M11 收官）**：**78 / 92 TODO 完成**。M11 五片全部落地（T11.1–T11.5 ✅）；**手动验收项留用户**：按 `docs/mcp.md` 接一个真实第三方 server，核对 `/mcp/status` 与 config report 一致。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），T10.4b（`todo_write`）仍暂缓；开 M12 时按维护规则 3 把本文件 M11 各节移入 `progress-history.md`。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（M11 后语义再+1：还要并「已连 MCP 工具」，registry 的 MCP 门与桥接 findings 是现成读面）；④ T13.2 接住「加载次数/正文每轮付费」的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。另有一笔**与代码无关的待决账**：89b4037 改出厂 `settings.yaml`（`image_models: [deepseek-flash]`）后，三条钉「出厂图片门关闭」姿态的用例随之失败（`test_shipped_config::test_default_posture_is_the_pinned_safest_one` + `test_api_attachments` 消费例 + `test_api_attachments_e2e` 全链路例——前两者在未含 M11 改动的 HEAD 上复现，第三例是同因的 assert-then-replace 漂移哨兵）；改回配置或重钉测试，由用户定夺。
+- **2026-12-17 r3.95**：**测试策略收口——配置用例盯合法性不盯具体值（plan §10 新行定案）**，并随之结清 §1 末"与代码无关的待决账"（按重钉测试方向，不改回配置）。`test_shipped_config.py` 重写：姿态/数值/roster/规则清单/示例 slug 的值钉全部撤除，保留并强化合法性面（零 findings 装配、索引↔目录镜像、grammar+provenance、明文密钥扫描、示例引用界、文档锚点），唯一 roster 钉为 `todo_write`。功能套脱钩：`http_app.DEFAULT_MODEL` 从 config 树读回（local 替换语义同步 loader）；`test_api_tools_e2e` 的 catalog 断言从快照派生 enabled 集（`todo_write` 钉保留），skill/agent 两例改按形状从快照挑示例并以快照值断言；`test_api_attachments_e2e` 的 image 门改 YAML 级自造（值 = 当时的 `model_name`）；`test_api_attachments`（切片套）新增模块级 `env` fixture 自带树（门 held 关 + 自设 1 MiB 上传界，超限例不再依赖出厂数值）。验证：全仓 hermetic `make test` 绿；另做配置漂移探针（改模型名/关门/改限额/改正文/加合法规则）复跑全绿确认脱钩成立。见 §2 维护行。
+
+- **当前状态（2026-12-16，M11 收官）**：**78 / 92 TODO 完成**。M11 五片全部落地（T11.1–T11.5 ✅）；**手动验收项留用户**：按 `docs/mcp.md` 接一个真实第三方 server，核对 `/mcp/status` 与 config report 一致。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），T10.4b（`todo_write`）仍暂缓；开 M12 时按维护规则 3 把本文件 M11 各节移入 `progress-history.md`。跨里程碑欠账仍在册：② 信任区界线（enabled 但未 `trusted` 的插件正文落在指令区）；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（M11 后语义再+1：还要并「已连 MCP 工具」，registry 的 MCP 门与桥接 findings 是现成读面）；④ T13.2 接住「加载次数/正文每轮付费」的账（读 `run.params_json.config_version` + `dump` 的 `content_sha256`，不需要新列）。~~与代码无关的待决账（89b4037 姿态改动打红的三条钉值用例）~~ **已结**：r3.95 按新策略重钉测试（撤值钉、功能套自造值），配置保持 M14 起的开放门不改回。
 
 ## 2. 已完成 TODO 的实现与验证记录（M11）
+
+### 维护 · 2026-12-17（r3.95）：配置测试盯合法性不盯值 —— 值钉撤除与功能套脱钩
+
+- **要求**：`config/` 的数值/名单是高频运维改动面，人工无法为每个值维护对应测试样例；配置面测试只盯**合法性**，功能测试需要特定值时**自带值**（定案写进 `plan.md` §10「配置值与测试」行）。89b4037 放开 `image_models` 后打红的三条钉值用例即此病的实例。
+
+- **落点与口径**：
+  - `test_shipped_config.py` 重写为合法性套：装配零 findings（schema/`${env:}` 展开/跨文件 `validate()` 全在此门后，值改错了照样红）；skill/agent 索引与磁盘目录**互为镜像**（slug 集合从树上读，不再在册）；权限规则只查 grammar、provenance 连续、无重复（条数/效果/pattern 不再在册）；明文密钥扫描、示例引用界（`allowed_tools`/`exclude_tools`/mode/预算 ∈ 装配面）、文档锚点原样保留。撤除的值钉：姿态数值（容器数/并发/附件四界/TTL/超时）、`EXPECTED_ENABLED` 全名单、env 引用集合相等、示例正文短语。唯一保留：`todo_write` 禁用位（无 handler = 代码事实）。
+  - `http_app.DEFAULT_MODEL`：从 `settings.yaml`（存在 `settings.local.yaml` 则按 loader 的**整替换**语义取胜者）读回 `provider.model_name`，不再是硬编码——线程/运行断言的是"API 跟随配置的默认值"这件事。
+  - `test_api_tools_e2e.py`：catalog 断言 = 「投影与快照 enabled 集逐名相等」+ `todo_write` 不在列（钉因由保留）；"shipped skill/agent 端到端可用"两例改为**从快照按形状挑示例**（read-only 工具集的 skill / 带 `exclude_tools` 的 agent），断言读快照值（版本、正文、预算、排除集），改示例文字不再要求改测试。
+  - `test_api_attachments_e2e.py`：`image_models` 翻开改 YAML 级编辑（值 = 当时的 `model_name`），撤掉 assert-then-replace 文本哨兵；`test_api_attachments.py`（切片套）自带 config 树：门 held 关（降级断言是机制的，不是出厂姿态的）+ 自设 1 MiB 上限（超限流随之变小变快）。
+  - `test_workspace_attachments.py`：TTL 常量注释改口（注入值，非配置读取）。
+- **验证**：全仓 hermetic `make test` 全绿；漂移探针两轮——(1) 模型改名+示例正文改写+加合法规则；(2) 再叠加图片门关闭、`max_file_bytes`/容器数/并发/`max_turns`/provider 超时/`max_tokens` 改动——每轮全量复跑均绿；探针期间误写两条**非法**规则（`glob(**/*.probe)`、`grep(*)`）被启动门正确拒绝，反证合法性门仍在位。探针改动已全部还原，工作区只余测试与文档。
 
 ### M11 T11.5：status 端点与运维文档 —— roster 驱动行，manager 填活状态
 

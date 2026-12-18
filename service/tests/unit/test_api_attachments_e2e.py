@@ -10,11 +10,11 @@ this test can prove is that the five agree over real HTTP: the bytes a browser
 would multipart are the bytes the provider request carries, and the path the
 manifest names is the path the file tool opens.
 
-The case owns its config tree — a copy of the shipped one with
-``image_models`` switched on — for the T9.3/T10.3 reason: the shipped posture
-gates no model for images (that is its *reviewed default*, pinned by
-``test_shipped_config``), and a vision deployment is a configuration fact, not
-something a test may invent behind the deployment's back.
+The case owns its config tree — a copy of the shipped one with the default
+model switched into ``image_models`` — for the T9.3/T10.3 reason: the image
+gate is a deployment configuration fact, so the test states it in its own
+tree instead of inheriting whatever posture the shipped file happens to
+carry. The switch names no value: it points at whatever ``model_name`` IS.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from http_app import (
     API,
     REPO_ROOT,
@@ -55,18 +56,27 @@ def provider() -> Scripts:
 
 
 def vision_env(tmp_path: Path) -> EnvSettings:
-    """The shipped tree with one reviewed change: the default model may see
-    images. Asserted-then-replaced rather than regex'd, so a settings.yaml
-    that drifts fails here loudly instead of silently testing the wrong
-    posture."""
+    """The shipped tree with one functional change: the default model may see
+    images. The edit is YAML-level and names no value — ``image_models`` is
+    set to whatever ``model_name`` IS — so the case survives the deployment
+    renaming models or rewording the file, and tests the vision gate rather
+    than the shipped posture's transcription."""
     config = tmp_path / "config"
     shutil.copytree(REPO_ROOT / "config", config)
-    settings = (config / "settings.yaml").read_text(encoding="utf-8")
-    assert "image_models: []" in settings, "shipped posture drifted; update this test"
-    (config / "settings.yaml").write_text(
-        settings.replace("image_models: []", "image_models: [deepseek-flash]"),
-        encoding="utf-8",
+    # Local overlays REPLACE their base document (merge.py), so patch the file
+    # the loader will actually read for the provider block.
+    target = config / "settings.local.yaml"
+    if not target.exists():
+        target = config / "settings.yaml"
+    data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    provider = data.setdefault("provider", {})
+    assert isinstance(provider, dict), (
+        f"provider block is not a mapping in {target.name}"
     )
+    model = provider.get("model_name")
+    assert isinstance(model, str) and model, target
+    provider["image_models"] = [model]
+    target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return EnvSettings(
         repo_root=REPO_ROOT,
         data_dir=tmp_path / "data",

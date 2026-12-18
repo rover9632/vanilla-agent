@@ -1,10 +1,16 @@
 """The T14.3 HTTP surface: ``POST /threads/{id}/attachments`` + its GET twin.
 
-Booted as the real app (shipped snapshot, real middleware, real repos, real
-DATA_DIR under tmp), asserting what the plan's acceptance column names:
+Booted as the real app over the suite's OWN copy of the shipped tree (real
+middleware, real repos, real DATA_DIR under tmp), with the two settings this
+file's assertions are about written by the file itself — see the ``env``
+fixture: an attachment cap it can size its streams against, and the image gate
+held CLOSED so the degradation it proves is the gate's, not whichever posture
+``config/settings.yaml`` happens to carry today. Asserting what the plan's
+acceptance column names:
 
-* 超限 — a >8 MiB stream answers 413 ``payload_too_large`` and leaves
-  **nothing** behind (no row, no file) — the count happens while streaming;
+* 超限 — a stream past the suite's own cap answers 413 ``payload_too_large``
+  and leaves **nothing** behind (no row, no file) — the count happens while
+  streaming;
 * 嗅探对 / 自报误导 — magic bytes own the ``image/*`` label, a lying claim
   lands as octet-stream, a truthful text claim survives;
 * 跨用户 — foreign thread, foreign attachment, mismatched pair: one 404
@@ -19,13 +25,18 @@ DATA_DIR under tmp), asserting what the plan's acceptance column names:
 from __future__ import annotations
 
 import re
+import shutil
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import pytest
+import yaml
 from fastapi import FastAPI
-from http_app import API, Session, new_thread, wait_status
+from http_app import API, REPO_ROOT, Session, new_thread, wait_status
 
 from app.api.attachments import _safe_basename
+from app.core.env import EnvSettings
 from app.core.principal import Principal
 from app.db.attachments import AttachmentRepo
 from app.workspace.paths import workspace_root
@@ -36,7 +47,46 @@ GIF = b"GIF89a" + b"g" * 80
 WEBP = b"RIFF\x50\x00\x00\x00WEBP" + b"w" * 64
 TEXT = b"# notes\nthe model should read me with a tool\n"
 ZIP_LIKE = b"PK\x03\x04" + b"\x00\x01\x02" * 30
-MAX_FILE = 8 * 1024 * 1024  # settings.attachments.max_file_bytes (shipped)
+#: The suite's OWN cap, written into its config copy below: the 413 assertions
+#: read this number back from the response details, and a small cap keeps the
+#: oversize-stream test cheap. It deliberately does not track the shipped
+#: default — this file tests the ledger, not the deployment's budget.
+MAX_FILE = 1024 * 1024
+
+
+@pytest.fixture
+def env(tmp_path: Path) -> EnvSettings:
+    """The shipped tree with two values owned by the suite, for the reason the
+    vision e2e states for its opposite switch: the assertions below speak of the
+    image-gate CLOSED (``status=skipped_model_not_vision``) and of a stream past
+    a known cap. Those are properties of the MECHANISM; inheriting them from
+    whatever posture ``settings.yaml`` carries today turns a deployment edit into
+    a red suite. The edit is YAML-level on the document the loader will actually
+    read (``*.local.yaml`` replaces its base — merge.py), so the file may be
+    reworded freely around it."""
+    config = tmp_path / "config"
+    shutil.copytree(REPO_ROOT / "config", config)
+    target = config / "settings.local.yaml"
+    if not target.exists():
+        target = config / "settings.yaml"
+    data = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+    provider = data.setdefault("provider", {})
+    assert isinstance(provider, dict), (
+        f"provider block is not a mapping in {target.name}"
+    )
+    provider["image_models"] = []
+    attachments = data.setdefault("attachments", {})
+    attachments["max_file_bytes"] = MAX_FILE
+    target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return EnvSettings(
+        repo_root=REPO_ROOT,
+        data_dir=tmp_path / "data",
+        config_dir=config,
+        openai_api_key="test-key-not-a-secret",
+        session_cookie_secure=False,
+        config_allow_local=True,
+        sandbox_mode="off",
+    )
 
 
 async def upload(
@@ -369,9 +419,10 @@ async def test_a_message_consumes_its_references_and_records_parts(
     assert err["code"] == "invalid_request"
     assert err["details"]["reason"] == "attachment_consumed"
 
-    # The live turn told the model where the files are: the shipped config
-    # gates no model for images (image_models=[]), so the manifest names the
-    # PNG's fate and both addresses — T14.7's text floor under the modality.
+    # The live turn told the model where the files are: THIS suite's tree gates
+    # no model for images (see the env fixture), so the manifest names the PNG's
+    # fate and both addresses — T14.7's text floor under the modality. The
+    # mirrored case (gate open → real image parts on the wire) is the e2e file's.
     request = provider.current.seen[-1]
     asked = [m for m in request.messages if m.role == "user"]
     content = asked[-1].content

@@ -1474,12 +1474,12 @@ __all__ = []
 async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
     booted: tuple[FastAPI, Any], user: Session, provider: Scripts
 ) -> None:
-    """§9 T10.2's acceptance row, on the shipped config and the shipped ``reader`` definition.
+    """§9 T10.2's acceptance row, on the shipped config and one shipped definition.
 
     Three things are proved at once, and each is a different layer's promise:
 
     * **a delegation costs approval** — ``kind=agent`` and not ``read_only``, so the engine
-      asks; the card names ``task(reader)`` because the permission target is the definition,
+      asks; the card names ``task(<name>)`` because the permission target is the definition,
       not the brief (an argument that changes every turn cannot be a rule's subject);
     * **the child is a real run of its own** — its row carries ``parent_run_id``/``agent_name``
       and it answers on the *definition's* prompt, with the *narrowed* tool set;
@@ -1488,17 +1488,31 @@ async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
       model prose written after reading untrusted input, so laundering it into an instruction
       would be the cheapest pivot in the system (§8.5).
 
-    The narrowed surface is asserted against the shipped file: ``reader`` excludes the write and
-    exec tools and inherits everything else minus ``task`` — so ``bash`` must be gone for the
-    *definition's* reason while ``read_file`` survives, and no name may appear that the parent
-    was not offered.
+    Which definition, and what it claims, is read back off the snapshot rather than quoted:
+    the pick is a shipped definition that narrows by ``exclude_tools`` (the inheritance shape),
+    and the assertions follow its own frontmatter — excluded names gone, its own budget if it
+    declares one, and no name the parent was not offered. Renaming or rewording the examples
+    moves this test with them; only a definition that stops demonstrating narrowing fails it.
     """
     _app, runtime = booted
+    snap = runtime.store.current
+    narrowing = [
+        snap.agents.get(name)
+        for name in snap.agents.names
+        if snap.agents.get(name).doc.frontmatter.exclude_tools
+    ]
+    assert narrowing, (
+        "the shipped tree carries no definition that demonstrates narrowing "
+        "by exclusion — the delegation shape this case proves has no example"
+    )
+    defn = narrowing[0]
+    fm = defn.doc.frontmatter
+    agent = defn.doc.name
     thread_id = await _new_thread(user)
     provider.queue(
         call_turn(
             "task",
-            json.dumps({"agent": "reader", "prompt": "where is the entrypoint?"}),
+            json.dumps({"agent": agent, "prompt": "where is the entrypoint?"}),
             call_id="c0",
         ),
         ScriptedTurn.text("subagent: src/main.py:1"),
@@ -1518,7 +1532,7 @@ async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
     (ask,) = [i for i in interrupts if i["run_id"] == run_id]
     prompt = PermissionPrompt.model_validate(ask["prompt"])
     assert prompt.tool == "task" and prompt.kind == "agent"
-    assert prompt.target == "reader", "the card shows which definition is being invoked"
+    assert prompt.target == agent, "the card shows which definition is being invoked"
 
     resolved = await resolve(user, ask["id"], decision="allow", scope="once")
     assert resolved["delivered"] == "waiter", resolved
@@ -1535,10 +1549,13 @@ async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
             )
         ]
     )
-    assert child["agent_name"] == "reader"
+    assert child["agent_name"] == agent
     assert child["status"] == "completed"
-    # The definition's own budget, not the deployment default: reader.md says ten turns.
-    assert child["max_turns"] == 10
+    # The definition's own budget when it declares one, the deployment default otherwise —
+    # both read from the snapshot, neither quoted here.
+    assert child["max_turns"] == (
+        fm.max_turns if fm.max_turns is not None else snap.settings.limits.max_turns
+    )
     assert child["config_version"] == parent["config_version"]
 
     rows = await rows_of(runtime, user, run_id)
@@ -1556,19 +1573,24 @@ async def test_a_delegation_asks_once_and_the_child_answers_the_parent(
 
     # The parent was told the subagents exist — and only because its catalog carries ``task``.
     assert "Subagents available" in (parents[0].messages[0].content or "")
-    assert "reader" in (parents[0].messages[0].content or "")
+    assert agent in (parents[0].messages[0].content or "")
 
     child_request = children[0]
-    assert "你是只读检索子代理" in (child_request.messages[0].content or ""), (
+    # The definition's own prose is the child's system prompt — compared as first-line
+    # containment so the example can be reworded freely, but not replaced by boilerplate.
+    body_head = defn.doc.body.strip().splitlines()[0]
+    assert body_head in (child_request.messages[0].content or ""), (
         "the definition's body is the child's system prompt"
     )
     assert [m.role for m in child_request.messages] == ["system", "user"]
     assert child_request.messages[1].content == "where is the entrypoint?"
     names = {tool.name for tool in child_request.tools}
-    assert "read_file" in names, "inherited from the parent"
-    assert "bash" not in names and "write_file" not in names, (
-        "the shipped definition excludes them"
+    assert names, "the child keeps a working surface"
+    assert not (names & set(fm.exclude_tools or ())), (
+        "the definition's exclusions are its own, not decorative"
     )
+    if fm.tools is not None:
+        assert names <= set(fm.tools), "an allowlist definition is bounded by its list"
     assert "task" not in names, "an inherited surface drops task (§9)"
     parent_names = {tool.name for tool in parents[0].tools}
     assert names <= parent_names, "a child is never wider than the run that delegated"

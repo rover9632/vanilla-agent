@@ -53,7 +53,7 @@ from app.workspace.paths import WORKSPACES_DIR_NAME, workspace_root
 
 U1 = Principal("u1")
 TS = "2026-01-01T00:00:00+00:00"
-TTL = 86_400.0  # matches settings.attachments.staged_ttl_s (shipped)
+TTL = 86_400.0  # the suite injects this into the housekeeper; not a config read
 SHA = "cd" * 32
 
 

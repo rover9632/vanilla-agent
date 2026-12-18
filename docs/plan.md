@@ -1150,6 +1150,7 @@ SSE 细节：
 | API/e2e | `httpx.AsyncClient(transport=ASGITransport)` + 内存 SSE 解析器，覆盖"发消息→工具→审批→终态→断线重放" |
 | 前端 | `vitest`（reducer/store/sse 解帧）+ `tsc --noEmit` strict；Playwright 冒烟视时间在 M13 决定 |
 | 静态 | `ruff check` + `ruff format --check` + **`pyright`**（2026-11-22 定案替换 mypy：编辑器与门同源；`[tool.pyright]` standard 起步、向 strict 逐步收紧；include=app+tests 比原 `mypy app` 覆盖面更大。复现性注意：pip `pyright` 是 shim，npm 载荷不在 uv.lock 哈希内，`uv sync` 时需网络一次；Node 本就是 web 侧硬依赖）；`make gen-ts` 漂移即失败；`make config-check` 纳入 lint 目标 |
+| 配置值与测试（2026-12-17 定案） | 对出货 `config/` 的用例**只盯合法性，不盯具体值**：可断言"零 findings 装配、索引与目录互为镜像、语法+provenance 齐、无明文密钥、资源引用在界内"；不得钉数值缺省、模型名、工具 enabled 集、示例 slug/规则清单等运维可自由改动的值。需要特定值的功能用例**自带 config 树**（shipped 副本 + YAML 级改写，值归测试所有）或从已装配置快照读回派生值；live 标记用例同理"跑通功能、不钉值"。唯一在册例外：`todo_write` 的禁用位——本 build 无 handler，开它就是虚假能力，属代码事实而非运维选择（同规则另一侧见 `test_config_schema`） |
 | 覆盖目标 | `config/`、`agent/`、`permissions/`、`sandbox/`、`workspace/paths.py`、`auth/` ≥ 85%；§3 不变量每条 ≥1 用例（含第 7 条"零配置写入"用 grep 式守卫测试） |
 | 回归护栏 | 每个 bug 先加失败用例；本文件验证列写具体命令，避免"看起来能跑" |
 
