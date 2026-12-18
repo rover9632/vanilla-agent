@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**78 / 96 TODO 完成**（r3.96）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server）。**M15 出网策略改造插入**（r3.96，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"，T15.1–T15.4 ⬜，实施序 T15.1 → T15.2 → T15.3/T15.4）。下一项由用户圈定：按原序 **M12 T12.1**、或 **M15 T15.1**，T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M10、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**79 / 96 TODO 完成**（r3.97）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server）。**M15 出网策略改造进行中**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1 connection pinning ✅**，实施序 T15.1 → T15.2 → T15.3/T15.4）。下一项由用户圈定：**M15 T15.2**（门形翻转）、或回原序 **M12 T12.1**，T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M10、M14）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -1140,7 +1140,7 @@ SSE 细节：
 
 | ID | TODO | 验证 | 状态 |
 |---|---|---|---|
-| T15.1 | **Connection pinning**：`net.py` 把校验过的解析结果**钉进连接**——`getaddrinfo` 检查（步骤 4）之后不再让 OS 二次解析（自建 `httpx` transport/网络后端：连已验证 IP，SNI/Host/authority 保持原域名；重定向每跳重新解析+重新钉）。语义零改动：五层门次序、拒绝码、文案原样；只把 docstring 承认的残差（"check 与连接之间重新解析"）变成构造事实上的不可能。**这是 T15.2 翻缺省的前置**：残差过去"有界"靠的就是名单本身。IPv4/IPv6、解析为空、连接失败沿用现有 fault 形状 | 单测：fake transport 模拟 rebinding（解析一次公网、二次内网）→ 拒且报在 hop；既有 `test_tools_net.py` 全套逐拒绝码回归；docker 套真网冒烟可选 | ⬜ |
+| T15.1 | **Connection pinning**：`net.py` 把校验过的解析结果**钉进连接**——`getaddrinfo` 检查（步骤 4）之后不再让 OS 二次解析（自建 `httpx` transport/网络后端：连已验证 IP，SNI/Host/authority 保持原域名；重定向每跳重新解析+重新钉）。语义零改动：五层门次序、拒绝码、文案原样；只把 docstring 承认的残差（"check 与连接之间重新解析"）变成构造事实上的不可能。**这是 T15.2 翻缺省的前置**：残差过去"有界"靠的就是名单本身。IPv4/IPv6、解析为空、连接失败沿用现有 fault 形状。**落地**：无新 transport 层——`_authorize` 改回「(URL, host, 已验证地址元组)」，`_pinned_request` 把请求 URL 改写为已验证 IP 字面量、原名随 `Host` 头与 httpcore 的 `sni_hostname` 扩展走线（SNI/证书校验/虚拟主机三处仍是域名）；连接期失败（ConnectError/ConnectTimeout）按解析序走下一地址（保住 anyio 原有的多地址回退），**连接建立后**的失败不重试（一次请求只被一台服务器看见）；重定向 join 仍对未钉 URL——相对 Location 解析在站名上 | 单测：`TestPinning` 7 例（钉后传输层所见=IP+头+扩展、rebinding 构造性不可能（一跳一次解析）、多地址回退、全拒落既有 transport 文案、post-connect 不重试、IPv6 字面量、IP 字面量 URL 恒等钉、每跳重解析重钉）；既有 `test_tools_net.py` 全套回归；**docker 真网** `test_tools_net_e2e.py` 全绿（真 DNS+真 TLS）。**验证**：见 [progress.md](progress.md) §2 T15.1 | ✅ |
 | T15.2 | 门形翻转：`HttpFetchToolEntry` 新增 `unlisted: Literal["deny","ask"] = "ask"` 与 `denied_domains: list[DomainStr] = []`；`_authorize` 次序改为 **denied 硬拒 → scheme/地址每跳检查（保留，名单不赦免）→ allowed 命中=免卡 → 未列走 `unlisted` 分支**（ask：放行到权限层，吃既有 `read_only=False` 的 ask 卡，target=host；deny：现有硬拒文案）。**免卡的实现落在权限层**：装配期把每个 allowed_domains 条目合成内部 allow 规则（provenance 标 `tools.yaml:http_fetch.allowed_domains`，deny/ask 规则与 mode 优先级恒高于合成规则；session grant 机制复用，批一次同 host 免问）。工具描述（模型可见文本）改口 | schema 单测（缺省值/值集/坏 DomainStr）；`_authorize` 各层拒绝与放行矩阵（deny×allow×unlisted 三态 × 在册/私网/元数据）；合成规则的 provenance 与优先级用例；e2e：未列域 fetch→卡→allow once→同 host 二次 session 免卡；`unlisted: deny` 回归旧行为 | ⬜ |
 | T15.3 | 配置面与门：`config/tools.yaml` 注释块重写（空名单+缺省 ask = "都能问、每站一次卡"；`deny` 档用法；`denied_domains` 例）；`config-check` 新 warning：`unlisted: ask` 且 `LISTEN_ADDR` 非 loopback（§8.11 同族——出网卡是人工闸，公网部署别批成肌肉记忆）；`config/README.md` http_fetch 行改口径；`docs/sandbox.md` §7 的"allowlist 只管本工具"不对称说明随之改 | config-check fixture 一条 warning 样本；README/注释过隐私 grep | ⬜ |
 | T15.4 | 收口：`test_tools_net.py` 涉"名单准入"的用例改按免卡语义（`deny` 模式保留全套硬拒回归）；`net.py` 模块 docstring 重写威胁模型段（残差条目移"已关闭"）；§13.2-12 关闭记录、§12 风险表"抓取内容操纵工具"行与 §8.5 第 5 条同步改口；`make test`/`make lint` 全绿 | 全仓 hermetic 绿；漂移探针：改 `unlisted: deny` 后相关用例仍绿（两态皆一等公民） | ⬜ |
@@ -1266,7 +1266,7 @@ uv run python scripts/set_user_quota.py (--email E | --user-id ID) [--max-concur
     修法是先看 `sub.signalled`：唤醒是"还有耐久行没读"的证据，行状态不是。
     → 三条都属唤醒路径，T6.8 接工具确实把它们放大了（每调用多 3–5 帧边界事件），这也是它必须在这
     一片被解决而不是排到后面的原因。
-12. **`http_fetch` 的 DNS rebinding 残差**（T6.7 记为"可接受"：地址检查与实际连接之间 OS 二次解析，名单封住了能参赛的域名）。→ **M15 回答**：`unlisted: ask`（ADR-017）把封套撤走，残差变无界，故由 **T15.1 connection pinning 关闭**，且 T15.1 必须先于 T15.2 的缺省翻转落地。回答时机：已排定，不再是开放问题。
+12. ~~**`http_fetch` 的 DNS rebinding 残差**~~ **已由 T15.1 关闭**：地址检查的产出即连接的目标（请求 URL 改写为已验证 IP 字面量，原名走 `Host` 头 + `sni_hostname` 扩展；每跳重定向重新解析、重新钉），"检查一个地址、连接另一个"在构造上不再可能。这也是 ADR-017 `unlisted: ask` 缺省的前置条件，先于 T15.2 落地。
 
 ### 13.3 此前轮次已关闭（保留以便追溯编号）
 

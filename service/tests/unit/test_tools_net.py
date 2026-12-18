@@ -16,7 +16,10 @@ Two seams replace the network, and the split is deliberate:
   DNS cannot be asked for hostile answers on demand;
 * :func:`use_transport` installs an ``httpx.MockTransport`` through
   ``net._TEST_TRANSPORT`` — everything above transport (allowlist, redirect
-  loop, content-type gate, caps) runs for real, in-process.
+  loop, content-type gate, caps) runs for real, in-process. Since T15.1 the
+  seam sees the PINNED request: URL host is the validated address, the
+  compared name lives in the ``host`` header and the ``sni_hostname``
+  extension — which is the point, what a test watches is what a socket dials.
 
 Because both are module attributes, each test names what the code must *not*
 have done by asserting on the recorded requests, not by trusting absence.
@@ -46,6 +49,9 @@ SPECS: dict[str, ToolSpec] = {spec.name: spec for spec in NET_TOOL_SPECS}
 
 #: A routable address standing in for "the allowlisted site's own DNS".
 PUBLIC = "93.184.216.34"
+#: A second routable answer, for the multi-address pinning cases (this one is
+#: example.com's real v6 address — pinning must speak IPv6 literals too).
+OTHER_PUBLIC = "2606:2800:220:1d7:214:1824:2a00:929"
 
 ALLOWED_URL = "https://docs.example.com/page"
 
@@ -193,8 +199,12 @@ class TestAllowlist:
             context(ws, net_snapshot()), "HTTP://DOCS.Example.COM.:8443/page"
         )
         assert result.ok, result.content
-        assert str(seen[0].url.host) == "docs.example.com"
+        # T15.1: the URL host is the PINNED address — the compared name survives
+        # where the peer reads it: the authority header and the SNI extension.
+        assert str(seen[0].url.host) == PUBLIC
         assert seen[0].url.port == 8443
+        assert seen[0].headers["host"] == "docs.example.com:8443"
+        assert seen[0].extensions["sni_hostname"] == "docs.example.com"
 
     async def test_unicode_host_compares_in_idna(
         self, ws, monkeypatch: pytest.MonkeyPatch
@@ -309,6 +319,149 @@ class TestSsrf:
         use_transport(monkeypatch, lambda r: ok())
         result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
         assert not result.ok and "no address" in result.content
+
+
+# ---------------------------------------------------------------------------
+# B2. the pinned connection (T15.1) — validated address == dialed address
+# ---------------------------------------------------------------------------
+
+
+class TestPinning:
+    async def test_the_wire_dials_the_validated_address(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The rebinding case, stated as a construction claim.
+
+        The guard's address list IS the dial list: after the checks pass, the
+        name is never looked up again — the transport sees the IP, so a DNS
+        record that flips between check and connect has no second answer to
+        disagree with. One resolution per hop, the validated literal on the
+        wire, the compared name in the two places the peer reads it.
+        """
+        asked = set_resolver(monkeypatch, PUBLIC)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert result.ok, result.content
+        assert asked == ["docs.example.com"], "pinning must not resolve a second time"
+        assert str(seen[0].url.host) == PUBLIC
+        assert seen[0].headers["host"] == "docs.example.com"
+        assert seen[0].extensions["sni_hostname"] == "docs.example.com"
+
+    async def test_every_validated_address_gets_its_connection_attempt(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Connection-phase failure walks the answers, not new names.
+
+        Before pinning, anyio's own resolve-and-loop tried every address of the
+        name; pinning must not turn a dual-stack host into "first answer or
+        nothing". The path survives verbatim across the retry — only the dialed
+        address moves.
+        """
+        set_resolver(monkeypatch, OTHER_PUBLIC, PUBLIC)
+
+        def flaky(request: httpx.Request) -> httpx.Response:
+            if request.url.host == OTHER_PUBLIC:
+                raise httpx.ConnectError("no route to host")
+            return ok()
+
+        seen = use_transport(monkeypatch, flaky)
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert result.ok, result.content
+        assert [str(r.url.host) for r in seen] == [OTHER_PUBLIC, PUBLIC]
+        assert all(str(r.url.path) == "/page" for r in seen)
+
+    async def test_all_addresses_refusing_is_one_connect_message(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Exhausting the answer list lands on the existing transport sentence —
+        pinning adds a walk, not a new failure class."""
+        set_resolver(monkeypatch, OTHER_PUBLIC, PUBLIC)
+
+        def dead(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("connection refused")
+
+        seen = use_transport(monkeypatch, dead)
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert not result.ok
+        assert [str(r.url.host) for r in seen] == [OTHER_PUBLIC, PUBLIC]
+        assert "the connection to docs.example.com failed" in result.content
+
+    async def test_a_post_connect_failure_is_not_retried(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The retry window closes the moment a socket is established.
+
+        A read timeout means the first server already received the request;
+        re-sending it to the next address would make the tool double-send what
+        the model asked for once — the same discipline that keeps redirects
+        manual. Only ``ConnectError``/``ConnectTimeout`` walk the list.
+        """
+        set_resolver(monkeypatch, OTHER_PUBLIC, PUBLIC)
+
+        def slow(request: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("wedged after connect")
+
+        seen = use_transport(monkeypatch, slow)
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert not result.ok
+        assert len(seen) == 1, "a connected attempt must not be repeated"
+        assert "timed out" in result.content
+
+    async def test_ipv6_answers_are_pinned_as_literals(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An AAAA-only site still dials its validated address, not a name.
+
+        ``httpx`` renders the origin as a bracketed literal; the compared name
+        rides in the header/extension exactly as on v4 — the pin is not an
+        IPv4-shaped trick that IPv6 requests quietly skip.
+        """
+        set_resolver(monkeypatch, OTHER_PUBLIC)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert result.ok, result.content
+        assert str(seen[0].url) == f"https://[{OTHER_PUBLIC}]/page"
+        assert seen[0].headers["host"] == "docs.example.com"
+        assert seen[0].extensions["sni_hostname"] == "docs.example.com"
+
+    async def test_a_literal_ip_url_pins_to_itself(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """For an address-shaped URL, pinning is the identity map: no DNS ever
+        runs (``explode_resolver``), and the name slots carry the literal —
+        which is precisely what the unpinned path already put on the wire."""
+        explode_resolver(monkeypatch)
+        seen = use_transport(monkeypatch, lambda r: ok())
+        ctx = context(ws, net_snapshot(allowed=(PUBLIC,)))
+        assert (await fetch(ctx, f"http://{PUBLIC}/x")).ok
+        assert str(seen[0].url.host) == PUBLIC
+        assert seen[0].headers["host"] == PUBLIC
+        assert seen[0].extensions["sni_hostname"] == PUBLIC
+
+    async def test_each_redirect_hop_reauthorizes_and_repins(
+        self, ws, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 302 is model-visible input: every hop runs the guard set on its
+        own and gets its own pin, and a RELATIVE Location still resolves
+        against the site's NAME — if the join ran on the pinned URL, the
+        follow-up would carry the literal as its own authority and a
+        name-based virtual host would answer the wrong site."""
+        asked = set_resolver(monkeypatch, PUBLIC)
+
+        def hopper(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/page":
+                return httpx.Response(302, headers={"location": "/final"})
+            assert request.headers["host"] == "docs.example.com"
+            return ok(b"arrived")
+
+        seen = use_transport(monkeypatch, hopper)
+        result = await fetch(context(ws, net_snapshot()), ALLOWED_URL)
+        assert result.ok, result.content
+        assert asked == ["docs.example.com", "docs.example.com"], (
+            "the hop re-resolves — and pins whatever the fresh answer cleared"
+        )
+        assert [str(r.url.host) for r in seen] == [PUBLIC, PUBLIC]
+        assert [r.url.path for r in seen] == ["/page", "/final"]
 
 
 # ---------------------------------------------------------------------------

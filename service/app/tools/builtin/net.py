@@ -33,12 +33,17 @@ requested):
    full, so a 302 to ``http://127.0.0.1:6379`` is refused at the hop, not at the
    end. ``http_fetch.max_redirects`` bounds the chain.
 
-Known residual, deliberately not papered over: between check 4 and the actual
-connection the OS resolves the name a second time (httpx's own path), so a
-fast-flipping DNS record could still race the guard (rebinding). Closing that
-window means pinning the connection to the validated address, which was weighed
-and not taken for this slice (§13.2 record); the residual is bounded by the
-allowlist — only an *operator-listed* domain's own DNS can even be in the race.
+**Pinned connections** (T15.1, closing the §13.2-12 residual): the address
+list validated at check 4 IS the set of addresses the request connects to —
+the hop loop rewrites the request URL to the pinned literal and carries the
+original name in the ``Host`` header and httpcore's ``sni_hostname`` extension
+(so SNI, certificate verification, and virtual hosting all keep speaking the
+name the guard compared). httpcore opens its connection to the *origin host of
+the URL*, so with an IP there it never asks the resolver again: "validated X"
+and "connected to X" are the same X by construction, and a fast-flipping DNS
+record has no second lookup to race. Connection-phase failures fall through to
+the next validated address (the per-address fallback anyio's resolver loop gave
+us before pinning is preserved), then surface as the existing transport message.
 The response side is bounded too: ``max_response_bytes`` caps what is read (the
 stream is abandoned at the cap and the text is truncated with a marker), the
 dispatcher's ``max_result_bytes`` still applies on top, and HTML is reduced to
@@ -359,14 +364,19 @@ async def _resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(info[4][0]) for info in infos))
 
 
-async def _authorize(url: httpx.URL, policy: _Policy) -> tuple[httpx.URL, str]:
-    """Run guard rules 2–4 against one hop; return the requestable URL + host.
+async def _authorize(
+    url: httpx.URL, policy: _Policy
+) -> tuple[httpx.URL, str, tuple[str, ...]]:
+    """Run guard rules 2–4 against one hop.
 
-    The returned URL carries the *normalized* host (lowercase, no trailing dot,
-    IDNA): the FQDN spelling "docs.example.com." survives httpx's parser and
-    would otherwise reach SNI and the resolver, where some peers treat it as a
-    different name. Normalizing the wire form to the form the guard compared is
-    what keeps "validated X" and "connected to X" the same X.
+    Returns ``(requestable URL, host, validated addresses)``. The URL carries
+    the *normalized* host (lowercase, no trailing dot, IDNA): the FQDN spelling
+    "docs.example.com." survives httpx's parser and would otherwise reach SNI
+    and the resolver, where some peers treat it as a different name. The
+    address tuple is what T15.1 pinning connects to — for a name, every
+    resolved (and cleared) answer in resolver order; for an IP literal, the
+    literal itself — so the guarded lookup and the connection can never speak
+    to different addresses.
 
     Every rejection happens before a connection: a refused host never learns
     that it was tried, which matters both for the internal-network case (no
@@ -392,10 +402,11 @@ async def _authorize(url: httpx.URL, policy: _Policy) -> tuple[httpx.URL, str]:
             "with SIGHUP); ask the user before suggesting the operator widen it."
         )
     if _looks_like_ip(host):
-        refusal = _address_refusal(host.strip("[]"))
+        literal = host.strip("[]")
+        refusal = _address_refusal(literal)
         if refusal is not None:
             raise _Fault(_ssrf_message(host, host, refusal))
-        return _with_host(url, host), host
+        return _with_host(url, host), host, (literal,)
     # ``httpx.URL.port`` is only ``None`` for schemes without a default; ours
     # both have one, so the fallback is belt-and-braces for the type checker.
     try:
@@ -415,7 +426,7 @@ async def _authorize(url: httpx.URL, policy: _Policy) -> tuple[httpx.URL, str]:
         refusal = _address_refusal(ip)
         if refusal is not None:
             raise _Fault(_ssrf_message(host, ip, refusal))
-    return _with_host(url, host), host
+    return _with_host(url, host), host, tuple(addresses)
 
 
 def _with_host(url: httpx.URL, host: str) -> httpx.URL:
@@ -423,6 +434,45 @@ def _with_host(url: httpx.URL, host: str) -> httpx.URL:
     if url.host == host:
         return url
     return url.copy_with(host=f"[{host}]" if ":" in host else host)
+
+
+#: The port a URL carries implicitly when it spells none out.
+_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
+
+
+def _pinned_url(url: httpx.URL, ip: str) -> httpx.URL:
+    """``url`` re-pointed at a validated address — the origin httpcore dials.
+
+    httpcore opens its connection to the host component of the request URL and
+    never consults DNS for an IP literal, so rewriting the host here is what
+    turns "we checked these addresses" into "we connect to one of them". The
+    name the guard compared survives as the ``Host`` header and the
+    ``sni_hostname`` extension (:func:`_pinned_request`); the redirect loop
+    keeps joining against the UNPINNED url, so a relative ``Location`` still
+    resolves against the site's own name, never the literal.
+    """
+    return url.copy_with(host=f"[{ip}]" if ":" in ip else ip)
+
+
+def _pinned_request(
+    client: httpx.AsyncClient, url: httpx.URL, host: str, ip: str
+) -> httpx.Request:
+    """A GET for *url*, dialed to *ip* but speaking as *host*.
+
+    Three faces of one identity: the authority header keeps virtual hosting and
+    redirects coherent, ``sni_hostname`` carries the name into the TLS
+    ClientHello and therefore into certificate verification (httpcore passes it
+    as ``server_hostname``), and the URL's host is the address the socket
+    reaches. A literal-IP fetch is its own pin: *host* equals *ip* there, which
+    is exactly what today's unpinned path already sends.
+    """
+    port = url.port or _DEFAULT_PORTS[url.scheme]
+    authority = host if port == _DEFAULT_PORTS[url.scheme] else f"{host}:{port}"
+    request = client.build_request(
+        "GET", _pinned_url(url, ip), headers={"host": authority}
+    )
+    request.extensions["sni_hostname"] = host
+    return request
 
 
 def _ssrf_message(host: str, ip: str, refusal: str) -> str:
@@ -487,15 +537,25 @@ async def _fetch(
     raw: str,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ToolResult:
-    """The hop loop: authorize → request → redirect-or-read.
+    """The hop loop: authorize → pinned request → redirect-or-read.
 
     Manual redirect following is load-bearing, not httpx's counted variant: the
     full guard set must run per hop (rule 5), and httpx cannot run it between
     its own hops. ``follow_redirects=False`` plus this loop is what makes that
-    ordering real.
+    ordering real — and it is also what makes pinning safe to do per request:
+    each hop re-authorizes, re-resolves, and re-pins on its own addresses.
+
+    The request goes out dialed to a validated address (:func:`_pinned_request`),
+    trying each validated address in resolver order on a *connection-phase*
+    failure only — a name whose first answer refuses the socket still gets its
+    remaining answers, the way anyio's own resolve-and-loop behaved, while a
+    timeout after connecting is reported, not retried (a second server would be
+    answering a request the first one already saw).
 
     ``transport`` is the test seam — production passes nothing and httpx builds
-    its own real transport.
+    its own real transport. The seam sees the PINNED request (IP URL + name in
+    header/extension), which is the point: what a test watches is what a socket
+    would dial.
     """
     budget_s = ctx.limits.timeout_s
     async with httpx.AsyncClient(
@@ -507,8 +567,20 @@ async def _fetch(
         url = _parse(raw)
         hops = 0
         while True:
-            url, host = await _authorize(url, policy)
-            response = await client.send(client.build_request("GET", url), stream=True)
+            url, host, addresses = await _authorize(url, policy)
+            response = None
+            connect_failure: httpx.HTTPError | None = None
+            for ip in addresses:
+                try:
+                    response = await client.send(
+                        _pinned_request(client, url, host, ip), stream=True
+                    )
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                    connect_failure = exc
+            if response is None:
+                assert connect_failure is not None, "empty address list post-authorize"
+                raise connect_failure
             try:
                 if response.status_code in _REDIRECT_STATUSES:
                     location = response.headers.get("location", "").strip()
