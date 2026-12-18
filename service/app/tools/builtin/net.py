@@ -1,17 +1,22 @@
-"""The one network tool, run on the host (docs/plan.md T6.7; §8.4③, §8.5).
+"""The one network tool, run on the host (docs/plan.md T6.7, gate shape
+ADR-017/T15; §8.4③, §8.5).
 
 ``http_fetch`` is the only builtin whose effect leaves the machine *from the
 service process* — ``bash``/``glob``/``grep`` (T6.6) reach the network only
 through the container, which the default ``network_mode: none`` seals. That
 asymmetry is the fact to internalize before reading this file:
 
-* the allowlist in ``tools.yaml`` governs **this tool only**. It is not "egress
-  policy": a deployment that relaxes the sandbox network gives the container a
-  ``curl`` that no allowlist touches (docs/sandbox.md §7, asserted as a known
-  asymmetry by the docker suite rather than hidden);
-* conversely, the allowlist plus the SSRF checks below are **not relaxed** by
-  any sandbox network mode. ``none`` says nothing about this tool, and
-  ``per_user_bridge`` adds nothing to it.
+* the two rosters in ``tools.yaml`` (card-exempt / hard-denied) govern **this
+  tool only**. They are not "egress policy": a deployment that relaxes the
+  sandbox network gives the container a ``curl`` that no roster touches
+  (docs/sandbox.md §6, asserted as a known asymmetry by the docker suite
+  rather than hidden);
+* conversely, the rosters plus the SSRF checks below are **not relaxed** by any
+  sandbox network mode. ``none`` says nothing about this tool, and
+  ``per_user_bridge`` adds nothing to it. Since ADR-017 the *reach* answer is
+  also not the rosters' question any more — that is ``unlisted`` (ask: a human
+  per site; deny: the old structural gate) plus the address guard; the
+  card-exempt list only decides which sites never raise that card.
 
 The guard, in the order it fires (each refusal answers *before* any byte is
 requested):

@@ -53,8 +53,9 @@ __all__ = [
 #: The halves differ in where they act: ``fs`` touches the workspace on the host
 #: (ADR-006) and needs nothing but a directory, ``search``/``shell`` run inside the
 #: container and answer with a refusal when no sandbox was wired, ``net`` reaches out of
-#: the machine from the service process under its own allowlist/SSRF rules
-#: (docs/sandbox.md §7), ``skill`` reads the configuration the run was born with
+#: the machine from the service process under its own ADR-017 gate (card-exempt /
+#: denied rosters, ``unlisted``) and SSRF rules (docs/sandbox.md §6), ``skill``
+#: reads the configuration the run was born with
 #: (T9.3: the body from the snapshot, companion files from the host under that skill's
 #: own directory), and ``ask`` reaches neither the workspace nor the network — it
 #: reaches a person, through the HITL channel on ``ctx.questions`` and on the human's

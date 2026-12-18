@@ -28,6 +28,8 @@ tools:
     #   只匹配该主机；`*.example.com` 覆盖 apex 与全部子域；比较用小写/
     #   去尾点/IDNA 归一化主机名。列几条只决定"哪几条不烦人"，不再决定
     #   "能到哪儿"——那是 unlisted 与地址闸的事。
+    #   YAML 手记：flow 列表里通配条目必须加引号（`["*.example.com"]`）——
+    #   裸 `*` 是 YAML 的 alias 起始符，装载器会报 syntax error（实测）。
     # - unlisted（缺省 ask）：名单外站点的去向。ask = 每次弹卡由人批准
     #   （session 批准后同 host 免问）；deny = 逐字节复刻旧姿态（名单外
     #   结构性拒绝，审批也到不了 handler）。公网监听 + ask 会被
