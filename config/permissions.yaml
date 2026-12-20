@@ -22,6 +22,93 @@ rules:
   - effect: allow
     pattern: read_file
     note: 只读工具直接放行，不需要你批准
-  - effect: allow
-    pattern: "bash(ls *)"
-    note: 只读工具直接放行，不需要你批准
+
+  # ---- 只读 bash 命令白名单 ------------------------------------------------
+  # 每条命令两种形态：`cmd *` 匹配带参调用，裸 `cmd` 匹配零参调用（前缀含
+  # 空格，见 README"git * 的空格是前缀的一部分"）。合起来才覆盖"有参无参都
+  # 放行"，这是刻意的两条规则而不是模糊词边界（rules.py 模块注释）。
+  # 准入前提（README"只读 bash 命令白名单"一节，改这个名单前先读）：命令自身在
+  # 常规参数下不写文件、不执行参数里的命令。有旁路的都不进名单、留给
+  # default 模式的 ask：find(-exec/-delete)、sed(-i)、awk(system)、
+  # xargs、env、sh/bash/python/perl(-c/-e)、tee、tar/zip。
+  # 已知残余（有意的取舍，非 typo；细节见 README"只读 bash 命令白名单"）：
+  #  * 候选文本**含重定向**——`cat x > f` 是一个候选 `cat x > f`，`bash(cat *)`
+  #    命中即 allow，而这是一次写。语法只有一个锚定星、表达不了"参数里不含
+  #    >"，所以名单里每条命令都自带"可被重定向写沙箱内文件"的余量——由沙箱
+  #    兜底（容器是执行边界，docs/sandbox.md）。**因此不白名单 echo/printf**：
+  #    它们不读任何文件，唯一零读价值的用途就是 `echo payload > 某文件`，
+  #    是持久化的经典手法；要输出文本让模型走工具结果，不靠 echo 落盘。
+  #  * `${x:-$(cmd)}` 之类的参数展开内部 bashlex 不解析 → 内层命令不可见，
+  #    外层若在白名单里会 allow（fail-open，靠沙箱封顶，模型罕见写法）。
+  # 另一头，跨命令管道（`cat a | grep b`）即便两段都在本名单里也会 ask：
+  # allow 是"单条规则盖全所有候选"（README 白名单一节准入第 3 问），别把
+  # 弹卡当成名单没生效。
+  # 浏览 / 读文件
+  - { effect: allow, pattern: "bash(ls)" }
+  - { effect: allow, pattern: "bash(ls *)" }
+  - { effect: allow, pattern: "bash(pwd)" }
+  - { effect: allow, pattern: "bash(pwd *)" }
+  - { effect: allow, pattern: "bash(cat)" }
+  - { effect: allow, pattern: "bash(cat *)" }
+  - { effect: allow, pattern: "bash(head)" }
+  - { effect: allow, pattern: "bash(head *)" }
+  - { effect: allow, pattern: "bash(tail)" }
+  - { effect: allow, pattern: "bash(tail *)" }
+  - { effect: allow, pattern: "bash(wc)" }
+  - { effect: allow, pattern: "bash(wc *)" }
+  - { effect: allow, pattern: "bash(stat)" }
+  - { effect: allow, pattern: "bash(stat *)" }
+  - { effect: allow, pattern: "bash(file)" }
+  - { effect: allow, pattern: "bash(file *)" }
+  - { effect: allow, pattern: "bash(tree)" }
+  - { effect: allow, pattern: "bash(tree *)" }
+  # 检索 / 文本变换（stdin→stdout，不落盘）
+  - { effect: allow, pattern: "bash(grep)" }
+  - { effect: allow, pattern: "bash(grep *)" }
+  - { effect: allow, pattern: "bash(rg)" }
+  - { effect: allow, pattern: "bash(rg *)" }
+  - { effect: allow, pattern: "bash(sort)" }
+  - { effect: allow, pattern: "bash(sort *)" }
+  - { effect: allow, pattern: "bash(uniq)" }
+  - { effect: allow, pattern: "bash(uniq *)" }
+  - { effect: allow, pattern: "bash(diff)" }
+  - { effect: allow, pattern: "bash(diff *)" }
+  - { effect: allow, pattern: "bash(cut)" }
+  - { effect: allow, pattern: "bash(cut *)" }
+  - { effect: allow, pattern: "bash(strings)" }
+  - { effect: allow, pattern: "bash(strings *)" }
+  # 系统事实
+  - { effect: allow, pattern: "bash(date)" }
+  - { effect: allow, pattern: "bash(date *)" }
+  - { effect: allow, pattern: "bash(whoami)" }
+  - { effect: allow, pattern: "bash(hostname)" }
+  - { effect: allow, pattern: "bash(uname)" }
+  - { effect: allow, pattern: "bash(uname *)" }
+  - { effect: allow, pattern: "bash(uptime)" }
+  - { effect: allow, pattern: "bash(id)" }
+  - { effect: allow, pattern: "bash(df)" }
+  - { effect: allow, pattern: "bash(df *)" }
+  - { effect: allow, pattern: "bash(du)" }
+  - { effect: allow, pattern: "bash(du *)" }
+  - { effect: allow, pattern: "bash(free)" }
+  - { effect: allow, pattern: "bash(free *)" }
+  - { effect: allow, pattern: "bash(ps)" }
+  - { effect: allow, pattern: "bash(ps *)" }
+  # 路径
+  - { effect: allow, pattern: "bash(which)" }
+  - { effect: allow, pattern: "bash(which *)" }
+  - { effect: allow, pattern: "bash(basename)" }
+  - { effect: allow, pattern: "bash(basename *)" }
+  - { effect: allow, pattern: "bash(dirname)" }
+  - { effect: allow, pattern: "bash(dirname *)" }
+  - { effect: allow, pattern: "bash(realpath)" }
+  - { effect: allow, pattern: "bash(realpath *)" }
+  # 哈希 / 解码（都需要文件参数，只读）
+  - { effect: allow, pattern: "bash(md5sum)" }
+  - { effect: allow, pattern: "bash(md5sum *)" }
+  - { effect: allow, pattern: "bash(sha256sum)" }
+  - { effect: allow, pattern: "bash(sha256sum *)" }
+  - { effect: allow, pattern: "bash(zcat)" }
+  - { effect: allow, pattern: "bash(zcat *)" }
+  - { effect: allow, pattern: "bash(jq)" }
+  - { effect: allow, pattern: "bash(jq *)" }

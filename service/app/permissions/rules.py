@@ -58,7 +58,9 @@ Why each shape is what it is:
 
 Matching is evaluated against a call's **candidate principals** (see
 :func:`candidate_principals`): a shell command contributes one candidate per
-naive operator split, a move contributes both sides, anything else one. The
+extracted simple command (:func:`extract_commands` — a bashlex AST walk with
+a naive operator-split fallback), a move contributes both sides, anything
+else one. The
 asymmetry is deliberate and fail-safe (:func:`rule_matches`): *deny* and
 *ask* fire when ANY candidate matches — so ``deny bash(rm -rf *)`` still
 catches ``echo hi; rm -rf /`` — while *allow* holds only when ALL candidates
@@ -74,6 +76,9 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
+
+import bashlex
+from bashlex.ast import node
 
 __all__ = [
     "EFFECTS_BY_PRECEDENCE",
@@ -125,11 +130,13 @@ _MOVE_SEPARATOR: Final = " -> "
 
 #: Naive shell operator split (``;``, ``|``, ``&``, newlines, including the
 #: doubled ``&&``/``||`` forms — a run of these characters splits once).
-#: NOT quote-aware: ``echo "a; b"`` over-splits. Over-splitting is the safe
-#: direction for deny/ask (they fire on ANY candidate) and for allow (more
-#: candidates means more must match, so it fails closed). A quote-aware
-#: parser is an explicit non-goal: it would have to be a shell, and the
-#: sandbox — not this matcher — is the execution boundary.
+#: The FALLBACK when bashlex refuses a script (:func:`extract_commands`):
+#: not quote-aware, so it over-splits ``echo "a; b"`` and never sees inside
+#: ``$(...)``. Over-splitting is the safe direction for deny/ask (they fire
+#: on ANY candidate) and for allow (more candidates must all match), but a
+#: prefix allow CAN fire on one unparsed segment — see the extract_commands
+#: docstring for the fail-open corner this leaves. The sandbox — not this
+#: matcher — is the execution boundary for what slips through.
 _SHELL_OPERATORS_RE: Final = re.compile(r"[;\n|&]+")
 
 WildcardKind = Literal["prefix", "suffix"]
@@ -299,8 +306,10 @@ def candidate_principals(tool_name: str, target: str | None) -> tuple[str, ...]:
     exposes no principal. Composite targets are decomposed here so the
     matcher never has to know they exist twice:
 
-    * ``bash`` — one candidate per naive shell-operator segment, so a prefix
-      rule sees each command of a chain, not just its head.
+    * ``bash`` — one candidate per simple command extracted from the script
+      (:func:`extract_commands`), so a prefix rule sees each command of a
+      chain — and each command nested in ``$(...)``, a subshell, or a loop
+      body — not just its head.
     * ``move_file`` — the spec's target is ``"src -> dst"`` (fs.py's
       ``_move_target``); BOTH sides become candidates, because a rule that
       protects a location must catch moving out of it and moving into it
@@ -315,8 +324,7 @@ def candidate_principals(tool_name: str, target: str | None) -> tuple[str, ...]:
     if not target:
         return ()
     if tool_name == _SHELL_TOOL:
-        segments = _SHELL_OPERATORS_RE.split(target)
-        return tuple(seg for seg in (s.strip() for s in segments) if seg)
+        return extract_commands(target)
     if tool_name == _MOVE_TOOL and _MOVE_SEPARATOR in target:
         sides = (side.strip() for side in target.split(_MOVE_SEPARATOR))
         return tuple(side for side in sides if side)
@@ -387,3 +395,74 @@ def match_rules(
         for index, (parsed, effect) in enumerate(zip(patterns, effects, strict=True))
         if rule_matches(parsed, tool_name, effect, candidates)
     )
+
+
+def extract_commands(script: str) -> tuple[str, ...]:
+    """One bash call's candidates: each simple command, source order.
+
+    A ``bashlex.parse`` walk emits every ``command`` node's original source
+    slice (``script[start:end]``, quotes preserved). Children live under
+    several attribute names — ``parts``, ``list`` (compound bodies: subshell/
+    ``while``/``if``/function), ``command`` (``$(...)``/``<(...)``), ``name``/
+    ``body`` (function) — so the walk sweeps ``vars()``, not ``parts`` alone;
+    a parts-only walk silently drops loop and subshell bodies, the exact
+    commands a deny must catch. On that path the common dangerous shapes are
+    covered: ``ls $(rm -rf /)`` yields both ``ls $(rm -rf /)`` AND ``rm -rf
+    /``, so ``deny bash(rm -rf *)`` fires on the inner candidate.
+
+    Two corners are ACCEPTED (the caller's whitelist is documentation, not a
+    sandbox — ``docs/sandbox.md`` is the execution boundary):
+
+    * A command node's slice INCLUDES its redirections, so ``cat x > f`` is
+      the single candidate ``cat x > f``. ``bash(cat *)`` matches it and an
+      allow blesses the write — prefix semantics cannot see "reads vs writes"
+      through the same head word. Operators who must not bless writes allow
+      the read command but keep the target path ask-gated separately.
+    * bashlex does not parse inside ``${...}`` parameter expansions, so
+      ``grep "p${x:-$(rm -rf /)}" .`` produces ONE candidate (the whole
+      ``grep`` text, the inner ``rm`` invisible). ``deny bash(rm -rf *)``
+      misses it — this is a genuine fail-open. It needs quoting gymnastics a
+      model rarely writes and the sandbox caps if it does; not worth a
+      hand-written shell parser here (that would have to BE a shell).
+
+    ``bashlex.parse`` raises on valid-but-unsupported bash (``$(( ))``
+    arithmetic, ``[[ ]]``) — that drops to the naive split, which over-splits
+    quoted separators (extra candidates → deny/ask still fire on ANY, allow
+    needs ALL, so it fails closed) but never sees inside ``$(...)``. A script
+    with no command node at all (comment-only) → empty tuple → no principal
+    rule matches → the default-mode floor (exec ⇒ ask) decides.
+    """
+    try:
+        parsed = bashlex.parse(script)
+    except Exception:  # noqa: BLE001 - a parser we do not own may reject valid bash
+        segments = _SHELL_OPERATORS_RE.split(script)
+        return tuple(seg for seg in (s.strip() for s in segments) if seg)
+
+    results: list[tuple[int, int, str]] = []
+    visited: set[int] = set()
+
+    def walk(obj: object) -> None:
+        if isinstance(obj, node):
+            if id(obj) in visited:
+                return
+            visited.add(id(obj))
+
+            if getattr(obj, "kind", None) == "command":
+                pos = getattr(obj, "pos", None)
+                if pos is not None:
+                    start, end = pos
+                    results.append((start, end, script[start:end]))
+
+            for value in vars(obj).values():
+                walk(value)
+
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                walk(item)
+
+    for root in parsed:
+        walk(root)
+
+    # Restore source order.
+    results.sort(key=lambda item: item[0])
+    return tuple(command for _, _, command in results)

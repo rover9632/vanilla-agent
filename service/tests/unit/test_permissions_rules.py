@@ -226,8 +226,26 @@ def test_matches_principal(pattern: str, value: str, expected: bool) -> None:
         ("bash", "git push && ", ("git push",)),  # empty segments dropped
         ("bash", " ; ; ", ()),  # all-empty: bash target is already stripped,
         # but a hand-built " ; ; " must not yield phantom candidates
-        # quote-UNAWARE over-splitting (documented, fail-safe direction)
-        ("bash", 'echo "a; b"', ('echo "a', 'b"')),
+        # quote-AWARE via bashlex: a quoted separator is data, ONE command
+        # (the naive split used to emit 'echo "a' + 'b"' — over-split was
+        # fail-safe but noisy; see extract_commands)
+        ("bash", 'echo "a; b"', ('echo "a; b"',)),
+        # nested $() is its own candidate — deny/ask reach it even though the
+        # outer head would match an allow prefix
+        ("bash", "ls $(rm -rf /)", ("ls $(rm -rf /)", "rm -rf /")),
+        # compound bodies are swept via vars(), not parts-only: a loop body's
+        # command surfaces even though the head (`while true`) never would
+        ("bash", "while true; do rm -rf /; done", ("true", "rm -rf /")),
+        ("bash", "( cd /tmp && rm -rf / )", ("cd /tmp", "rm -rf /")),
+        # comments are not candidates (they do not execute)
+        ("bash", "ls # ; rm -rf /", ("ls",)),
+        # pinned fail-open: bashlex does not parse inside ${...}, so the
+        # nested substitution is invisible — this whole text is ONE candidate
+        # (documented in extract_commands' docstring; the sandbox is the
+        # backstop, and no whitelist rule should ever be the last line)
+        ("bash", 'grep "p${x:-$(rm -rf /)}" .', ('grep "p${x:-$(rm -rf /)}" .',)),
+        # bashlex-refused bash ($(( arithmetic) falls back to the naive split
+        ("bash", "ls $((1 + 2))", ("ls $((1 + 2))",)),
         ("move_file", "src/a -> dst/b", ("src/a", "dst/b")),
         ("move_file", "plain", ("plain",)),  # the spec's fallback shape
         ("move_file", "a -> b -> c", ("a", "b", "c")),  # over-split is safe
@@ -260,6 +278,10 @@ def _parsed(*patterns: str) -> tuple[ParsedPattern, ...]:
         # deny fires when ANY segment of a chain matches — the hole this
         # design exists to close: the shipped deny rule catches chains
         ("bash(rm -rf *)", "deny", "bash", "echo hi; rm -rf /", True),
+        # ...and when the command is nested in a substitution: bashlex hands
+        # `rm -rf /` to the matcher as its own candidate, so the allow on
+        # `ls *` never has to reach into the $()
+        ("bash(rm -rf *)", "deny", "bash", "ls $(rm -rf /)", True),
         # allow requires ALL segments: a chained command is never blessed by
         # a prefix allow on its first segment
         ("bash(git *)", "allow", "bash", "git log && rm -rf /", False),

@@ -19,6 +19,7 @@ dependencies = [
     # dev group no longer names it.
     "httpx>=0.27",
     "python-multipart>=0.0.9",
+    "bashlex>=0.18",
 ]
 
 [dependency-groups]

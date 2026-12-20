@@ -532,8 +532,19 @@ def test_grantable_pattern_spells_the_exact_call() -> None:
     assert grantable_pattern("bash", "git status") == "bash(git status)"
     assert grantable_pattern("write_file", "src/a.py") == "write_file(src/a.py)"
     # Parentheses inside the target are text, not structure (T7.1's no-escape
-    # grammar): the principal runs from the first '(' to the last ')'.
-    assert grantable_pattern("bash", "echo $(date)") == "bash(echo $(date))"
+    # grammar): the principal runs from the first '(' to the last ')'. The
+    # spelling must survive, so the grantable path is `git commit -m ...`
+    # (a quoted paren is one bashlex command) not `echo $(date)` (a real
+    # substitution decomposes into candidates — see below).
+    assert (
+        grantable_pattern("bash", "git commit -m 'fix (ui)'")
+        == "bash(git commit -m 'fix (ui)')"
+    )
+    # A target with an executable substitution decomposes (the inner command
+    # is its own candidate), so no exact pattern can cover it — the engine
+    # offers once-only. Same class as a `;` chain, but reached through the
+    # AST rather than the operator split.
+    assert grantable_pattern("bash", "echo $(date)") is None
 
 
 @pytest.mark.parametrize(
