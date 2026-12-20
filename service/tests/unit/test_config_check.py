@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from hermetic_env import hermetic_environ
 
 from app.config.check import run_config_check
 from app.config.issue import ConfigIssue
@@ -791,7 +792,7 @@ def test_container_sizing_warns_on_overshoot_and_unknown_ram(tmp_path: Path) -> 
 def test_repo_config_passes_with_zero_errors() -> None:
     issues, snapshot = run_config_check(
         repo_root=REPO_ROOT,
-        environ={"OPENAI_API_KEY": "sk-test-not-a-real-key"},
+        environ=hermetic_environ(),
         listen_addr="127.0.0.1:8000",
         host_memory=lambda: BIG_RAM,
         dotenv_keys=list,

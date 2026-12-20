@@ -25,6 +25,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from hermetic_env import hermetic_environ
 
 from app.agent.runner import PROCESS_RESTARTED
 from app.core.env import REPO_ROOT, EnvSettings
@@ -57,8 +58,9 @@ def env(tmp_path: Path) -> EnvSettings:
 
 @pytest.fixture
 async def client(env: EnvSettings) -> AsyncIterator[httpx.AsyncClient]:
-    # The config `${env:OPENAI_API_KEY}` source is injected, not read from env.
-    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    # The config's `${env:}` sources are injected (names derived from
+    # `.env.example`, values faked), never read from the developer's environment.
+    app = await create_app(env=env, environ=hermetic_environ())
     runtime = app.state.runtime
     try:
         transport = httpx.ASGITransport(app=app)
@@ -162,7 +164,7 @@ async def test_real_app_lifespan_boots_and_shuts_down(env: EnvSettings) -> None:
     """Drive the real app's lifespan: startup serves, shutdown closes the DB
     (the teardown path uvicorn runs). `install()` may or may not take SIGHUP
     depending on the loop's thread — the guard means either way serving works."""
-    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    app = await create_app(env=env, environ=hermetic_environ())
     runtime = app.state.runtime
     async with (
         app.router.lifespan_context(app),
@@ -186,7 +188,7 @@ async def test_boot_reclaims_runs_a_previous_process_left_active(
     lifespan is entered around the read: the request that could have observed
     the lie had to wait for the sweep.
     """
-    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    app = await create_app(env=env, environ=hermetic_environ())
     runtime = app.state.runtime
     user = await UserRepo(runtime.db).create(
         email="dangling@example.test",
@@ -241,7 +243,7 @@ async def test_boot_expires_overdue_waits_via_the_wired_sweeper(
     narrowing alone would keep this row even with an unwired manager; only
     the wired sweeper ages it. ``Runtime.hitl`` is asserted present at the
     same opportunity — one process, one waiter registry, fixed at boot."""
-    app = await create_app(env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"})
+    app = await create_app(env=env, environ=hermetic_environ())
     runtime = app.state.runtime
     assert runtime.hitl is not None and runtime.interrupts is not None
     user = await UserRepo(runtime.db).create(
@@ -364,9 +366,7 @@ async def test_unknown_path_is_401_not_404(client: httpx.AsyncClient) -> None:
 
 
 async def test_build_runtime_wires_a_shared_limiter(env: EnvSettings) -> None:
-    runtime = await build_runtime(
-        env=env, environ={"OPENAI_API_KEY": "test-key-not-a-secret"}
-    )
+    runtime = await build_runtime(env=env, environ=hermetic_environ())
     try:
         # one limiter instance feeds both families (namespaced buckets, §8.11)
         assert runtime.sessions._limiter is runtime.registration._limiter

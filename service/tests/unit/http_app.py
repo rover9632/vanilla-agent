@@ -25,6 +25,7 @@ from typing import Any
 import httpx
 import yaml
 from fastapi import FastAPI
+from hermetic_env import hermetic_environ
 
 from app.agent.assembly import ClientFactory
 from app.agent.model import ScriptedModelClient, ScriptedTurn, TextDelta
@@ -169,7 +170,7 @@ async def boot(env: EnvSettings, provider: ClientFactory) -> tuple[FastAPI, Any]
     """
     app = await create_app(
         env=env,
-        environ={"OPENAI_API_KEY": "test-key-not-a-secret"},
+        environ=hermetic_environ(),
         client_factory=provider,
     )
     return app, app.state.runtime

@@ -23,11 +23,12 @@ force-committed something, layer 2 goes red with the exact path printed.
 
 from __future__ import annotations
 
+import re
 import subprocess
 
 import pytest
 
-from app.core.env import REPO_ROOT
+from app.core.env import REPO_ROOT, read_dotenv
 
 
 def git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -219,3 +220,33 @@ def test_gitignore_covers_the_full_runtime_surface() -> None:
     }
     missing = required - rules
     assert not missing, f".gitignore lost rules: {sorted(missing)}"
+
+
+# --- layer 4: the deployment template stays a template --------------------------------
+
+
+#: A template value is either unset-to-be (``<placeholder>``) or genuinely
+#: empty; anything else is a literal that a later reader may mistake for a
+#: default, and that `tests/unit/hermetic_env.py` would copy into a test run.
+_TEMPLATE_VALUE = re.compile(r"<[^<>\s]+>")
+
+
+def test_env_template_values_are_placeholders() -> None:
+    """.env.example carries names, not values (the comment in
+    ``NOT_IGNORED_PATHS`` said "template, placeholders only"; this makes it a
+    fact instead of an intention).
+
+    Why it is load-bearing rather than tidy: the hermetic boot env derives its
+    NAME set from this file, and it keeps non-credential values verbatim. That
+    rule is only safe while nobody commits a filled-in template — a real key
+    parked behind a name the credential heuristic misses (``ALI_ACCESS_ID``)
+    would otherwise be read straight into a test process.
+    """
+    offenders = [
+        f"{name}={value!r}"
+        for name, value in read_dotenv(REPO_ROOT / ".env.example").items()
+        if value.strip() and not _TEMPLATE_VALUE.fullmatch(value.strip())
+    ]
+    assert offenders == [], (
+        f".env.example values must be <placeholder> or empty: {offenders}"
+    )

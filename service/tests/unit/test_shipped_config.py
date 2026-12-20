@@ -31,7 +31,13 @@ from pathlib import Path
 
 import pytest
 import yaml
+from hermetic_env import hermetic_environ
 
+from app.config.loader import (
+    CONFIG_FILES,
+    env_references_in,
+    parse_yaml_document,
+)
 from app.config.schema import BUILTIN_TOOL_NAMES, SkillFrontmatter
 from app.config.snapshot import ConfigSnapshot, load_config
 from app.skills.frontmatter import MAX_SKILL_BODY_BYTES, SKILL_FILENAME
@@ -41,7 +47,7 @@ from app.tools.builtin import BUILTIN_TOOL_SPECS
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFIG_DIR = REPO_ROOT / "config"
 
-TEST_ENVIRON = {"OPENAI_API_KEY": "sk-test-not-a-real-key"}
+TEST_ENVIRON = hermetic_environ()
 
 #: The builtin names that must stay switched off because this build has no handler
 #: behind them — a code fact, which is why it survives the no-value-pins policy:
@@ -175,6 +181,34 @@ async def test_shipped_permission_rules_are_valid_and_fully_provenanced() -> Non
         assert parse_pattern(rule.pattern) is not None, rule.pattern
     patterns = [r.pattern for r in snap.permissions.rules]
     assert len(set(patterns)) == len(patterns), "no shipped rule duplicates another"
+
+
+async def test_every_shipped_env_reference_has_a_hermetic_value() -> None:
+    """The name set is the template's, and this is the seam that proves it.
+
+    ``config/*.yaml`` reaches credentials through ``${env:NAME}``, so an enabled
+    server with a new reference silently breaks EVERY shipped-config boot until
+    the test env grows that name — which is exactly how 25 app tests went red
+    once (r3.107). Deriving the env from ``.env.example`` fixes the mechanism;
+    this assertion catches the case where the config grows a reference and the
+    template is what someone forgot.
+
+    The scanned set is ``loader.CONFIG_FILES`` rather than a glob: that tuple is
+    what the expander actually runs on, so a new assembly file is covered the
+    day it is added, and ``*.local.yaml`` (an untracked host fact, §8.7) is
+    excluded by construction instead of by a suffix check here.
+    """
+    refs: set[str] = set()
+    for filename, _model, _required in CONFIG_FILES:
+        path = CONFIG_DIR / filename
+        data, issues = parse_yaml_document(path.read_text(encoding="utf-8"), path.name)
+        assert issues == [], issues
+        refs |= env_references_in(data)
+    missing = refs - set(hermetic_environ())
+    assert not missing, (
+        f"config references {sorted(missing)} that .env.example does not name "
+        "(tests/unit/hermetic_env.py derives the hermetic boot env from it)"
+    )
 
 
 async def test_shipped_provider_key_expands_from_the_environment() -> None:
