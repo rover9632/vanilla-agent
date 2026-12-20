@@ -1,15 +1,18 @@
 """Integration tests for app.mcp.clients (docs/plan.md T11.2).
 
 Verification per the plan column: the SDK's own server machinery as a stdio
-fixture connects and lists tools; a SIGKILLed child reconnects under
-backoff; a failing server degrades without blocking boot or serving. On top
-of the listed cases (fakes for the timing-sensitive ones, the real SDK for
-the three named acceptances): enter/exit pairing when the handshake fails,
-plan re-refusal landing in findings instead of an exception, reconcile
-keeping unchanged sessions alive while replacing changed ones (the reload
-contract of invariant #6 at the connection layer), backoff reset after
-success, ping-death treated as disconnect, and status/findings carrying no
-endpoint or secret material (§7 redaction by construction).
+fixture connects and lists tools; a SIGKILLed child reconnects (call-driven
+since r3.106: the call that hits the dead session reports it, the backoff
+rebuilds the child); a failing server degrades without blocking boot or
+serving. On top of the listed cases (fakes for the timing-sensitive ones, the
+real SDK for the three named acceptances): enter/exit pairing when the
+handshake fails, plan re-refusal landing in findings instead of an exception,
+reconcile keeping unchanged sessions alive while replacing changed ones (the
+reload contract of invariant #6 at the connection layer), backoff reset after
+success, **call-reported session death treated as disconnect**, **zero
+protocol traffic while a session idles** (the r3.106 regression guard: this is
+what the interval ping used to emit), and status/findings carrying no endpoint
+or secret material (§7 redaction by construction).
 
 Never ``os.waitpid`` here: the children belong to the running asyncio loop's
 child watcher, and stealing their exit status would break the SDK's own
@@ -90,23 +93,30 @@ async def wait_until(pred: Any, timeout: float, why: str) -> None:
 
 
 class FakeClient:
-    """Duck-types the SDK ``Client`` subset the owner loop touches."""
+    """Duck-types the SDK ``Client`` subset the owner loop touches.
+
+    ``traffic`` counts every protocol verb this client answers (``list_tools``
+    and ``call_tool``), so a test can assert that a parked session emits
+    nothing: with the old interval ping the counter grew on its own, and it is
+    the only way to pin "no background requests" as a contract rather than as
+    the absence of a line of code.
+    """
 
     def __init__(
         self,
         name: str,
         *,
         enter_error: BaseException | None = None,
-        ping_fail_after: int | None = None,
+        call_error: BaseException | None = None,
         tools: tuple[str, ...] = ("t1", "t2"),
     ) -> None:
         self.name = name
         self.enter_error = enter_error
-        self.ping_fail_after = ping_fail_after
+        self.call_error = call_error
         self.tool_names = tools
         self.entered = 0
         self.exits = 0
-        self.pings = 0
+        self.traffic = 0
 
     async def __aenter__(self) -> Self:
         self.entered += 1
@@ -114,10 +124,16 @@ class FakeClient:
             raise self.enter_error
         return self
 
-    async def __aexit__(self, *exc: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: object = None,
+    ) -> None:
         self.exits += 1
 
     async def list_tools(self) -> Any:
+        self.traffic += 1
         return SimpleNamespace(
             tools=[
                 types.Tool(name=n, description="", input_schema={"type": "object"})
@@ -125,14 +141,13 @@ class FakeClient:
             ]
         )
 
-    async def send_ping(self) -> None:
-        self.pings += 1
-        if self.ping_fail_after is not None and self.pings > self.ping_fail_after:
-            raise ConnectionError("transport is dead")
-
     async def call_tool(self, name: str, arguments: Any = None) -> Any:
-        # not exercised here (the bridge owns call semantics); present so the
-        # fake satisfies the widened ClientLike protocol
+        # tool-level failure is a RESULT (isError), never an exception; an
+        # exception here is transport/session death, which is what r3.106's
+        # fault path listens for.
+        self.traffic += 1
+        if self.call_error is not None:
+            raise self.call_error
         return SimpleNamespace(content=[], isError=False)
 
 
@@ -155,7 +170,7 @@ class Factory:
 async def test_connect_lists_parks_and_closes_gracefully(tmp_path: Path) -> None:
     store = StubStore(roster(stdio_server("a", "npx")))
     factory = Factory(lambda spec: FakeClient(spec.name))
-    mcp = make_clients(store, tmp_path, client_factory=factory, heartbeat_s=30.0)
+    mcp = make_clients(store, tmp_path, client_factory=factory)
     await mcp.start()
 
     (status,) = mcp.status()
@@ -207,27 +222,98 @@ async def test_failed_handshake_degrades_and_never_exits_unentered(
     await mcp.stop()
 
 
-async def test_ping_death_ends_attempt_and_reconnects(tmp_path: Path) -> None:
+async def test_idle_session_emits_no_traffic(tmp_path: Path) -> None:
+    """r3.106's regression guard: a parked connection is SILENT.
+
+    The interval ping used to answer a protocol verb on every heartbeat, so a
+    rostered remote server cost thousands of paid requests per idle day. The
+    counter has to be read across a wait — "the code has no timer" is not a
+    fact a test can see, but "nothing was called" is.
+    """
     store = StubStore(roster(stdio_server("a", "npx")))
-    factory = Factory(lambda spec: FakeClient(spec.name, ping_fail_after=1))
-    mcp = make_clients(
-        store,
-        tmp_path,
-        client_factory=factory,
-        heartbeat_s=0.05,
-        backoff_base_s=0.02,
-    )
+    factory = Factory(lambda spec: FakeClient(spec.name))
+    mcp = make_clients(store, tmp_path, client_factory=factory)
     await mcp.start()
     first = factory.latest("a")
+    assert first.traffic == 1  # the connect-time tools/list
 
-    # ping #1 ok, ping #2 raises -> attempt ends -> close -> backoff -> new client
-    await wait_until(lambda: len(factory.built["a"]) >= 2, 3.0, "reconnect")
-    assert first.exits == 1  # a dead transport is still closed cleanly
-    second = factory.latest("a")
-    assert second is not first
+    # parked wall time, not a claim about intervals: this fails if any periodic
+    # probe is re-introduced at a sub-second cadence, and the counter — not the
+    # absence of a timer — is what a test can actually observe
+    await asyncio.sleep(0.5)
     (status,) = mcp.status()
     assert status.health is MCPServerHealth.CONNECTED
-    assert status.attempts == 1  # exactly one failure recorded so far
+    assert first.traffic == 1  # nothing asked of the session while idle
+    assert first.entered == 1 and first.exits == 0  # and it is still the same one
+    await mcp.stop()
+
+
+async def test_call_failure_drops_session_and_reconnects(tmp_path: Path) -> None:
+    """Demand-driven liveness (r3.106): the failed call IS the probe.
+
+    Three contracts pinned at once: the caller still sees its exception (no
+    silent replay of a non-idempotent ``tools/call``), the entry goes
+    DEGRADED with its catalog withdrawn (so a new generation cannot be
+    offered tools that have no session behind them), and the owner task
+    rebuilds the connection — at the BASE delay, because one dead session is
+    not evidence of a refusing server.
+    """
+    store = StubStore(roster(stdio_server("a", "npx")))
+    factory = Factory(lambda spec: FakeClient(spec.name))
+    mcp = make_clients(store, tmp_path, client_factory=factory, backoff_base_s=0.02)
+    await mcp.start()
+    first = factory.latest("a")
+    assert mcp.client("a") is first
+    epoch_before = mcp.epoch
+    first.call_error = ConnectionError("session is gone")
+
+    with pytest.raises(ConnectionError):
+        await mcp.call_tool("a", "t1", {})
+
+    # reported, not swallowed, and the entry is visibly degraded right now
+    (status,) = mcp.status()
+    assert status.health is MCPServerHealth.DEGRADED
+    assert "ConnectionError" in (status.last_error or "")
+    assert mcp.client("a") is None
+    assert mcp.tools("a") == ()
+    assert mcp.epoch > epoch_before  # T11.3's cache key moved: new runs rebuild
+    assert len(mcp.findings()) == 1  # the degraded window is a finding
+
+    # and the reconnect lands on a fresh session, with the dropped one closed
+    # cleanly on the way (asserted after the wait: the owner task unwinds on
+    # its own scheduling, not inside the caller's)
+    await wait_until(
+        lambda: len(factory.built["a"]) >= 2 and mcp.client("a") is not first,
+        3.0,
+        "reconnect after fault",
+    )
+    assert first.exits == 1
+    assert first.traffic == 2  # tools/list at connect, the one failing call
+    (status,) = mcp.status()
+    assert status.health is MCPServerHealth.CONNECTED
+    assert status.tool_count == 2
+    assert status.attempts == 0  # attempts counts failed HANDSHAKES, not faults
+    assert status.last_error is None  # healed: nothing stale left to report
+    await mcp.stop()
+
+
+async def test_stale_client_failure_does_not_fault_the_live_session(
+    tmp_path: Path,
+) -> None:
+    """The identity guard in ``_drop_session``: one call in flight on a
+    replaced client must not tear down the session that replaced it."""
+    store = StubStore(roster(stdio_server("a", "npx")))
+    live = FakeClient("a")
+    stale = FakeClient("a")
+    mcp = make_clients(store, tmp_path, client_factory=lambda spec: live)
+    await mcp.start()
+    assert mcp.client("a") is live
+
+    mcp._drop_session(mcp._entries["a"], stale, ConnectionError("old pipe"))
+
+    assert mcp.client("a") is live  # untouched
+    assert mcp.status()[0].health is MCPServerHealth.CONNECTED
+    assert stale.exits == 0  # this method does not close; the owner loop owns it
     await mcp.stop()
 
 
@@ -283,9 +369,7 @@ async def test_reconcile_diffs_the_plan_and_keeps_unchanged_sessions(
     d = stdio_server("d", "sleep", enabled=False)
     store = StubStore(roster(a, b, c, d))
     factory = Factory(lambda spec: FakeClient(spec.name))
-    mcp = make_clients(
-        store, tmp_path, client_factory=factory, heartbeat_s=30.0, backoff_base_s=0.02
-    )
+    mcp = make_clients(store, tmp_path, client_factory=factory, backoff_base_s=0.02)
     await mcp.start()
     a_client = factory.latest("a")
     b_client = factory.latest("b")
@@ -315,7 +399,7 @@ async def test_reconcile_diffs_the_plan_and_keeps_unchanged_sessions(
 async def test_reconcile_ignores_rejected_and_prestart_reports(tmp_path: Path) -> None:
     store = StubStore(roster(stdio_server("a", "npx")))
     factory = Factory(lambda spec: FakeClient(spec.name))
-    mcp = make_clients(store, tmp_path, client_factory=factory, heartbeat_s=30.0)
+    mcp = make_clients(store, tmp_path, client_factory=factory)
     await mcp.reconcile(SimpleNamespace(ok=True))  # before start(): no-op
     assert factory.built == {}
     await mcp.start()
@@ -363,7 +447,7 @@ async def test_stdio_fixture_connects_lists_and_stops_cleanly(
 ) -> None:
     pid_file = tmp_path / "child.pid"
     store = StubStore(roster(fixture_server(pid_file)))
-    mcp = make_clients(store, tmp_path, heartbeat_s=2.0)
+    mcp = make_clients(store, tmp_path)
     await mcp.start()
 
     (status,) = mcp.status()
@@ -387,15 +471,34 @@ async def test_stdio_fixture_connects_lists_and_stops_cleanly(
 async def test_stdio_child_killed_reconnects(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
     store = StubStore(roster(fixture_server(pid_file)))
-    mcp = make_clients(store, tmp_path, heartbeat_s=0.3, backoff_base_s=0.2)
+    mcp = make_clients(store, tmp_path, backoff_base_s=0.2)
     await mcp.start()
     assert mcp.status()[0].health is MCPServerHealth.CONNECTED
     pid1 = read_pid(pid_file)
     assert pid1 is not None
 
+    # a live session answers first, so "the call below failed" means the kill
+    # is what broke it and not the fixture
+    live_call = await mcp.call_tool("fixture", "echo", {"text": "hi"})
+    assert live_call is not None and not live_call.is_error
+
     os.kill(pid1, signal.SIGKILL)
-    # the heartbeat ping notices (write fails or read timeout), the attempt
-    # closes, backoff elapses, a NEW child answers tools/list
+    # r3.106: nothing probes an idle connection, so the kill is discovered BY
+    # this call. A dead child fails the write leg at once; the bounded worst
+    # case (a transport that neither answers nor errors) is the entry's own
+    # connect_timeout_s, which is the SDK session read timeout.
+    # which exception is the SDK's business (a dead child answers with
+    # whatever the transport noticed first), so the claim is "it raised"
+    raised: BaseException | None = None
+    try:
+        await mcp.call_tool("fixture", "echo", {"text": "hi"})
+    except BaseException as exc:  # noqa: BLE001 — catching IS the assertion
+        raised = exc
+    assert raised is not None, "a call on the killed child must fail, not answer"
+    assert mcp.status()[0].health is MCPServerHealth.DEGRADED
+    assert mcp.client("fixture") is None
+
+    # backoff elapses, a NEW child answers tools/list, and the next call works
     await wait_until(
         lambda: (
             (pid := read_pid(pid_file)) is not None
@@ -408,7 +511,11 @@ async def test_stdio_child_killed_reconnects(tmp_path: Path) -> None:
     pid2 = read_pid(pid_file)
     assert pid2 is not None
     (status,) = mcp.status()
-    assert status.tool_count == 6 and status.attempts >= 1
+    assert status.tool_count == 6
+    # one failed connect attempt at most: the fault itself is not an attempt
+    assert status.attempts <= 1
+    healed = await mcp.call_tool("fixture", "echo", {"text": "hi"})
+    assert healed is not None and not healed.is_error
     await mcp.stop()
     await wait_until(lambda: not alive(pid2), 5.0, "reconnected child reaped too")
 
@@ -432,7 +539,7 @@ async def test_hanging_child_times_out_without_blocking_start(
             fixture_server(pid_file),
         )
     )
-    mcp = make_clients(store, tmp_path, heartbeat_s=2.0)
+    mcp = make_clients(store, tmp_path)
     t0 = time.monotonic()
     await mcp.start()
     elapsed = time.monotonic() - t0

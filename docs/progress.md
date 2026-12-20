@@ -23,11 +23,21 @@
 
 - **2026-12-20 r3.105**：**计划外条目 —— 时间形态改址**（用户直接指令）。定案进 `plan.md` §6/§7：系统提示词彻底不读时钟（`_environment_text` 删 "Today is…" 行，`ContextBuilder` 的 `clock` 构造参数随之取消）；当前时间改由服务端在**每条持久化 user 行**（`submit` 正文与 `/steer` 便签）的 text 尾部附一行 `[Current time: YYYY-MM-DD HH:MM (UTC±HH:MM) Weekday]`（新导出 `app/agent/context.py::format_time_suffix`：服务器本地墙钟、分钟精度、固定英文星期名、零偏移写 `(UTC)`），写入即在行里 ⇒ 首次发送与所有重放逐字节相同，live==replay 守卫天然覆盖；长度校验仍针对用户原文。前端（`web/src/lib/time.ts` 镜像正则）把它从气泡文本剥掉、改为**气泡上方整栏居中**的时间戳：≤分钟精度、无星期、当天 `today HH:MM`、本年省年（月不省，`MM-DD HH:MM`），与上一条 user 行间隔 ≤5 分钟则不显示；无后缀的旧行回退 `created_at`（浏览器时钟）。侧栏标题派生同步剥离。落点见 §2 同名记录。
 
+- **2026-12-20 r3.106**：**计划外条目 —— MCP 连接空闲零流量（T11.2 契约改判）**（用户直接指令）。定案进 `plan.md` §9 T11.2 行与 `docs/mcp.md` 生命周期段：park 期间的**周期 ping 删除**（`MCPClients` 不再有 `heartbeat_s`，`ClientLike` 不再有 `send_ping`，SDK 的 `ping` 静默 filter 随之删）。理由两条都可移植：`ping` verb 在 2026-07-28 修订里已移除（只在 `mode="legacy"` 下发得出），而固定间隔探测对计费远端 MCP server 就是与需求无关的出站请求（旧缺省 15s ⇒ 空闲一台 ~5.8k 请求/天）。存活改为**按需发现**：新 `MCPClients._drop_session`（call 抛异常 ⇒ 撤 `entry.client`、撤 `entry.tools`、标 `degraded`、写 `last_error`、bump epoch、set `entry.fault` 唤醒 owner task；身份守卫=只故障于当前 `entry.client`）+ `_own` 的 park 改为等 `stop|fault` 两个事件、故障后走 base 退避。**不重放**那次调用（`tools/call` 不幂等）。代价写进合同：空闲期死掉的会话第一次调用失败、半开传输最长挂到 `connect_timeout_s`。**`mode="legacy"` 与 ADR-007 生命周期不动**（迁 auto/discover 是另一片，见 §2 记录的"不做"栏）。落点见 §2 同名记录。
+
 - **当前状态（2026-12-18，M16 收官）**：**84 / 98 TODO 完成**。M16 两片全部落地（T16.1 扩容+合同、T16.2 真机验证 ✅）。下一项由用户圈定（按原序 **M12 T12.1**，hooks 执行面），开 M12 时按维护规则 3 把本文件 M16 各节移入 `progress-history.md`；T10.4b（`todo_write`）仍暂缓。跨里程碑欠账仍在册（自 M15 沿袭）：② 信任区界线；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（还要并「已连 MCP 工具」）；④ T13.2 接住「加载次数/正文每轮付费」的账。手动验收项留用户：M15 的 fetch 全链（在册免卡 / 未列弹卡+session 记住 / denied 批不动）、M11 的真实 MCP server 核对。
 
 ## 2. 已完成 TODO 的实现与验证记录（M16）
 
-### r3.105 计划外：时间形态改址 —— prompt 去时钟、user 行带后缀、前端改显示
+### r3.106 计划外：MCP 空闲零流量 —— ping 摘除、存活按需发现
+
+- **任务要求**（用户直接指令）：rostered 远端 MCP server 不该在空闲期被连续调用；ping 既已是 2026-07-28 移除的 legacy verb，就按新标准的思路替换而非沿用。
+- **实现**：`app/mcp/clients.py` —— `_Entry` 加 `fault: asyncio.Event`；`_park(entry)` 不再持 client、改为并发等 `stop`/`fault` 两个 `Event`（loser 在 `finally` 里取消并 gather 收干净，不留悬挂 task）；`call_tool` 的 `except` 走新 `_drop_session`（撤 client+撤 tools+标 degraded+`last_error`+epoch bump+`fault.set()`，然后**照旧上抛**）；`_own` 在**发布 `entry.client` 之前**消费 `fault`（故障只可能关于已发布的会话，clear 晚了就会让新会话一停上去就结束），并在 tail 处以 base 退避重连（一次死会话 ≠ server 拒绝握手，但重连再失败仍照常翻倍）；删 `heartbeat_s` 形参、`ClientLike.send_ping`、`ping is removed` 的 `filterwarnings` 与 `warnings`/`MCPDeprecationWarning` import。
+- **两条边界写进合同而非暗示**：① **不重放**——`tools/call` 不幂等且会话死亡时无法断定请求是否已达 server，故失败上抛由桥报给模型（桥的既有契约不变）；② 目录随会话撤回——`bridge.build_mcp_specs` 只看 `manager.tools(name)`，其文档原话"未连接者不贡献工具"自此才真正成立（旧行为是保留陈旧目录、调用时才回"not connected"）。
+- **验证**：`tests/unit/test_mcp_clients.py` 12 例绿（原 ping-death 例改写成三例：`test_idle_session_emits_no_traffic`（fake 计协议 verb 调用数，睡 0.5s 后仍为 connect 期那 1 次——"没有后台流量"只能这样钉）、`test_call_failure_drops_session_and_reconnects`（异常上抛/即时 DEGRADED/目录撤回/epoch 前进/finding 一条/base 退避重建/`attempts` 仍是握手计数器=0）、`test_stale_client_failure_does_not_fault_the_live_session`）；真 SDK 的 `test_stdio_child_killed_reconnects` 改为**调用驱动**口径（先证明活着能答、SIGKILL、下一次调用抛且即时 DEGRADED、新 pid 回 CONNECTED、再调用又通）。`make test` 全量：本文件与 MCP 相关面全绿；残留 ERROR 是 `config/mcp.yaml:22` 的 `${env:ALI_KEY}` 在测试环境未注入所致（r3.106 之前即如此，见会话记录，未在本片顺手改）。
+- **本片不做**：`httpx2` logger 静音（用户明示不改）；`heartbeat_s` 不进 `mcp.yaml`（无周期探测即无旋钮语义）；`mode="auto"`/discover 迁移与 `ttlMs` 缓存、`Client.listen()` 另片评审（`_probe.py` 的 discover 探针不吃 `read_timeout_seconds`，动它要连带解决超时预算，与 ADR-007 生命周期口径一起改）。
+
+
 
 - **任务要求**：系统提示词去掉当前时间；每条用户消息末尾附加含星期的当前时间；前端显示剥离该后缀并改为气泡上方居中时间戳（分钟精度、无星期、today/当月/本年递减省略、与上条用户消息 ≤5 分钟不显示）。
 - **实现**：后端 `context.py`（删时间行、`_assemble`/`_environment_text` 去 `now`、`ContextBuilder` 去 `clock`、新增 `format_time_suffix`）+ `assembly.py`（`submit`/`steer` 两处写行附后缀；校验次序不变、针对原文）+ `build_context` 的 `clock` 形参取消。前端 `time.ts`（`stripTimeSuffix`/`stampFromIso`/`formatChatTime`/`CHAT_TIME_GAP_MS`）+ `transcript.ts`（`PlainItem.stamp/timeLabel`、列表尾 `stampUserTimes` 一遍、`buildTranscript` 注入 `now`）+ `titles.ts` 剥离 + `MessageRow.tsx` 居中时间行。测试镜像正则住 `tests/unit/http_app.py`（`strip_time_suffix`，`anywhere=` 供清点数段前的行中位置）。

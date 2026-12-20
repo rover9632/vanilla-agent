@@ -1,9 +1,11 @@
 """The MCP connection manager: lifecycle, in-memory catalog, backoff (T11.2, ADR-007).
 
 One owner task per connectable server in the plan, each running a
-connect → ``initialize`` → ``tools/list`` → park → (on transport death) backoff
-→ reconnect loop. Everything this module caches — sessions and tool catalogs —
-lives **only in memory**: ADR-007 deleted ``mcp_server``/``mcp_tool`` tables,
+connect → ``initialize`` → ``tools/list`` → park (idle, **sends nothing**) →
+backoff → reconnect loop, where the park ends either because stop was
+requested or because a *call* reported the session dead. Everything this
+module caches — sessions and tool catalogs — lives **only in memory**:
+ADR-007 deleted ``mcp_server``/``mcp_tool`` tables,
 so a restart re-derives the whole picture from ``config/mcp.yaml`` by
 reconnecting. What a restart does NOT re-derive is this module's health
 history: a server that was degraded at shutdown is simply retried at boot.
@@ -35,7 +37,21 @@ Contract highlights:
 - **``Client`` is one-shot, so reconnects build a new one** — the SDK facade
   owns transport entry/exit and the handshake (mode ``auto`` negotiates the
   2026 discovery path or legacy ``initialize``); we add only the timeout
-  budget, the park (heartbeat ping), and the backoff.
+  budget, the park, and the backoff.
+- **an idle connection produces no traffic** (r3.106, replacing the interval
+  ping): liveness is **demand-driven** — the call that hits a dead session
+  reports it, :meth:`MCPClients.call_tool` drops the session into
+  ``DEGRADED`` and wakes the owner task, and the backoff machinery reconnects
+  within its base delay. Two independent reasons, both portable: the ping
+  verb is *removed* as of the 2026-07-28 spec revision (it survives only
+  under ``mode="legacy"``, which is a deliberate choice elsewhere in this
+  module), and a fixed-interval probe against a paid remote endpoint is
+  request volume unrelated to demand — with the old 15s default a rostered
+  remote server cost ~5.8k requests per idle day. The accepted cost of the
+  change: the FIRST call after a session died while idle fails (the model
+  sees one tool error, the retry lands on the fresh session), and a
+  half-open transport can stall that one call up to the entry's
+  ``connect_timeout_s`` rather than being caught on a timer.
 - **stop is cooperative, never a cancel**: entries hold an ``asyncio.Event``
   set by :meth:`stop`/reconcile; the owner task unwinds through its normal
   ``finally`` (closing the SDK client, which terminates a stdio child's
@@ -60,7 +76,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -70,7 +85,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol, Self
 
 import httpx2
-from mcp import Client, MCPDeprecationWarning, StdioServerParameters, types
+from mcp import Client, StdioServerParameters, types
 from mcp.client.streamable_http import streamable_http_client
 
 from app.config.issue import ConfigIssue
@@ -85,18 +100,6 @@ __all__ = [
 ]
 
 log: Final = logging.getLogger(__name__)
-
-# The SDK warns once per call that ``ping`` is a legacy-era method (removed
-# as of the 2026-07-28 spec revision). We chose ``mode="legacy"`` deliberately
-# (see :func:`_sdk_client`), so the warning restates our own decision on
-# every heartbeat — silence it HERE, narrowly, rather than per call site.
-# TODO(mcp-upgrade): when the SDK drops ping under legacy, move liveness to
-# a zero-arg ``tools/list`` or the modern equivalent and delete this filter.
-warnings.filterwarnings(
-    "ignore",
-    message=r"ping is removed",
-    category=MCPDeprecationWarning,
-)
 
 
 class MCPServerHealth(StrEnum):
@@ -167,11 +170,12 @@ class ClientLike(Protocol):
         exc_tb: object,
     ) -> object: ...
     async def list_tools(self) -> types.ListToolsResult: ...
-    async def send_ping(self) -> Any: ...
     #: T11.3's consumption point: the bridge calls tools through the same
     #: object the owner loop parks on. ``raise_exceptions=False`` (the SDK
     #: default we inherit) means a tool-level failure arrives as a result
-    #: with ``isError`` set, not as an exception.
+    #: with ``isError`` set, not as an exception — so an exception here is
+    #: transport/session death, exactly the signal the park waits on
+    #: (:meth:`MCPClients.call_tool` turns it into ``entry.fault``).
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None = None
     ) -> Any: ...
@@ -190,6 +194,11 @@ class _Entry:
     spec: MCPServerPlan
     stop: asyncio.Event
     ready: asyncio.Event  # set when the FIRST attempt settles either way
+    #: a CALL reported this attempt's session dead: the park ends, the owner
+    #: loop closes and reconnects (r3.106 — this is what the interval ping
+    #: used to discover on a timer, at the cost of permanent background
+    #: traffic). Set by :meth:`MCPClients.call_tool`, cleared by ``_own``.
+    fault: asyncio.Event
     task: asyncio.Task[None] | None = None
     health: MCPServerHealth = MCPServerHealth.CONNECTING
     tools: tuple[types.Tool, ...] = ()
@@ -294,7 +303,6 @@ class MCPClients:
         config_dir: Path,
         client_factory: ClientFactory | None = None,
         elicitations: ElicitationHook | None = None,
-        heartbeat_s: float = 15.0,
         backoff_base_s: float = 1.0,
         backoff_cap_s: float = 60.0,
         close_grace_s: float = 5.0,
@@ -305,10 +313,10 @@ class MCPClients:
         self._elicitations = elicitations
         self._client_factory: ClientFactory = client_factory or (
             # request timeout rides the entry's own connect budget: it bounds
-            # the slow case the ping cannot see (a transport that neither
-            # answers nor errors), while a dead stdio pipe fails much sooner
-            # on EOF — the connect budget, not the heartbeat, is the honest
-            # size for both.
+            # the slow case no probe can see (a transport that neither answers
+            # nor errors), while a dead stdio pipe fails much sooner on EOF —
+            # the connect budget is the honest size for handshake and call
+            # alike, and it is the one number the operator already tuned.
             lambda spec: _sdk_client(
                 spec,
                 read_timeout_s=spec.connect_timeout_s,
@@ -319,7 +327,6 @@ class MCPClients:
                 ),
             )
         )
-        self._heartbeat_s = heartbeat_s
         self._backoff_base_s = backoff_base_s
         self._backoff_cap_s = backoff_cap_s
         self._close_grace_s = close_grace_s
@@ -488,6 +495,14 @@ class MCPClients:
         :class:`~app.mcp.elicitation.MCPCallContext`; only the rendezvous
         reads it, so it may stay ``None`` for callers that accept the
         unelicitated path.
+
+        This is ALSO the liveness probe (r3.106): an exception is a
+        transport/session failure, not a tool failure (tool failures come
+        back as results), so it drops the session, marks the entry
+        ``DEGRADED``, and wakes the owner task to reconnect — then the
+        exception keeps propagating, because the bridge's contract is that
+        the call is reported as failed rather than silently retried (see
+        :meth:`_drop_session` for why retry is not safe here).
         """
         entry = self._entries.get(server)
         if (
@@ -497,11 +512,19 @@ class MCPClients:
         ):
             return None
         client = entry.client
-        if self._elicitations is None:
-            return await client.call_tool(tool, arguments)
-        return await self._elicitations.drive(
-            server, run, lambda: client.call_tool(tool, arguments)
-        )
+        try:
+            if self._elicitations is None:
+                return await client.call_tool(tool, arguments)
+            return await self._elicitations.drive(
+                server, run, lambda: client.call_tool(tool, arguments)
+            )
+        except Exception as exc:  # the re-raise is the point: no BLE001 wall
+            # An exception here is transport/session death (a tool-level
+            # failure is an ``isError`` result), so this is the demand-driven
+            # half of liveness: record it, wake the owner task, and let the
+            # caller's error propagate unchanged.
+            self._drop_session(entry, client, exc)
+            raise
 
     def client(self, name: str) -> ClientLike | None:
         """The live session facade for T11.3's bridge, or None."""
@@ -561,9 +584,44 @@ class MCPClients:
             mcp, repo_root=self._repo_root, config_dir=self._config_dir
         )
 
+    def _drop_session(
+        self, entry: _Entry, client: ClientLike, exc: BaseException
+    ) -> None:
+        """Record a call-reported session death and ask for a fresh attempt.
+
+        Guarded on identity: the exception may arrive AFTER the owner loop
+        already replaced this client (a call in flight while the entry
+        reconnected), and faulting the new session for the old one's failure
+        would turn one dead pipe into a reconnect storm.
+
+        No retry, on purpose: ``tools/call`` is not idempotent, and a session
+        that died mid-call does not tell us whether the request reached the
+        server — replaying could run a side effect twice. The caller's
+        exception propagates to the bridge, which reports the failure to the
+        model; the model's own retry lands on the reconnected session.
+        """
+        if entry.client is not client:
+            return
+        entry.client = None
+        entry.tools = ()  # a stale catalog must not be advertised to new runs
+        entry.health = MCPServerHealth.DEGRADED
+        entry.last_error = _sanitize_error(exc)
+        self._epoch += 1  # T11.3's cache key: this generation's tools changed
+        entry.fault.set()
+        log.warning(
+            "MCP server %s session dropped by a failed call: %s (reconnecting)",
+            entry.spec.name,
+            entry.last_error,
+        )
+
     def _spawn(self, spec: MCPServerPlan) -> _Entry:
         self._epoch += 1
-        entry = _Entry(spec=spec, stop=asyncio.Event(), ready=asyncio.Event())
+        entry = _Entry(
+            spec=spec,
+            stop=asyncio.Event(),
+            ready=asyncio.Event(),
+            fault=asyncio.Event(),
+        )
         self._entries[spec.name] = entry
         entry.task = asyncio.create_task(self._own(entry), name=f"mcp:{spec.name}")
         return entry
@@ -621,6 +679,12 @@ class MCPClients:
                 entered = True
                 listing = await cm.list_tools()
                 entry.tools = tuple(listing.tools)
+                # consumed BEFORE the session becomes callable, never after:
+                # a fault is only ever about the client published in
+                # ``entry.client`` (see the identity guard in
+                # :meth:`_drop_session`), so clearing here means the park
+                # below cannot miss one and cannot wake for nothing.
+                entry.fault.clear()
                 entry.client = cm
                 entry.health = MCPServerHealth.CONNECTED
                 self._epoch += 1
@@ -634,7 +698,7 @@ class MCPClients:
                     len(entry.tools),
                 )
                 entry.ready.set()
-                await self._park(entry, cm)
+                await self._park(entry)
             except asyncio.CancelledError:
                 raise
             except BaseException as exc:  # noqa: BLE001 — the retry wall
@@ -659,6 +723,14 @@ class MCPClients:
                     await _quiet_close(cm)
             if entry.stop.is_set():
                 break
+            if entry.fault.is_set():
+                # a call already reported this attempt's session dead and the
+                # entry is DEGRADED with a last_error; retry at the BASE
+                # delay, not on doubled backoff — the failure we know about is
+                # one dead session, not a server that refuses handshakes (the
+                # wall below still doubles if the reconnect itself fails).
+                entry.fault.clear()
+                delay = self._backoff_base_s
             try:
                 await asyncio.wait_for(entry.stop.wait(), timeout=delay)
                 break
@@ -666,20 +738,33 @@ class MCPClients:
                 pass
             delay = min(delay * 2.0, self._backoff_cap_s)
 
-    async def _park(self, entry: _Entry, client: ClientLike) -> None:
-        """Hold the session open; a failed ping (or stop) ends the attempt.
+    async def _park(self, entry: _Entry) -> None:
+        """Hold the session open with NO traffic until stop or a call faults.
 
-        The ping doubles as the liveness probe for both transports: a dead
-        stdio child makes the write/read leg raise, a dead HTTP endpoint
-        fails its request — either way the owner loop reconnects with
-        backoff, which is the plan's "kill 后重连" in one mechanism.
+        There is deliberately no timer here (r3.106, replaces the interval
+        ping): a parked connection that nothing is using emits zero requests.
+        What that gives up is idle *proactive* discovery — a session that dies
+        while nobody is calling is noticed by the next caller, which reports
+        it through :meth:`call_tool` → :meth:`_drop_session` → ``entry.fault``.
+        Both transports surface death that way (a dead stdio child fails the
+        write leg; a dead HTTP endpoint fails its request), so "killed child
+        reconnects" remains true — it just becomes call-driven, and that
+        caller's own call is the one that fails.
         """
-        while not entry.stop.is_set():
-            try:
-                await asyncio.wait_for(entry.stop.wait(), timeout=self._heartbeat_s)
-                return  # stop requested: unwind this attempt gracefully
-            except TimeoutError:
-                await client.send_ping()
+        stopper = asyncio.create_task(
+            entry.stop.wait(), name=f"mcp:{entry.spec.name}:stop"
+        )
+        faulter = asyncio.create_task(
+            entry.fault.wait(), name=f"mcp:{entry.spec.name}:fault"
+        )
+        try:
+            await asyncio.wait((stopper, faulter), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in (stopper, faulter):
+                if not waiter.done():
+                    waiter.cancel()
+            # collect the cancelled twin so no task survives this frame
+            await asyncio.gather(stopper, faulter, return_exceptions=True)
 
 
 async def _quiet_close(client: ClientLike) -> None:
