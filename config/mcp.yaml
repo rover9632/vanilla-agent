@@ -13,4 +13,11 @@
 #     args: ["--root", "config/mcp/fs-root"]
 #     requires_approval: true
 connect_timeout_s: 30
-servers: []
+servers:
+  - name: web-search
+    transport: streamable_http
+    # 阿里云百炼MCP 联网搜索增强版
+    url: https://dashscope.aliyuncs.com/api/v1/mcps/EnhancedSearch/mcp
+    headers:
+      Authorization: Bearer ${env:ALI_KEY}
+    requires_approval: true
