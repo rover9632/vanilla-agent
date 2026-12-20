@@ -36,6 +36,7 @@ from http_app import (
     new_thread,
     open_client,
     sign_in,
+    strip_time_suffix,
     wait_status,
 )
 from test_api_tools_e2e import Scripts, call_turn
@@ -165,7 +166,11 @@ async def test_the_full_arc_images_modality_manifest_and_tools(
 
         # —— the manifest: three lines, three fates, addresses intact ——
         content = opening.content
-        assert content.startswith("what do the notes say?\n<attachments count=3>")
+        # user text, then the wall-clock line the assembly appends, then the
+        # 清点段; strip the middle so the pin is on the user's words + manifest.
+        assert strip_time_suffix(content, anywhere=True).startswith(
+            "what do the notes say?\n<attachments count=3>"
+        )
         lines = [ln for ln in content.splitlines() if ln.startswith("- ")]
         assert len(lines) == 3
         assert lines[0].startswith('- name="a.png"') and lines[0].endswith(

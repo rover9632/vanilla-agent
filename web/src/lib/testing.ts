@@ -179,6 +179,9 @@ export interface MessageInit {
   id?: string;
   seq?: number;
   clientMsgId?: string | null;
+  /** Override for the timestamp fallback tests: a row's wall-clock line was added
+   *  after the columns, so the `created_at` half of the rule needs its own knob. */
+  createdAt?: string;
 }
 
 export function makeMessage(init: MessageInit): MessageView {
@@ -189,7 +192,7 @@ export function makeMessage(init: MessageInit): MessageView {
     role: init.role,
     run_id: init.runId ?? null,
     client_msg_id: init.clientMsgId ?? null,
-    created_at: new Date(0).toISOString(),
+    created_at: init.createdAt ?? new Date(0).toISOString(),
     parts: init.parts,
   };
 }
@@ -198,13 +201,18 @@ export function makeMessage(init: MessageInit): MessageView {
 export function makeTextMessage(
   role: MessageView["role"],
   text: string,
-  init: { runId?: string | null; id?: string } = {},
+  init: {
+    runId?: string | null;
+    id?: string;
+    createdAt?: string;
+  } = {},
 ): MessageView {
   return makeMessage({
     role,
     parts: [makePart("text", { text })],
     runId: init.runId,
     id: init.id,
+    createdAt: init.createdAt,
   });
 }
 

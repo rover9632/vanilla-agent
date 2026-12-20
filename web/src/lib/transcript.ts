@@ -48,6 +48,13 @@
 
 import { isRunOver } from "@/lib/reduce";
 import type { BubbleUi, DelegationUi, RunUi } from "@/lib/reduce";
+import {
+  CHAT_TIME_GAP_MS,
+  formatChatTime,
+  stampFromIso,
+  stripTimeSuffix,
+} from "@/lib/time";
+import type { ChatStamp } from "@/lib/time";
 import type { MessagePartView, MessageView } from "@/types/generated/api";
 
 /** The states a tool card can show. `streaming` is the fold's own state (no terminal
@@ -164,6 +171,15 @@ export interface PlainItem {
    *  The renderer needs it because the row's *position* is not the fact: "this arrived while
    *  the agent was mid-task, and here is whether it was read" is. */
   steerOfRun: string | null;
+  /** The instant the service stamped this user row with — its text suffix's line when
+   *  there is one (every row written after the time moved out of the system prompt),
+   *  the row's `created_at` otherwise. `null` only when neither parses, and for
+   *  system rows. */
+  stamp: ChatStamp | null;
+  /** The one-line timestamp rendered above the bubble, decided by the list pass in
+   *  {@link buildTranscript}: `null` when there is no stamp or when this row sits
+   *  within {@link CHAT_TIME_GAP_MS} of the previous user row. */
+  timeLabel: string | null;
 }
 
 /** One card: everything a single user input produced. */
@@ -329,17 +345,27 @@ function entryFromHistory(message: MessageView): RawEntry | null {
   const parsed = readParts(message.parts);
 
   if (message.role === "user" || message.role === "system") {
+    // A user row's stored text ends with the wall-clock line the assembly wrote
+    // (`format_time_suffix`); the bubble shows the user's words and the list pass
+    // turns the instant into a centered timestamp above it. A system row is not
+    // the reader's own message — its text is shown exactly as stored.
+    const timed = message.role === "user" ? stripTimeSuffix(parsed.text) : null;
     return {
       kind: "plain",
       item: {
         kind: "plain",
         key: message.id,
         role: message.role,
-        text: parsed.text,
+        text: timed === null ? parsed.text : timed.text,
         attachments: parsed.attachments,
         streaming: false,
         note: null,
         steerOfRun: steerOf(message) ? message.run_id : null,
+        stamp:
+          timed === null
+            ? null
+            : (timed.stamp ?? stampFromIso(message.created_at)),
+        timeLabel: null,
       },
     };
   }
@@ -561,12 +587,14 @@ function finishGroup(
  * is the fold *including* delegated runs: never rendered at top level, it names the
  * children that exist and supplies their content while their rows are not yet
  * persisted. Omitted = no nesting knowledge at all, which is what every pre-T10.4a
- * caller passes and why the parameter is optional.
+ * caller passes and why the parameter is optional. `now` (epoch ms) is the clock the
+ * timestamp rules compare against — injected so a test never reads the wall clock.
  */
 export function buildTranscript(
   messages: MessageView[],
   liveRuns: RunUi[],
   foldedRuns: RunUi[] = [],
+  now: number = Date.now(),
 ): TranscriptItem[] {
   const persisted = new Set(messages.map((message) => message.id));
   const runById = new Map(liveRuns.map((run) => [run.runId, run]));
@@ -610,15 +638,46 @@ export function buildTranscript(
     childrenByParent: groupChildrenByParent(children),
     visiting: new Set(),
   };
+  return stampUserTimes(
+    items.map((item) => {
+      if (item.kind === "plain") return annotateSteer(item, runById);
+      const card = finishGroup(
+        item,
+        runById,
+        item.runId !== null && lastCardOfRun.get(item.runId) === item.key,
+      );
+      attachSubs(card, ctx);
+      return card;
+    }),
+    now,
+  );
+}
+
+/**
+ * The centered timestamp above each user bubble (the display half of the
+ * suffix the service writes). One pass because the rule reads the *previous*
+ * user row: two adjacent user messages within {@link CHAT_TIME_GAP_MS} of each
+ * other share one timestamp — the later row adds no information a reader needs
+ * twice. The gap test is on absolute distance so a clock-skewed pair cannot
+ * manufacture "more than five minutes ago".
+ */
+function stampUserTimes(
+  items: TranscriptItem[],
+  now: number,
+): TranscriptItem[] {
+  let prevUserMs: number | null = null;
   return items.map((item) => {
-    if (item.kind === "plain") return annotateSteer(item, runById);
-    const card = finishGroup(
-      item,
-      runById,
-      item.runId !== null && lastCardOfRun.get(item.runId) === item.key,
-    );
-    attachSubs(card, ctx);
-    return card;
+    if (item.kind !== "plain" || item.role !== "user") return item;
+    const stamp = item.stamp;
+    if (stamp === null) return { ...item, timeLabel: null };
+    const close =
+      prevUserMs !== null &&
+      Math.abs(stamp.epochMs - prevUserMs) <= CHAT_TIME_GAP_MS;
+    prevUserMs = stamp.epochMs;
+    return {
+      ...item,
+      timeLabel: close ? null : formatChatTime(stamp, now),
+    };
   });
 }
 

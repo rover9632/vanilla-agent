@@ -1186,3 +1186,120 @@ describe("attachment parts (T14.8)", () => {
     expect(plain.attachments).toEqual([]);
   });
 });
+
+// —— user row timestamps (the wall-clock suffix contract) ————————————————
+
+describe("user row timestamps", () => {
+  const SUFFIX = "\n[Current time: 2026-12-20 14:32 (UTC+08:00) Sunday]";
+  const localIso = (y: number, mo: number, d: number, h: number, mi: number) =>
+    new Date(y, mo - 1, d, h, mi).toISOString();
+  const localMs = (y: number, mo: number, d: number, h: number, mi: number) =>
+    new Date(y, mo - 1, d, h, mi).getTime();
+  const plainAt = (items: TranscriptItem[], index: number) => {
+    const item = items[index];
+    if (item === undefined || item.kind !== "plain") {
+      throw new Error(`no plain item at ${index}`);
+    }
+    return item;
+  };
+
+  it("strips the wall-clock line from the bubble and stamps the instant", () => {
+    const items = buildTranscript(
+      [makeTextMessage("user", "what time is it" + SUFFIX)],
+      [],
+      [],
+      Date.UTC(2026, 11, 20, 12, 0),
+    );
+    const row = plainAt(items, 0);
+    expect(row.text).toBe("what time is it");
+    expect(row.stamp).toEqual({
+      year: 2026,
+      month: 12,
+      day: 20,
+      hour: 14,
+      minute: 32,
+      epochMs: Date.UTC(2026, 11, 20, 14, 32) - 8 * 3600_000,
+    });
+    // The exact string is `formatChatTime`'s own test; the transcript's job is
+    // that a stamped row with no neighbour gets one.
+    expect(row.timeLabel).not.toBeNull();
+  });
+
+  it("shares one label across user rows less than five minutes apart", () => {
+    const items = buildTranscript(
+      [
+        makeTextMessage("user", "first", {
+          createdAt: localIso(2026, 12, 20, 10, 0),
+        }),
+        makeTextMessage("assistant", "working", { runId: "run-1" }),
+        makeTextMessage("user", "second", {
+          createdAt: localIso(2026, 12, 20, 10, 4),
+        }),
+        makeTextMessage("user", "third", {
+          createdAt: localIso(2026, 12, 20, 10, 30),
+        }),
+        // exactly five minutes: "不超过" — still close, still one label.
+        makeTextMessage("user", "fourth", {
+          createdAt: localIso(2026, 12, 20, 10, 35),
+        }),
+      ],
+      [],
+      [],
+      localMs(2026, 12, 20, 11, 0),
+    );
+    // The assistant row between them groups into a card, so read the user rows
+    // back out in order rather than by index: the rule is about adjacency of
+    // *user* messages, and an answer in between must not reset the gap clock.
+    const users = items.filter(
+      (item) => item.kind === "plain" && item.role === "user",
+    );
+    expect(
+      users.map((item) => (item.kind === "plain" ? item.text : "")),
+    ).toEqual(["first", "second", "third", "fourth"]);
+    expect(
+      users.map((item) => (item.kind === "plain" ? item.timeLabel : null)),
+    ).toEqual(["today 10:00", null, "today 10:30", null]);
+  });
+
+  it("falls back to created_at for pre-suffix rows, and leaves system rows alone", () => {
+    const created = localIso(2026, 12, 19, 23, 50);
+    const items = buildTranscript(
+      [
+        makeTextMessage("system", "old words" + SUFFIX, { runId: null }),
+        makeTextMessage("user", "written before", { createdAt: created }),
+      ],
+      [],
+      [],
+      localMs(2026, 12, 20, 0, 30),
+    );
+    const system = plainAt(items, 0);
+    expect(system.text).toBe("old words" + SUFFIX); // not the reader's own row
+    expect(system.stamp).toBeNull();
+    expect(system.timeLabel).toBeNull();
+    const user = plainAt(items, 1);
+    expect(user.text).toBe("written before");
+    expect(user.stamp?.epochMs).toBe(Date.parse(created));
+    expect(user.timeLabel).toBe("12-19 23:50"); // yesterday of this browser's year
+  });
+
+  it("steering notes carry the same strip and the same gap rule", () => {
+    const note = (id: string, text: string) =>
+      makeMessage({
+        role: "user",
+        runId: "run-1",
+        id,
+        createdAt: localIso(2026, 12, 20, 10, 0),
+        parts: [makePart("text", { text, kind: "steer" })],
+      });
+    const items = buildTranscript(
+      [note("n1", "hurry up" + SUFFIX), note("n2", "and quieter" + SUFFIX)],
+      [],
+      [],
+      localMs(2026, 12, 20, 11, 0),
+    );
+    expect(items.map((item) => item.kind)).toEqual(["plain", "plain"]);
+    expect(plainAt(items, 0).text).toBe("hurry up");
+    expect(plainAt(items, 0).timeLabel).toBe("today 14:32");
+    expect(plainAt(items, 1).timeLabel).toBeNull(); // same stamp minute: gap 0
+  });
+});

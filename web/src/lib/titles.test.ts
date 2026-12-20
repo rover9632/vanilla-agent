@@ -105,6 +105,20 @@ describe("firstUserText", () => {
     expect(firstUserText(messages)).toBe("real question");
   });
 
+  it("drops the wall-clock line a stored user row ends with", () => {
+    // The service appends `[Current time: …]` to every user row; a title is the
+    // user's sentence, so a short first message must not become
+    // "hi [Current time: …]" in the sidebar.
+    const messages = [
+      makeMessage(
+        "user",
+        "hi\n[Current time: 2026-12-20 14:32 (UTC+08:00) Sunday]",
+        1,
+      ),
+    ];
+    expect(firstUserText(messages)).toBe("hi");
+  });
+
   it("returns null with no usable user text", () => {
     expect(firstUserText([])).toBeNull();
     expect(firstUserText([makeMessage("assistant", "only me", 1)])).toBeNull();

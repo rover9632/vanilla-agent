@@ -25,6 +25,7 @@
  */
 
 import { listMessages } from "@/lib/api";
+import { stripTimeSuffix } from "@/lib/time";
 import type {
   MessagePage,
   MessageView,
@@ -55,7 +56,10 @@ export function firstUserText(messages: MessageView[]): string | null {
           : "",
       )
       .join("");
-    const trimmed = text.trim();
+    // A title is the user's sentence, not the wall-clock line the assembly
+    // appends to every user row — strip it here too, or a short first message
+    // becomes "hi [Current time: …]" in the sidebar.
+    const trimmed = stripTimeSuffix(text).text.trim();
     if (trimmed !== "") return trimmed;
   }
   return null;

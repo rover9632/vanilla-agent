@@ -513,7 +513,6 @@ def builder(index: SkillIndex, *, enabled: bool = True) -> ContextBuilder:
         snapshot,
         tools=tools,
         skills=skill_briefs(snapshot),
-        clock=FakeClock(),
     )
 
 

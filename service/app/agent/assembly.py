@@ -154,6 +154,7 @@ from app.agent.context import (
     ImageDecision,
     SkillBrief,
     ThreadParams,
+    format_time_suffix,
     render_history,
 )
 from app.agent.loop import (
@@ -857,7 +858,6 @@ def build_context(
     skills: Sequence[Any] = (),
     agents: Sequence[Any] = (),
     persona: str | None = None,
-    clock: clock_mod.Clock | None = None,
     mode_source: Callable[[PermissionMode], PermissionMode] | None = None,
 ) -> ContextBuilder:
     """Resolve thread-level intent against a snapshot, in one place for the whole
@@ -899,7 +899,6 @@ def build_context(
                 temperature=temperature,
                 permission_mode=permission_mode,
             ),
-            clock=clock,
             mode_source=mode_source,
         )
     except ContextError as exc:
@@ -1293,8 +1292,27 @@ class RunAssembler:
                 # `image`/`file` part per reference *in the caller's order*
                 # (§6's payload; the bytes stay where they are, the part is a
                 # record of the reference).
+                #
+                # The text carries the server's wall-clock suffix (one line,
+                # :func:`format_time_suffix`): the system prompt is time-free,
+                # so the model learns "now" from the message that asked. It is
+                # written once here, into the stored row — the live send, every
+                # later replay, and the client's displayed text (which strips
+                # it) all read the same bytes. The step-4 bound check ran on
+                # the raw content on purpose: MAX_CONTENT_CHARS bounds what a
+                # client can inject; the suffix is ours, ~45 fixed characters.
                 parts: list[PartInput] = [
-                    PartInput(type="text", payload={"text": content})
+                    PartInput(
+                        type="text",
+                        payload={
+                            "text": content
+                            + format_time_suffix(
+                                (self._clock or clock_mod.get_clock())
+                                .now()
+                                .astimezone()
+                            )
+                        },
+                    )
                 ]
                 for rec in attachment_rows:
                     parts.append(
@@ -1628,12 +1646,19 @@ class RunAssembler:
                         "max": MAX_QUEUED_STEERS,
                     },
                 )
+            # The same wall-clock suffix `submit` writes (one format, both user
+            # row shapes): a note reaches the model mid-run, where "now" matters
+            # most, and the frontend strips it from the display either way. The
+            # bound above is on the raw note — the suffix is ours.
+            note_text = content + format_time_suffix(
+                (self._clock or clock_mod.get_clock()).now().astimezone()
+            )
             message, created = await self._messages.append(
                 principal,
                 thread.id,
                 role="user",
                 parts=[
-                    PartInput(type="text", payload=steer_text_part_payload(content))
+                    PartInput(type="text", payload=steer_text_part_payload(note_text))
                 ],
                 run_id=active.id,
                 client_msg_id=client_msg_id,
@@ -2088,7 +2113,6 @@ class RunAssembler:
             # whose narrowed catalog does not, which is the ordinary case and leaves a note.
             agents=agent_briefs(snapshot),
             persona=persona,
-            clock=self._clock,
             mode_source=self._mode_source(snapshot, thread),
         )
 
@@ -2125,7 +2149,6 @@ class RunAssembler:
             tools=tools,
             skills=skill_briefs(snapshot),
             agents=agent_briefs(snapshot),
-            clock=self._clock,
             mode_source=self._mode_source(snapshot, thread),
         )
 

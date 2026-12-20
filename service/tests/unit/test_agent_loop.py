@@ -269,7 +269,6 @@ class Harness:
         self.context = ContextBuilder(
             self.snap,
             tools=[ModelTool("bash", "Run a command.", {"type": "object"})],
-            clock=self.clock,
         )
         self.db = db
         self.runs = RunRepo(db)

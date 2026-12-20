@@ -101,7 +101,6 @@ from app.agent.model import (
 )
 from app.config.schema import BUILTIN_TOOL_NAMES, NetworkMode, PermissionMode
 from app.config.snapshot import ConfigSnapshot
-from app.core import clock as clock_mod
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -1279,11 +1278,9 @@ class ContextBuilder:
         persona: str | None = None,
         thread: ThreadParams = ThreadParams(),
         environment: EnvironmentInfo | None = None,
-        clock: clock_mod.Clock | None = None,
         mode_source: Callable[[PermissionMode], PermissionMode] | None = None,
     ) -> None:
         self._snapshot = snapshot
-        self._clock = clock or clock_mod.get_clock()
         self._env = environment or EnvironmentInfo()
         self._mode_source = mode_source
         self.params = _resolve_params(snapshot, thread)
@@ -1293,12 +1290,11 @@ class ContextBuilder:
         self._persona = DEFAULT_PERSONA if persona is None else persona
         self._skills = tuple(skills)
         self._agents = tuple(agents)
-        # Rendered with the run's instant, not the turn's: re-assembling to follow a mode
-        # switch must change the ``permissions`` section and NOTHING else, or a diff of two
-        # requests from one run would show a clock tick alongside the switch and a test
-        # could not tell the two changes apart. (``build`` has always been the same object
-        # per turn; this keeps that true one level finer.)
-        self._assembled_at = self._clock.now()
+        # The prompt reads no clock: re-assembling to follow a mode switch changes the
+        # ``permissions`` section and NOTHING else, so a diff of two requests from one
+        # run is exactly the switch. (The wall clock reaches the model only through the
+        # time suffix on user messages, written once at submit — see
+        # :func:`format_time_suffix`.)
         self._assemblies: dict[PermissionMode, _Assembly] = {
             self.params.permission_mode: self._render(
                 self.params, list(self._tool_notes)
@@ -1322,7 +1318,6 @@ class ContextBuilder:
             agents=self._agents,
             snapshot=self._snapshot,
             notes=notes,
-            now=self._assembled_at,
         )
 
     def _live(self) -> tuple[PermissionMode, _Assembly]:
@@ -1618,7 +1613,6 @@ def _assemble(
     agents: Sequence[AgentBrief],
     snapshot: ConfigSnapshot,
     notes: list[str],
-    now: datetime,
 ) -> _Assembly:
     """Render the section list. Order is fixed and stable-first (module
     docstring); a blank block is omitted so the prompt has no empty headings."""
@@ -1628,7 +1622,7 @@ def _assemble(
     else:
         notes.append("persona_empty")
 
-    environment = _environment_text(env, now, snapshot)
+    environment = _environment_text(env, snapshot)
     sections.append(ContextSection("environment", environment))
     sections.append(
         ContextSection(
@@ -1664,17 +1658,14 @@ def _assemble(
     )
 
 
-def _environment_text(
-    env: EnvironmentInfo, now: datetime, snapshot: ConfigSnapshot
-) -> str:
-    offset = now.utcoffset()
-    zone = (
-        "UTC"
-        if offset is None or offset == timedelta(0)
-        else (now.tzname() or "local time")
-    )
+def _environment_text(env: EnvironmentInfo, snapshot: ConfigSnapshot) -> str:
+    # No clock line: the system prompt is time-free by contract — a prompt that
+    # named "now" could not be byte-stable across turns (and a mode-switch diff
+    # would show a clock tick next to the change), so time travels with each user
+    # message instead (:func:`format_time_suffix`, appended at write time by the
+    # assembly). What a run says about the date must be derivable from the
+    # conversation, which is where the user's own timestamps live.
     lines = [
-        f"Today is {now:%Y-%m-%d}, {now:%H:%M} {zone}.",
         f"Workspace: {env.workspace_root} — every path you use is inside it.",
         f"Platform: {env.os_name}" + (f" {env.os_arch}" if env.os_arch else ""),
     ]
@@ -1685,6 +1676,57 @@ def _environment_text(
     # packages in a no-network sandbox and chase phantom failures (D8).
     lines.append(f"Network ({mode.value}): {NETWORK_NOTES[mode]}")
     return "\n".join(lines)
+
+
+#: The weekday names, spelled once. Not ``%A``: the format is a wire contract
+#: the frontend parses back, and a locale-switched process must not be able to
+#: change bytes already promised to a thread's history.
+_WEEKDAY_NAMES: Final = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
+
+def format_time_suffix(now: datetime) -> str:
+    """The one line the assembly appends to every persisted user row (submit
+    body and steering note alike), so the model reads the wall clock — with its
+    weekday — on the message that asked, not in the time-free system prompt.
+
+    Wire-format contract, three readers, one spelling::
+
+        \\n[Current time: 2026-12-20 14:32 (UTC+08:00) Saturday]
+
+    * the provider sees it verbatim: it is stored in the row's text part, so
+      the live send and every later replay are byte-identical (the same reason
+      it is written once, at write time, and never re-derived at render);
+    * the web client **strips** it from the displayed text and renders the
+      instant as a timestamp above the bubble instead — the parse regex lives
+      in ``web/src/lib/time.ts`` and mirrors this shape exactly;
+    * minutes are the resolution (seconds would churn with no model to use
+      them), the offset is explicit so a UTC host and a +08 host say different
+      honest sentences, and the zero offset writes ``(UTC)``.
+
+    ``now`` must be timezone-aware — the caller passes the server's local wall
+    time (``clock.now().astimezone()``); naive times have no offset to state
+    and refusing beats guessing the host's zone a second time.
+    """
+    offset = now.utcoffset()
+    if offset is None:
+        raise ValueError("format_time_suffix requires a timezone-aware datetime")
+    if offset == timedelta(0):
+        zone = "UTC"
+    else:
+        total = int(offset.total_seconds())
+        sign = "+" if total >= 0 else "-"
+        total = abs(total)
+        zone = f"UTC{sign}{total // 3600:02d}:{total % 3600 // 60:02d}"
+    weekday = _WEEKDAY_NAMES[now.weekday()]
+    return f"\n[Current time: {now:%Y-%m-%d} {now:%H:%M} ({zone}) {weekday}]"
 
 
 def _tools_text(tools: Sequence[ModelTool]) -> str:

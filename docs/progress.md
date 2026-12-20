@@ -21,9 +21,18 @@
 
 - **2026-12-18 r3.104**：**T16.2 ✅ —— M16 收官**。真机构建成功（3.13GB 镜像，apt/yq/pip 三层全过，代理路径端到端验证）；`make test-docker` 全绿。见 §2 T16.2 行。
 
+- **2026-12-20 r3.105**：**计划外条目 —— 时间形态改址**（用户直接指令）。定案进 `plan.md` §6/§7：系统提示词彻底不读时钟（`_environment_text` 删 "Today is…" 行，`ContextBuilder` 的 `clock` 构造参数随之取消）；当前时间改由服务端在**每条持久化 user 行**（`submit` 正文与 `/steer` 便签）的 text 尾部附一行 `[Current time: YYYY-MM-DD HH:MM (UTC±HH:MM) Weekday]`（新导出 `app/agent/context.py::format_time_suffix`：服务器本地墙钟、分钟精度、固定英文星期名、零偏移写 `(UTC)`），写入即在行里 ⇒ 首次发送与所有重放逐字节相同，live==replay 守卫天然覆盖；长度校验仍针对用户原文。前端（`web/src/lib/time.ts` 镜像正则）把它从气泡文本剥掉、改为**气泡上方整栏居中**的时间戳：≤分钟精度、无星期、当天 `today HH:MM`、本年省年（月不省，`MM-DD HH:MM`），与上一条 user 行间隔 ≤5 分钟则不显示；无后缀的旧行回退 `created_at`（浏览器时钟）。侧栏标题派生同步剥离。落点见 §2 同名记录。
+
 - **当前状态（2026-12-18，M16 收官）**：**84 / 98 TODO 完成**。M16 两片全部落地（T16.1 扩容+合同、T16.2 真机验证 ✅）。下一项由用户圈定（按原序 **M12 T12.1**，hooks 执行面），开 M12 时按维护规则 3 把本文件 M16 各节移入 `progress-history.md`；T10.4b（`todo_write`）仍暂缓。跨里程碑欠账仍在册（自 M15 沿袭）：② 信任区界线；③ T12.5 的 `enabled_tool_names` 扩展与文案改口（还要并「已连 MCP 工具」）；④ T13.2 接住「加载次数/正文每轮付费」的账。手动验收项留用户：M15 的 fetch 全链（在册免卡 / 未列弹卡+session 记住 / denied 批不动）、M11 的真实 MCP server 核对。
 
 ## 2. 已完成 TODO 的实现与验证记录（M16）
+
+### r3.105 计划外：时间形态改址 —— prompt 去时钟、user 行带后缀、前端改显示
+
+- **任务要求**：系统提示词去掉当前时间；每条用户消息末尾附加含星期的当前时间；前端显示剥离该后缀并改为气泡上方居中时间戳（分钟精度、无星期、today/当月/本年递减省略、与上条用户消息 ≤5 分钟不显示）。
+- **实现**：后端 `context.py`（删时间行、`_assemble`/`_environment_text` 去 `now`、`ContextBuilder` 去 `clock`、新增 `format_time_suffix`）+ `assembly.py`（`submit`/`steer` 两处写行附后缀；校验次序不变、针对原文）+ `build_context` 的 `clock` 形参取消。前端 `time.ts`（`stripTimeSuffix`/`stampFromIso`/`formatChatTime`/`CHAT_TIME_GAP_MS`）+ `transcript.ts`（`PlainItem.stamp/timeLabel`、列表尾 `stampUserTimes` 一遍、`buildTranscript` 注入 `now`）+ `titles.ts` 剥离 + `MessageRow.tsx` 居中时间行。测试镜像正则住 `tests/unit/http_app.py`（`strip_time_suffix`，`anywhere=` 供清点数段前的行中位置）。
+- **验证**：service `uv run pytest` 全量绿（新用例：`test_prompt_carries_no_wall_clock`、`test_time_suffix_spells_the_wire_format_exactly`、`test_user_rows_land_with_exactly_one_wall_clock_suffix`；受影响断言 ~18 处改走剥离 helper）；web `vitest` 346 例绿（新增 strip/format/间隔/回退/steer/标题/markup 用例）、`tsc --noEmit`/`eslint`/`prettier --check` 绿。文档同步：plan §6 message 行时间契约、§7 两端点行、architecture §6.4 三处。
+
 
 ### M16 T16.2：真机验证 —— 构建绿、全套 docker 门禁绿
 

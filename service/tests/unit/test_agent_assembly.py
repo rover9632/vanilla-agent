@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from http_app import TIME_SUFFIX_RE, strip_time_suffix
 
 from app.agent import assembly as assembly_mod
 from app.agent.assembly import (
@@ -48,6 +49,7 @@ from app.agent.assembly import (
     ToolRegistries,
     _resumable_calls,
 )
+from app.agent.context import format_time_suffix
 from app.agent.model import (
     ModelMessage,
     ModelRole,
@@ -430,8 +432,11 @@ class Harness:
         return await self.messages.list(U1, self.thread_id)
 
     async def user_texts(self) -> list[str]:
+        # Stored user rows carry the wall-clock suffix (`format_time_suffix`);
+        # these assertions are about the user's words, so strip it exactly like
+        # the web client does. The format itself is pinned in its own tests.
         return [
-            str(row.parts[0].payload.get("text", ""))
+            strip_time_suffix(str(row.parts[0].payload.get("text", "")))
             for row in await self.rows()
             if row.role == "user"
         ]
@@ -682,7 +687,7 @@ async def test_a_submit_writes_the_run_row_the_message_and_the_stream(
     rows = await h.rows()
     assert [row.role for row in rows] == ["user", "assistant"]
     assert rows[0].run_id == submitted.run_id
-    assert rows[0].parts[0].payload["text"] == "first question"
+    assert strip_time_suffix(str(rows[0].parts[0].payload["text"])) == "first question"
     assert rows[1].run_id == submitted.run_id
 
     ui = await h.stored()
@@ -704,12 +709,47 @@ async def test_a_submit_writes_the_run_row_the_message_and_the_stream(
     assert len(everything) > len(ui), "run.status is internal (§4's INTERNAL_EVENTS)"
 
 
+async def test_user_rows_land_with_exactly_one_wall_clock_suffix(
+    db: SqliteDatabase,
+) -> None:
+    """The system prompt carries no clock, so every persisted user row — submit body
+    and steering note alike — ends with :func:`format_time_suffix`'s one line. The
+    format is a wire contract (the web client strips it for display and renders the
+    instant as a bubble timestamp), so both ends pin it: the exact suffix computed from
+    the harness clock, and the regex mirror ``strip_time_suffix`` shares with the
+    frontend. And one write means one suffix: replay returns the stored row, it does
+    not re-derive the clock or stack a second line."""
+    h = Harness(db, scripts=stuck_script())
+    await h.make_thread()
+    submitted = await h.submit("what time is it", client_msg_id="cid")
+    stored = str((await h.rows())[0].parts[0].payload["text"])
+    suffix = format_time_suffix(h.clock.now().astimezone())
+    assert stored == "what time is it" + suffix
+    assert TIME_SUFFIX_RE.search(stored) is not None
+    assert TIME_SUFFIX_RE.search("what time is it") is None
+
+    again = await h.submit("what time is it", client_msg_id="cid")
+    assert again.replayed
+    assert str((await h.rows())[0].parts[0].payload["text"]) == stored
+
+    steered = await h.assembler.steer(U1, h.thread_id, content="keep it brief")
+    assert steered is not None
+    note_row = (await h.rows())[-1]
+    assert note_row.role == "user"
+    assert str(
+        note_row.parts[0].payload["text"]
+    ) == "keep it brief" + format_time_suffix(h.clock.now().astimezone())
+    await h.stop(submitted)
+
+
 async def test_the_model_sees_the_stored_history_plus_the_new_message(
     db: SqliteDatabase,
 ) -> None:
     """⑤ then ⑦: the loop never re-reads history mid-run (invariant #1), so whatever
     is handed over is what gets asked. The earlier rows come from the log in ``seq``
-    order and the submitted text is appended verbatim — not stripped, not truncated."""
+    order and the submitted text is appended verbatim — not stripped, not truncated
+    (the wall-clock suffix rides with it; the *user's words* survive byte-for-byte,
+    trailing spaces included)."""
     h = Harness(db)
     await h.make_thread()
     await h.messages.append(
@@ -730,7 +770,8 @@ async def test_the_model_sees_the_stored_history_plus_the_new_message(
     messages = h.built[0].requests[0].messages
     assert messages[0].role == "system", "§4: the system prompt leads"
     texts = [message.content for message in messages[1:]]
-    assert texts == ["an earlier answer", "an earlier question", "and then?  "]
+    assert strip_time_suffix(texts[-1]) == "and then?  "
+    assert texts[:2] == ["an earlier answer", "an earlier question"]
     assert messages[-1].role == "user"
 
 
@@ -1029,8 +1070,10 @@ async def test_attachments_are_consumed_parts_written_and_the_model_is_told(
     # snapshot gates no model for images, so the PNG's fate is named) — and
     # it renders from the row through the history renderer, byte-pinned.
     assert asked[-1].image_parts == ()
+    # the row's text part is "look at these" + the wall-clock line; the 清点段
+    # renders after it, so the byte-pin spells the suffix in place.
     assert asked[-1].content == (
-        "look at these\n"
+        "look at these" + format_time_suffix(h.clock.now().astimezone()) + "\n"
         "<attachments count=2>\n"
         '- name="pic.png" media="image/png" bytes=7'
         ' path="attachments/x/aid-png/pic.png" status=skipped_model_not_vision\n'
@@ -1188,7 +1231,7 @@ async def test_gated_images_reach_the_model_and_history_stays_text(
     assert not users[0].image_parts  # the image-bearing row, re-rendered: text only
     assert '<file path="attachments/' in users[0].content
     assert "<attachments count=" not in users[0].content  # no manifest on history
-    assert users[1].content == "and?"
+    assert strip_time_suffix(users[1].content) == "and?"
 
 
 async def test_a_non_vision_model_gets_the_manifest_only(
@@ -1420,9 +1463,9 @@ async def test_history_is_paged_and_an_overlong_thread_is_refused_not_truncated(
         for message in h.built[0].requests[0].messages
         if message.role == "user"
     ]
-    assert asked == [f"q{index}" for index in range(6)], (
-        "paged reads keep order and count"
-    )
+    assert [strip_time_suffix(text) for text in asked] == [
+        f"q{index}" for index in range(6)
+    ], "paged reads keep order and count"
 
     monkeypatch.setattr(assembly_mod, "MAX_HISTORY_PAGES", 1)
     with pytest.raises(InvalidRequestError) as raised:

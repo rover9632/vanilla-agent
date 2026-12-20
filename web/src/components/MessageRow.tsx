@@ -158,26 +158,41 @@ function PlainRow({
   // words, and nothing about its position claims otherwise.
   if (item.role === "user") {
     return (
-      // `justify-end` keeps the row right-aligned (the only "this is yours" cue the row
-      // carries); the note line hangs under the bubble rather than beside it, so a wide note
-      // cannot push the sentence off the edge.
-      <div className="flex justify-end">
-        <div className="flex max-w-[66%] flex-col items-end gap-1">
-          <AttachmentChips attachments={item.attachments} threadId={threadId} />
-          <article className="rounded-lg bg-stone-200/70 px-4 py-2.5">
-            <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-              {item.text}
-              {item.streaming ? (
-                <span className="ml-0.5 animate-pulse">▍</span>
-              ) : null}
-            </p>
-          </article>
-          {/* A steering note says what happened to it (T8.6): the row alone cannot tell a
-              reader whether the agent read the interruption or finished before it got there.
-              An ordinary user row has no note, so nothing extra is drawn. */}
-          {item.note !== null ? (
-            <p className="pr-1 text-[11px] text-stone-500">{item.note}</p>
-          ) : null}
+      <div className="flex flex-col gap-1">
+        {/* The instant travels on the row (the service's wall-clock suffix, stripped
+            from the bubble text by `transcript.ts`) and is shown *above* it, centered
+            against the full message column — the bubble stays the user's words, right
+            aligned as always. `null` means no stamp, or a previous user row within the
+            shared-timestamp gap: one line for a burst of messages. */}
+        {item.timeLabel !== null ? (
+          <p className="text-center text-[11px] text-stone-400">
+            {item.timeLabel}
+          </p>
+        ) : null}
+        {/* `justify-end` keeps the row right-aligned (the only "this is yours" cue the row
+            carries); the note line hangs under the bubble rather than beside it, so a wide
+            note cannot push the sentence off the edge. */}
+        <div className="flex justify-end">
+          <div className="flex max-w-[66%] flex-col items-end gap-1">
+            <AttachmentChips
+              attachments={item.attachments}
+              threadId={threadId}
+            />
+            <article className="rounded-lg bg-stone-200/70 px-4 py-2.5">
+              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
+                {item.text}
+                {item.streaming ? (
+                  <span className="ml-0.5 animate-pulse">▍</span>
+                ) : null}
+              </p>
+            </article>
+            {/* A steering note says what happened to it (T8.6): the row alone cannot tell a
+                reader whether the agent read the interruption or finished before it got there.
+                An ordinary user row has no note, so nothing extra is drawn. */}
+            {item.note !== null ? (
+              <p className="pr-1 text-[11px] text-stone-500">{item.note}</p>
+            ) : null}
+          </div>
         </div>
       </div>
     );

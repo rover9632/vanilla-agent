@@ -33,7 +33,14 @@ from uuid import UUID
 import pytest
 import yaml
 from fastapi import FastAPI
-from http_app import API, REPO_ROOT, Session, new_thread, wait_status
+from http_app import (
+    API,
+    REPO_ROOT,
+    Session,
+    new_thread,
+    strip_time_suffix,
+    wait_status,
+)
 
 from app.api.attachments import _safe_basename
 from app.core.env import EnvSettings
@@ -399,7 +406,9 @@ async def test_a_message_consumes_its_references_and_records_parts(
     assert len(user_rows) == 1
     parts = user_rows[0]["parts"]
     assert [p["type"] for p in parts] == ["text", "file", "image"]
-    assert parts[0]["payload"]["text"] == "compare these"
+    # the text part is the user's words plus the assembly's trailing clock line;
+    # the attachment parts below it are untouched.
+    assert strip_time_suffix(parts[0]["payload"]["text"]) == "compare these"
     assert parts[1]["payload"]["attachment_id"] == note["attachment_id"]
     assert parts[1]["payload"]["name"] == "note.txt"
     assert parts[1]["payload"]["workdir_path"].endswith("note.txt")

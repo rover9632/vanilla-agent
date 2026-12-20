@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from app.agent.context import (
     estimate_messages_tokens,
     estimate_tokens,
     estimate_tool_tokens,
+    format_time_suffix,
     mcp_server_of,
     render_history,
     wrap_untrusted,
@@ -83,7 +85,7 @@ from app.config.schema import (
     ToolConfig,
 )
 from app.config.snapshot import ConfigSnapshot
-from app.core.clock import DEFAULT_FAKE_START, FakeClock
+from app.core.clock import DEFAULT_FAKE_START
 from app.db.messages import Message, MessagePart
 
 MARKER = "PROMPT-CONTENT-MARKER"
@@ -217,8 +219,8 @@ def part(kind: str, **payload: Any) -> FakePart:
 
 
 def builder(**kwargs: Any) -> ContextBuilder:
-    """A builder with a frozen clock, so the date line is deterministic."""
-    kwargs.setdefault("clock", FakeClock())
+    """A builder over the default snapshot; the prompt reads no clock (the wall
+    time travels on user messages instead, at write time)."""
     kwargs.setdefault("snapshot", make_snapshot())
     kwargs.setdefault("tools", list(BUILTIN_TOOLS))
     return ContextBuilder(**kwargs)
@@ -569,7 +571,7 @@ def test_a_switched_mode_renders_the_new_prompt_and_records_both_facts() -> None
 
 def test_only_the_permissions_section_moves() -> None:
     """A mode switch re-renders, and re-rendering must not disturb anything else: the
-    environment line keeps the run's instant (not the turn's), and the section set is
+    prompt reads no clock at all (time travels on the user rows), so the section set is
     untouched. Otherwise "the prompt changed" would be a diff nobody can read."""
     birth = sections(builder(thread=ThreadParams(permission_mode="plan")).build())
     live = builder(
@@ -778,15 +780,43 @@ def test_environment_arch_and_os_are_caller_supplied() -> None:
     assert plain.endswith("Platform: linux") or "Platform: linux\n" in plain
 
 
-def test_date_line_uses_the_injected_clock() -> None:
-    frozen = builder(clock=FakeClock()).build()
-    later = builder(clock=FakeClock(DEFAULT_FAKE_START)).build()
-    assert "Today is 2026-01-01, 00:00 UTC." in sections(frozen)["environment"]
-    assert sections(frozen)["environment"] == sections(later)["environment"]
-    advanced = FakeClock()
-    advanced.advance(86_400)
-    moved = builder(clock=advanced).build()
-    assert "Today is 2026-01-02" in sections(moved)["environment"]
+def test_prompt_carries_no_wall_clock() -> None:
+    """The system prompt is time-free: no date line anywhere in it, and two builds
+    render byte-identically however the wall clock moved between them. The current
+    time reaches the model only through the suffix written onto user rows at submit
+    (``format_time_suffix``, pinned in the assembly tests) — a prompt that named
+    "now" could not keep the per-run byte-stability every diff test here assumes."""
+    prompt = builder().build().system_prompt
+    assert "Today is" not in prompt
+    assert "Current time" not in prompt
+    first = builder().build().system_prompt
+    second = builder().build().system_prompt
+    assert first == second
+
+
+def test_time_suffix_spells_the_wire_format_exactly() -> None:
+    """The one line the assembly appends to user rows, byte-pinned: minute
+    resolution (seconds drop), an explicit offset (zero writes ``(UTC)``, negative
+    keeps its sign), the weekday as a fixed English name, and a leading newline —
+    the frontend regex in ``web/src/lib/time.ts`` mirrors this shape to strip it
+    from the displayed text, so a reword here is a wire break."""
+    plus8 = datetime(2026, 12, 20, 14, 32, 59, tzinfo=timezone(timedelta(hours=8)))
+    assert format_time_suffix(plus8) == (
+        "\n[Current time: 2026-12-20 14:32 (UTC+08:00) Sunday]"
+    )
+    assert format_time_suffix(datetime(2026, 1, 1, 0, 0, tzinfo=UTC)) == (
+        "\n[Current time: 2026-01-01 00:00 (UTC) Thursday]"
+    )
+    minus5 = datetime(2026, 7, 4, 23, 5, tzinfo=timezone(timedelta(hours=-5)))
+    assert format_time_suffix(minus5) == (
+        "\n[Current time: 2026-07-04 23:05 (UTC-05:00) Saturday]"
+    )
+    half_hour = datetime(2026, 3, 9, 12, 0, tzinfo=timezone(timedelta(minutes=-150)))
+    assert format_time_suffix(half_hour) == (
+        "\n[Current time: 2026-03-09 12:00 (UTC-02:30) Monday]"
+    )
+    with pytest.raises(ValueError):
+        format_time_suffix(datetime(2026, 1, 1, 0, 0))  # naive: no offset to state
 
 
 def test_untrusted_rules_reference_the_same_tag_the_renderer_emits() -> None:

@@ -487,3 +487,46 @@ describe("attachment chips and thumbnails (T14.8)", () => {
     expect(html).toContain("data.csv · 512 B");
   });
 });
+
+// —— the centered timestamp above a user bubble ————————————————
+
+describe("user row timestamp line", () => {
+  const SUFFIX = "\n[Current time: 2026-12-20 14:32 (UTC+08:00) Sunday]";
+  const NOW = Date.UTC(2026, 11, 20, 12, 0);
+
+  function userRowHtml(text: string): string {
+    const items = buildTranscript([makeTextMessage("user", text)], [], [], NOW);
+    return render(items[0]);
+  }
+
+  it("shows the time centered above the bubble and never inside it", () => {
+    const html = userRowHtml("what time is it" + SUFFIX);
+    expect(html).toContain("today 14:32");
+    expect(html).not.toContain("Current time");
+    expect(html).not.toContain("Sunday");
+    const timeAt = html.indexOf("today 14:32");
+    const bubbleAt = html.indexOf("what time is it");
+    expect(timeAt).toBeGreaterThan(-1);
+    expect(timeAt).toBeLessThan(bubbleAt);
+    // Centered against the whole message column: the time element sits in the
+    // opening wrapper (a flex-col), before any `justify-end` bubble row — so
+    // `text-center` appears in the markup leading up to it.
+    const head = html.slice(0, timeAt);
+    expect(head).toContain("text-center");
+    expect(head).not.toContain("justify-end");
+  });
+
+  it("draws no time line when the transcript suppressed it", () => {
+    // A pre-suffix row whose created_at is unparseable is the honest "no stamp"
+    // case: the bubble renders exactly as before, with no orphan line.
+    const items = buildTranscript(
+      [makeTextMessage("user", "plain words", { createdAt: "not a date" })],
+      [],
+      [],
+      NOW,
+    );
+    const html = render(items[0]);
+    expect(html).not.toContain("text-center");
+    expect(html).toContain("justify-end");
+  });
+});

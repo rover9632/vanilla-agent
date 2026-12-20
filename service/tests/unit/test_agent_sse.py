@@ -168,7 +168,6 @@ class Harness:
         self.context = ContextBuilder(
             self.snap,
             tools=[ModelTool("bash", "Run a command.", {"type": "object"})],
-            clock=self.clock,
         )
         self.model = ScriptedModelClient(scripts)
         self.events = EventLogRepo(database)
@@ -683,7 +682,6 @@ async def test_a_supervisor_written_terminal_event_reaches_a_live_subscriber(
     h.context = ContextBuilder(
         h.snap,
         tools=[ModelTool("bash", "Run a command.", {"type": "object"})],
-        clock=h.clock,
     )
     await h.make_run(model="m")  # the row claims "m", the snapshot resolves "other"
     live = Reader(h.hub, U1, h.thread_id, run_id=h.run_id, heartbeat_s=0.05)

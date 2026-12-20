@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from contextlib import suppress
 from typing import Any
 
@@ -31,6 +32,30 @@ from app.core.env import REPO_ROOT, EnvSettings
 from app.main import create_app
 
 PW = "a-long-enough-signup-passphrase"
+
+
+#: Mirrors :func:`app.agent.context.format_time_suffix` — the wall-clock line the
+#: assembly writes onto every user row. Tests that assert on the *user's* words
+#: strip it (that is exactly what the web client does; a test comparing stored
+#: text to what the user typed should read like the user, not like the clock);
+#: ``test_agent_assembly`` pins the format itself against the real function.
+TIME_SUFFIX_RE = re.compile(
+    r"\n\[Current time: \d{4}-\d{2}-\d{2} \d{2}:\d{2} "
+    r"\(UTC(?:[+-]\d{2}:\d{2})?\) [A-Za-z]+\]$"
+)
+
+#: Same line, not anchored: the T14.7 清点段 renders *after* the row's text, so
+#: in an image-bearing opening turn the clock line sits mid-message.
+_TIME_SUFFIX_INLINE_RE = re.compile(TIME_SUFFIX_RE.pattern[:-1])
+
+
+def strip_time_suffix(text: str, *, anywhere: bool = False) -> str:
+    """The stored text minus its time line. `anywhere=True` removes the line at
+    any position (mid-message, before the attachment manifest) rather than only
+    as the trailing line the frontend strips."""
+    if anywhere:
+        return _TIME_SUFFIX_INLINE_RE.sub("", text, count=1)
+    return TIME_SUFFIX_RE.sub("", text)
 
 
 def _shipped_default_model() -> str:

@@ -36,6 +36,7 @@ from http_app import (
     Session,
     envelope,
     new_thread,
+    strip_time_suffix,
     wait_status,
 )
 
@@ -254,13 +255,19 @@ async def test_post_message_is_202_and_the_run_actually_runs(
     history = await user.get(f"/threads/{thread_id}/messages")
     roles = [row["role"] for row in history.json()["messages"]]
     assert roles == ["user", "assistant"]
-    assert history.json()["messages"][0]["parts"][0]["payload"]["text"] == "hello there"
+    # the user's words survive verbatim in the stored row; the assembly appends the
+    # wall-clock line behind them (`test_agent_assembly` pins the format).
+    assert (
+        strip_time_suffix(history.json()["messages"][0]["parts"][0]["payload"]["text"])
+        == "hello there"
+    )
+    assert "hello there" in history.json()["messages"][0]["parts"][0]["payload"]["text"]
 
     # The provider was asked with the run's own context: system prompt first, the
     # message the user typed last (§4's shape), and one generation's client reused.
     request = provider.current.seen[-1]
     assert request.messages[0].role == "system"
-    assert request.messages[-1].content == "hello there"
+    assert strip_time_suffix(request.messages[-1].content) == "hello there"
     assert len(provider.built) == 1
 
 

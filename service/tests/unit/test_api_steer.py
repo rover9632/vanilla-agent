@@ -37,6 +37,7 @@ from http_app import (
     new_thread,
     open_client,
     sign_in,
+    strip_time_suffix,
     wait_status,
 )
 from test_api_hitl_e2e import _login, park, resolve
@@ -70,9 +71,14 @@ async def steer(
 
 
 def user_texts(provider: Scripts, *, index: int = -1) -> list[str]:
-    """What the model was sent as user-role text, for one request."""
+    """What the model was sent as user-role text, for one request — minus the
+    wall-clock suffix every stored user row carries (``strip_time_suffix`` is the
+    same shape the web client strips; the suffix itself is pinned in
+    ``test_agent_assembly``)."""
     request = provider.client.requests[index]
-    return [m.content for m in request.messages if m.role.value == "user"]
+    return [
+        strip_time_suffix(m.content) for m in request.messages if m.role.value == "user"
+    ]
 
 
 def every_text(provider: Scripts) -> str:
@@ -149,7 +155,7 @@ async def test_a_note_queued_while_an_approval_is_open_is_read_after_the_answer(
     last = provider.client.requests[-1]
     roles = [m.role.value for m in last.messages if m.role.value != "system"]
     assert roles[-3:] == ["assistant", "tool", "user"], roles
-    assert last.messages[-1].content == "skip the tests this time"
+    assert strip_time_suffix(last.messages[-1].content) == "skip the tests this time"
 
 
 async def test_one_run_can_be_steered_twice_and_keeps_the_order(
@@ -195,7 +201,10 @@ async def test_a_note_is_a_row_of_the_run_it_steered(
     row = next(r for r in rows if r["id"] == message_id)
     assert row["role"] == "user"
     assert row["run_id"] == parked_run.run_id
-    assert row["parts"][0]["payload"] == {"text": "hurry up", "kind": "steer"}
+    # the user's bytes, the clock line the assembly appends to every user row, and
+    # the marker that labels it a note — one payload, three pinned facts.
+    assert strip_time_suffix(row["parts"][0]["payload"]["text"]) == "hurry up"
+    assert row["parts"][0]["payload"]["kind"] == "steer"
     assert row["seq"] > rows[0]["seq"], "it sits where it was written, not at the end"
 
     detail = await user.get(f"/threads/{parked_run.thread_id}")
@@ -216,13 +225,22 @@ async def test_the_injection_is_a_durable_event_with_the_turn(
     await resolve(user, parked_run.interrupt_id)
     await wait_status(user, parked_run.run_id, "completed")
 
+    # the adopted row's whole text — clock line included, like the content the
+    # model actually received.
+    page = await user.get(f"/threads/{parked_run.thread_id}/messages", limit=200)
+    note_text = next(
+        r["parts"][0]["payload"]["text"]
+        for r in page.json()["messages"]
+        if r["id"] == message_id
+    )
+
     events = await user.get(f"/runs/{parked_run.run_id}/events", limit=400)
     frames = [e for e in events.json()["events"] if e["type"] == "message.steered"]
     assert len(frames) == 1, frames
     assert frames[0]["payload"] == {
         "turn": 2,
         "message_ids": [message_id],
-        "chars": len("use v2"),
+        "chars": len(note_text),
     }
     # The envelope itself carries no `visibility` (§4: a frame that reached a client has
     # already passed that gate), and it is run-scoped like every other frame.
@@ -407,7 +425,8 @@ async def test_a_note_is_stored_as_typed_not_trimmed(
 
     page = await user.get(f"/threads/{parked_run.thread_id}/messages", limit=200)
     row = next(r for r in page.json()["messages"] if r["id"] == message_id)
-    assert row["parts"][0]["payload"]["text"] == typed
+    # verbatim means the user's bytes survive; the trailing clock line is ours.
+    assert strip_time_suffix(row["parts"][0]["payload"]["text"]) == typed
 
     await resolve(user, parked_run.interrupt_id)
     await wait_status(user, parked_run.run_id, "completed")
@@ -584,20 +603,27 @@ async def test_a_note_written_before_a_crash_is_reported_by_the_resumed_run(
         await wait_status(user_b, run_id, "completed")
 
         texts = [
-            m.content
+            strip_time_suffix(m.content)
             for request in provider.client.requests
             for m in request.messages
-            if m.content == "keep it brief"
+            if strip_time_suffix(m.content) == "keep it brief"
         ]
         assert texts == ["keep it brief"], "the note reached the model exactly once"
+
+        # And the row order proves why the regrouping rule matters here: the note's seq is
+        # between the assistant row that opened the parked call and the tool row that answers it.
+        page = await user_b.get(f"/threads/{thread_id}/messages", limit=200)
+        note_text = next(
+            row["parts"][0]["payload"]["text"]
+            for row in page.json()["messages"]
+            if row["id"] == message_id
+        )
 
         events = await user_b.get(f"/runs/{run_id}/events", limit=400)
         frames = [e for e in events.json()["events"] if e["type"] == "message.steered"]
         assert [f["payload"]["message_ids"] for f in frames] == [[message_id]], frames
-        assert frames[0]["payload"]["chars"] == len("keep it brief")
-        # And the row order proves why the regrouping rule matters here: the note's seq is
-        # between the assistant row that opened the parked call and the tool row that answers it.
-        page = await user_b.get(f"/threads/{thread_id}/messages", limit=200)
+        # chars is the whole adopted content — the stored text, clock line included.
+        assert frames[0]["payload"]["chars"] == len(note_text)
         roles = [
             (row["seq"], row["role"], row["parts"][0]["payload"].get("kind"))
             for row in page.json()["messages"]
