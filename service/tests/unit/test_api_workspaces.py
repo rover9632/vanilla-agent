@@ -1,4 +1,4 @@
-"""M17/T17.3: ``GET /workspaces/current`` over the real stack.
+"""M17/T17.3–T17.4: ``GET /workspaces/current`` + ``…/files`` over the real stack.
 
 Booted the way ``http_app`` boots everything (real middleware, real
 principal resolution), with the seam *injected* — the standard hermetic
@@ -14,15 +14,22 @@ What the §7 line promises and these cases pin:
   own words stay in the service log (§7's sanitization rule);
 * every read is a pure read: no workspace directory appears;
 * config facts ride the live snapshot and are present with the right
-  types — values belong to ops, so none are pinned here (§10's rule).
+  types — values belong to ops, so none are pinned here (§10's rule);
+* (T17.4) listing pages a directory by keyset, dotfiles are visible,
+  symlink targets are not, and escape/missing/bad-spelling all answer
+  the *same* 404 — while no host path ever rides the body (the leak
+  probe is ``tmp_path`` itself, since the whole tree lives under it).
 """
 
 from __future__ import annotations
 
+import base64
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from fastapi import FastAPI
 from http_app import (
     API,
@@ -162,3 +169,231 @@ class TestSeamStates:
             assert body["container_ref"] is None
             # §7's sanitization line: docker's words never ride the response.
             assert "secret" not in response.text
+
+
+def seed(
+    env: Any,
+    user_id: str,
+    *,
+    files: dict[str, bytes] | None = None,
+    dirs: tuple[str, ...] = (),
+    links: dict[str, str] | None = None,
+) -> WorkspacePaths:
+    """Materialize a workspace the way tools would (atomic writes) plus
+    the shapes only hand-seeding can make (empty dirs, symlinks)."""
+    ws = WorkspacePaths.for_user(env.data_dir, user_id)  # ensure=True
+    for d in dirs:
+        (ws.root / d).mkdir(parents=True, exist_ok=True)
+    for name, data in (files or {}).items():
+        ws.atomic_write_bytes(name, data)
+    for name, target in (links or {}).items():
+        os.symlink(target, ws.root / name)
+    return ws
+
+
+def _names(page: dict[str, Any]) -> list[str]:
+    return [e["name"] for e in page["entries"]]
+
+
+async def get_files(user: Session, **params: Any) -> httpx.Response:
+    """``Session.get`` reserves the name ``path`` for the URL itself, but
+    this route's query parameter is literally ``path`` — raw client."""
+    return await user.client.get(f"{API}/workspaces/current/files", params=params)
+
+
+class TestListFiles:
+    async def test_never_provisioned_root_is_an_empty_page(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "empty@example.test")
+            response = await get_files(user)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body == {"path": ".", "entries": [], "next_cursor": None}
+            assert not (env.data_dir / "workspaces").exists()
+            await user.client.aclose()
+
+    async def test_ordering_kinds_sizes_and_no_leaks(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "ord@example.test")
+            user_id = await _user_id(user)
+            outside = env.data_dir.parent / "outside-target.bin"
+            outside.write_bytes(b"not-yours")
+            seed(
+                env,
+                user_id,
+                files={"alpha.txt": b"hello", "Notes.md": b"# n", ".hidden": b"h"},
+                dirs=("Zeta", "attachments"),
+                links={"link_out": str(outside)},
+            )
+            response = await get_files(user)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["path"] == "."
+            # dirs (case-insensitive: attachments < Zeta) → symlinks →
+            # files (".hidden" < alpha.txt < Notes.md).
+            assert _names(body) == [
+                "attachments",
+                "Zeta",
+                "link_out",
+                ".hidden",
+                "alpha.txt",
+                "Notes.md",
+            ]
+            by_name = {e["name"]: e for e in body["entries"]}
+            assert by_name["attachments"]["kind"] == "dir"
+            assert by_name["attachments"]["size"] is None  # dirs: no size claim
+            assert by_name["alpha.txt"]["size"] == 5
+            assert by_name["alpha.txt"]["path"] == "alpha.txt"
+            # lstat, not target: the link's own byte count is the target
+            # string's length, and the target itself never appears.
+            link = by_name["link_out"]
+            assert link["kind"] == "symlink"
+            assert link["size"] == len(str(outside))
+            assert str(outside) not in response.text
+            assert str(env.data_dir) not in response.text  # §8.6 leak probe
+            # mtime is ISO-8601 UTC on every stat-able entry.
+            assert body["entries"][0]["mtime"].endswith("+00:00")
+            await user.client.aclose()
+
+    async def test_child_paths_are_the_canonical_spelling(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "kid@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"notes/todo.md": b"- x"})
+            # The caller's sloppy spelling normalizes in the echo AND the
+            # child paths, so the UI's map keys cannot fork.
+            response = await get_files(user, path="./notes/")
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["path"] == "notes"
+            assert body["entries"][0]["path"] == "notes/todo.md"
+            await user.client.aclose()
+
+    async def test_keyset_walk_pages_exactly_once(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "walk@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={f"f{i}.txt": b"x" for i in range(1, 6)})
+            # Case-fold twins: total order must not skip or repeat them
+            # across a 1-entry page boundary.
+            seed(env, user_id, files={"AB.md": b"a", "Ab.md": b"b"})
+            walked: list[str] = []
+            cursor: str | None = None
+            for _ in range(20):  # loop guard: a bad cursor contract loops forever
+                params: dict[str, Any] = {"path": ".", "limit": 2}
+                if cursor:
+                    params["cursor"] = cursor
+                page = (await get_files(user, **params)).json()
+                walked.extend(_names(page))
+                cursor = page["next_cursor"]
+                if cursor is None:
+                    break
+            else:
+                raise AssertionError("walk never ended")
+            assert walked == [
+                "AB.md",
+                "Ab.md",
+                "f1.txt",
+                "f2.txt",
+                "f3.txt",
+                "f4.txt",
+                "f5.txt",
+            ]
+            assert len(set(walked)) == len(walked) == 7
+            await user.client.aclose()
+
+    async def test_exact_boundary_walk_ends_on_one_empty_page(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "edge@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={f"a{i}": b"x" for i in range(5)})
+            first = (await get_files(user, limit=5)).json()
+            assert len(first["entries"]) == 5
+            assert first["next_cursor"] is not None  # full page always cursors
+            second = (
+                await get_files(user, limit=5, cursor=first["next_cursor"])
+            ).json()
+            assert second["entries"] == [] and second["next_cursor"] is None
+            await user.client.aclose()
+
+    async def test_limit_bounds_refuse_not_clamp(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "cap@example.test")
+            for bad in (0, 300):
+                response = await get_files(user, limit=bad)
+                assert response.status_code == 422, response.text
+                assert response.json()["error"]["code"] == "validation_failed"
+            await user.client.aclose()
+
+    async def test_bad_cursor_is_a_named_400(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "cur@example.test")
+            wrong_shape = base64.urlsafe_b64encode(b"only-once").decode().rstrip("=")
+            for bad in ("!!!not base64!!!", wrong_shape):
+                response = await get_files(user, cursor=bad)
+                assert response.status_code == 400, response.text
+                body = response.json()
+                assert body["error"]["code"] == "invalid_request"
+                assert body["error"]["details"]["field"] == "cursor"
+            await user.client.aclose()
+
+    async def test_escape_missing_and_malformed_share_one_404(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "esc@example.test")
+            user_id = await _user_id(user)
+            outside = env.data_dir.parent / "outside-dir"
+            outside.mkdir()
+            seed(
+                env,
+                user_id,
+                files={"a.txt": b"x"},
+                links={"out": str(outside), "in": "a.txt"},
+            )
+            shapes = []
+            for bad in (
+                "../etc",  # traversal
+                "/etc/passwd",  # absolute
+                "a\x00b",  # NUL
+                "nope/missing",  # plain missing
+                "out",  # symlink whose realpath leaves the root
+            ):
+                response = await get_files(user, path=bad)
+                assert response.status_code == 404, (bad, response.text)
+                body = response.json()
+                assert body["error"]["code"] == "not_found"
+                assert body["error"]["details"]["field"] == "path"
+                shapes.append(body["error"]["message"])
+            assert len(set(shapes)) == 1  # indistinguishable causes (§8.2)
+            assert str(outside) not in " ".join(shapes)
+            await user.client.aclose()
+
+    async def test_naming_a_file_is_a_400_shape_mistake(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "shape@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"a.txt": b"x"}, links={"in": "a.txt"})
+            for spelled in ("a.txt", "in"):  # plain file, and a link to one
+                response = await get_files(user, path=spelled)
+                assert response.status_code == 400, (spelled, response.text)
+                body = response.json()
+                assert body["error"]["code"] == "invalid_request"
+                assert body["error"]["details"]["field"] == "path"
+            await user.client.aclose()

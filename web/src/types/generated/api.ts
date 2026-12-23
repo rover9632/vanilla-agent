@@ -549,6 +549,20 @@ export interface ToolCallStartedPayload {
   name: string | null;
 }
 
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  kind: "dir" | "file" | "symlink" | "other";
+  size: number | null;
+  mtime: string | null;
+}
+
+export interface WorkspaceFilePage {
+  path: string;
+  entries: WorkspaceFileEntry[];
+  next_cursor: string | null;
+}
+
 export interface WorkspaceStateView {
   sandbox: "disabled" | "absent" | "running" | "stopped" | "unknown";
   image: string;

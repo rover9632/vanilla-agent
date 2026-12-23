@@ -236,6 +236,8 @@ WIRE: tuple[Wire, ...] = (
     # and the later shapes (file page / preview / reset view) join this block
     # as their endpoints land.
     Wire(workspaces.WorkspaceStateView, "response"),
+    Wire(workspaces.WorkspaceFileEntry, "response"),
+    Wire(workspaces.WorkspaceFilePage, "response"),
     # Interrupts (T8.2): the badge page and the resolve pair.
     Wire(interrupts.InterruptPage, "response"),
     Wire(interrupts.ResolveBody, "request"),

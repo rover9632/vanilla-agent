@@ -19,9 +19,21 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.112**：**T17.4 ✅**。`GET /workspaces/current/files` 落地（`WorkspaceFileEntry`/`WorkspaceFilePage` 入 WIRE，`api.ts` +14 行）：门=fs 工具 `list_dir` 同一扇门（`resolve(include_root=True)`）；caller 拼写先 `posixpath.normpath` 规范化，echo 与子路径同一规范形（UI map key 不分叉）；坏 cursor 解码**先于一切早退**（空目录也不能吞掉"截断 URL"信号，测试钉住）；缺失→404 家族、既有文件→400（自己的字节没有 oracle 要藏）。见 §2 T17.4 行。
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.4：`GET /workspaces/current/files` —— 按目录懒分页，一扇门两种拒绝
+
+- **任务要求**：§9 T17.4 行——一级列表 + keyset 游标 + 包含性/排序 + 统一错误形状。
+- **实现**（`app/api/workspaces.py`）：
+  - `WorkspaceFileEntry{name,path,kind,size,mtime}` + `WorkspaceFilePage{path,entries,next_cursor}`；常量 `LIST_DEFAULT_PAGE=100`/`LIST_MAX_PAGE=200`（代码常量非配置，fs.py 同姿态）。
+  - **排序**：`_KIND_ORDER` dir→symlink→file→other，组内 case-insensitive name + 精确 name 决胜（全序——大小写孪生跨页边界不许任翻）；`_entry_kind` symlink 判定在前（链到目录也是 symlink 条目，不静默跟随）；size/mtime 用 `stat(follow_symlinks=False)`，dir 无 size，链的 size 是 lstat 自身字节。
+  - **游标**：`base64url(kind\x00name.lower\x00name)`——NUL 分隔因文件名可含 `|`（threads.py 的 `|` 分隔在文件名下会静默落错页）；解码**在任何早退之前**（否则空根早退会吞掉坏 cursor=截断 URL 静默重启走查）；满页恒给 cursor、短页不给（threads.py 同一停止合同）；解码失败→400 `invalid_request` + `details.field="cursor"`。
+  - **错误分家**：escape/畸形/缺失→同一 404（消息固定、字段名不回显路径值）；既有文件（或 fifo）→400 `invalid_request`（自己的目录内 absent-vs-file 没有要藏的 oracle）；scandir OSError→errno 进日志、404 出 body（§8.6）；`path="."` 且根未 provision→200 空页。
+  - caller 拼写先 `posixpath.normpath` 规范化再进门：echo/子路径同一规范形；normpath 造不出原串没有的逃逸。
+- **验证**：`test_api_workspaces.py` 新增 9 例（未 provision 空页且不建目录、排序+kind+size+mtime ISO+**宿主路径泄漏探针**（`str(env.data_dir)`/link target 不得出现在响应文本）、`./notes/` 规范化、7 条目按 2/页 全量走查恰一次（含 AB.md/Ab.md 大小写孪生跨页）、limit=5 恰满页→cursor→空页收尾、limit 0/300→422 `validation_failed`、坏 cursor 两形→400、`../etc`·绝对·NUL·缺失·外指链五形同一 404 且消息唯一、指文件/指链→400）。全仓 hermetic exit 0；`make lint` 全绿（gen-ts 无漂移 574 行）。
 
 ### M17 T17.3：`GET /workspaces/current` —— 状态读活缝，配置读快照
 
