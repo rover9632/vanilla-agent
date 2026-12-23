@@ -563,6 +563,15 @@ export interface WorkspaceFilePage {
   next_cursor: string | null;
 }
 
+export interface WorkspacePreview {
+  path: string;
+  kind: "text" | "image" | "binary";
+  media_type: string;
+  size: number;
+  mtime: string | null;
+  text: string | null;
+}
+
 export interface WorkspaceStateView {
   sandbox: "disabled" | "absent" | "running" | "stopped" | "unknown";
   image: string;

@@ -238,6 +238,7 @@ WIRE: tuple[Wire, ...] = (
     Wire(workspaces.WorkspaceStateView, "response"),
     Wire(workspaces.WorkspaceFileEntry, "response"),
     Wire(workspaces.WorkspaceFilePage, "response"),
+    Wire(workspaces.WorkspacePreview, "response"),
     # Interrupts (T8.2): the badge page and the resolve pair.
     Wire(interrupts.InterruptPage, "response"),
     Wire(interrupts.ResolveBody, "request"),

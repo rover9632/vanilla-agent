@@ -19,10 +19,21 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.113**：**T17.5 ✅**。`GET …/preview` + `GET …/file` 落地（`WorkspacePreview` 入 WIRE，`api.ts` +9 行）：kind 判定证据优先——magic 定 image（尺寸/名不限，字节走 `/file` 常数内存）、head NUL/UTF-8 解码失败定 binary、其余 text（`utf-8-sig` 剥 BOM，整份或 413 绝不截断）；`/file` 恒 `attachment` + `nosniff` + `private, no-cache`（HTML/SVG 无内联路径）；S_ISREG 门在 open 之前（fifo=挂死即拒绝，400 挡下）；读盘经 `asyncio.to_thread`（fs.py/artifacts.py 同形，ASYNC230）。见 §2 T17.5 行。
 - **2026-12-23 r3.112**：**T17.4 ✅**。`GET /workspaces/current/files` 落地（`WorkspaceFileEntry`/`WorkspaceFilePage` 入 WIRE，`api.ts` +14 行）：门=fs 工具 `list_dir` 同一扇门（`resolve(include_root=True)`）；caller 拼写先 `posixpath.normpath` 规范化，echo 与子路径同一规范形（UI map key 不分叉）；坏 cursor 解码**先于一切早退**（空目录也不能吞掉"截断 URL"信号，测试钉住）；缺失→404 家族、既有文件→400（自己的字节没有 oracle 要藏）。见 §2 T17.4 行。
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.5：`GET …/preview` + `GET …/file` —— 证据定 kind，attachment 无例外
+
+- **任务要求**：§9 T17.5 行——预览分诊（text/image/binary + 413 帽）与原始字节下载（恒 attachment + nosniff）。
+- **实现**（`app/api/workspaces.py`）：
+  - **共用的文件门 `_file_target`**：`resolve`（root 不算文件、逃逸/畸形→404 家族）→ **`lstat` 拿元数据 + `S_ISREG` 闸**。ISREG 不是繁文：目录/fifo/socket 都会过 `resolve`，少了这道闸 `open()` 一个命名管道会**等写端挂死**——一个挂起的请求就是本 400 拒绝变出来的拒绝服务。缺→404、既存非文件→400 的分工与列表端点同源。
+  - **kind 判定证据优先、读序省内存**：一次 `to_thread` 读 `head`（32B）→ magic 命中即 `image`（**不受尺寸帽与文件名影响**，其字节走 `/file` 常数内存流）、head 含 NUL 即 `binary`（多兆二进制只付 32B 不缓冲）、否则再读到 **cap+1** 为止（"超限"由真读到的字节裁定，不信可被并发写改过的 stat）。`>cap`→413 `payload_too_large` + `details.max_bytes/size`；整份 `utf-8-sig` 严格解码（剥 BOM），失败→`binary`；成功→`text`，未列扩展名的已证文本 `media_type` 写 `text/plain`（字节定 kind 之后名字不再说话）。
+  - **`/file` 恒 `Content-Disposition: attachment`**（图片/文本也一样）+ `nosniff` + `private, no-cache`：响应带 session cookie 从 API 源发出，`.html`/`.svg` 内联渲染=自家源上的存储型 XSS（§8.6 受众规则）。`<img src>` 吃 attachment 无碍（前端 `attachmentUrl()` 先例），所以预览安全、且不需要一个要守的 `inline` 模式。`media_type`：magic 图片优先、否则扩展名表、兜底 octet；filename 取 basename（unicode 经 Starlette RFC 5987 `filename*=`）。无 `response_model`（流式路由，codegen 完整性守卫按 `response_model is None` 跳过）。
+  - 读盘经 `asyncio.to_thread`（fs.py/artifacts.py 的 disk-in-thread 同形，ASYNC230 把事件循环保住）。
+- **验证**：`test_api_workspaces.py` 新增 11 例（text 全量+mtime ISO、BOM 剥离+无名 text→`text/plain`、magic png **600KiB 仍 image 不 413**、NUL head 与 GBK 双双 binary、600KiB text→413 `payload_too_large` 报 `max_bytes/size`、目录/**fifo**/绝对/NUL/外指链/root/空串 八形分家 400 vs 404 且宿主路径零出现、根内链读目标但 echo 调用路径、file 的 html 头三件套+字节一致、magic 压扩展名、unicode `filename*=utf-8''…`）。全仓 hermetic exit 0；`make lint` 全绿（gen-ts 无漂移 583 行）。
 
 ### M17 T17.4：`GET /workspaces/current/files` —— 按目录懒分页，一扇门两种拒绝
 

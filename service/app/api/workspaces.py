@@ -34,23 +34,32 @@ skips exactly those routes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import logging
 import os
 import posixpath
+import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
 from fastapi import APIRouter, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.auth.deps import AuthedPrincipal
 from app.config.schema import NetworkMode, SandboxConfig
-from app.core.errors import InvalidRequestError, NotFoundError
+from app.core.errors import InvalidRequestError, NotFoundError, PayloadTooLargeError
 from app.sandbox.base import Sandbox, SandboxError, resolve_sandbox_image
+from app.workspace.media import (
+    OCTET_STREAM,
+    SNIFF_HEAD_BYTES,
+    guess_media_type,
+    sniff_image_media_type,
+)
 from app.workspace.paths import WorkspacePathError, WorkspacePaths
 
 log = logging.getLogger("app.api.workspaces")
@@ -122,6 +131,34 @@ class WorkspaceFilePage(BaseModel):
 LIST_DEFAULT_PAGE: Final = 100
 LIST_MAX_PAGE: Final = 200
 
+#: The text-preview budget. Oversized *text candidates* answer 413, never
+#: a truncated lie (a user cannot distinguish "the whole file" from "half
+#: of it"); images are exempt because their bytes stream via ``/file``
+#: with constant server memory.
+PREVIEW_TEXT_MAX_BYTES: Final = 512 * 1024
+
+
+class WorkspacePreview(BaseModel):
+    """Triage of one file's bytes for the browse page.
+
+    ``kind`` is decided by evidence, not by the name: magic bytes make
+    an ``image`` (same table as uploads — one author), a NUL in the head
+    or a failed UTF-8 decode makes ``binary``, and everything else is
+    ``text`` (returned whole or the request 413s). ``media_type`` is a
+    display label — for proven text with an unlisted name it says
+    ``text/plain`` (the bytes outrank the name once kind is settled);
+    no label here authorizes inline rendering (``/file`` is always an
+    attachment, and this route carries no HTML path at all).
+    """
+
+    path: str
+    kind: Literal["text", "image", "binary"]
+    media_type: str
+    size: int
+    mtime: str | None
+    text: str | None
+
+
 #: Grouping the UI reads as a file manager does — folders first, links
 #: beside them, plain files after. ``other`` (fifos, sockets — tampering
 #: or a crash's residue) sorts last and renders as unpreviewable.
@@ -179,6 +216,70 @@ def _decode_cursor(cursor: str) -> tuple[int, str, str]:
     if order not in _KIND_ORDER.values():
         raise InvalidRequestError("cursor is not valid", details={"field": "cursor"})
     return order, parts[1], parts[2]
+
+
+def _iso_mtime(st: os.stat_result) -> str:
+    return datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
+
+
+def _read_head(resolved: Path) -> bytes:
+    """Blocking read of the sniff head (called via ``asyncio.to_thread``
+    — the repo's disk-in-thread shape, same as ``fs.py``/``artifacts.py``;
+    ASYNC230 keeps the event loop honest)."""
+    with open(resolved, "rb") as fh:
+        return fh.read(SNIFF_HEAD_BYTES)
+
+
+def _read_preview_payload(resolved: Path) -> tuple[bytes, bytes | None]:
+    """``(head, body)`` from one thread hop. ``body`` is ``None`` when the
+    head alone decides the kind (image, or NUL-bearing) — a multi-megabyte
+    binary then costs 32 bytes, never a buffer. When read, ``body`` holds
+    cap+1 bytes so "over budget" is decided by real bytes, not a stat a
+    concurrent writer may have outdated."""
+    with open(resolved, "rb") as fh:
+        head = fh.read(SNIFF_HEAD_BYTES)
+        if sniff_image_media_type(head) is not None or b"\x00" in head:
+            return head, None
+        return head, head + fh.read(PREVIEW_TEXT_MAX_BYTES - len(head) + 1)
+
+
+def _file_target(ws: WorkspacePaths, raw: str) -> tuple[str, Path, os.stat_result]:
+    """Door + shape gate for the routes that name exactly one FILE.
+
+    One spelling, one containment: normalize, ``resolve`` (realpath — a
+    link to an inside file reads its target, the same semantics the fs
+    tool's ``read_file`` has through this door), then prove the result is
+    a **regular file**. The S_ISREG check is not pedantry: without it a
+    fifo or a socket under ``path`` would make ``open()`` wait for a
+    writer that may never come — a hung request is a denial the 400
+    refuses to be. Missing/malformed/escaping stay in the uniform-404
+    family; a directory is the caller's shape mistake (400).
+    """
+    rel = posixpath.normpath(raw) if raw.strip() else "."
+    try:
+        resolved = ws.resolve(rel)
+    except WorkspacePathError:
+        raise NotFoundError(
+            "workspace file not found", details={"field": "path"}
+        ) from None
+    try:
+        st = resolved.lstat()
+    except FileNotFoundError:
+        raise NotFoundError(
+            "workspace file not found", details={"field": "path"}
+        ) from None
+    except OSError as exc:
+        log.warning(
+            "workspace file stat failed (errno %s)", getattr(exc, "errno", None)
+        )
+        raise NotFoundError(
+            "workspace file not found", details={"field": "path"}
+        ) from None
+    if not stat.S_ISREG(st.st_mode):
+        raise InvalidRequestError(
+            "path is not a regular file", details={"field": "path"}
+        )
+    return rel, resolved, st
 
 
 def build_router(
@@ -329,11 +430,7 @@ def build_router(
                     ),
                     kind=kind,  # type: ignore[arg-type]  # _KIND_ORDER keys == the Literal
                     size=st.st_size if st is not None and kind != "dir" else None,
-                    mtime=(
-                        datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
-                        if st is not None
-                        else None
-                    ),
+                    mtime=_iso_mtime(st) if st is not None else None,
                 )
             )
         entries.sort(key=lambda e: _sort_key(e.kind, e.name))
@@ -349,5 +446,121 @@ def build_router(
             else None
         )
         return WorkspaceFilePage(path=rel, entries=window, next_cursor=next_cursor)
+
+    @router.get("/workspaces/current/preview", response_model=WorkspacePreview)
+    async def preview_file(
+        principal: AuthedPrincipal,
+        path: str = Query(..., description="workspace-relative file"),
+    ) -> WorkspacePreview:
+        """Triage one file for the pane: image (magic), binary (NUL /
+        undecodable), or text (whole, or 413). The read order matters:
+        sniff head → NUL check → capped full read, so a multi-megabyte
+        binary with a printable head never costs a decode and an
+        oversized text candidate never costs the full buffer.
+        """
+        ws = WorkspacePaths.for_user(data_dir, principal.user_id, ensure=False)
+        rel, resolved, st = _file_target(ws, path)
+        name = posixpath.basename(rel)
+        try:
+            head, blob = await asyncio.to_thread(_read_preview_payload, resolved)
+        except FileNotFoundError:
+            # resolve passed, then the race won: uniform 404.
+            raise NotFoundError(
+                "workspace file not found", details={"field": "path"}
+            ) from None
+        image = sniff_image_media_type(head)
+        if image is not None:
+            return WorkspacePreview(
+                path=rel,
+                kind="image",
+                media_type=image,
+                size=st.st_size,
+                mtime=_iso_mtime(st),
+                text=None,
+            )
+        if blob is None:
+            # NUL in the head — the payload reader short-circuited so a
+            # multi-megabyte binary costs 32 bytes, never a buffer.
+            return WorkspacePreview(
+                path=rel,
+                kind="binary",
+                media_type=guess_media_type(name),
+                size=st.st_size,
+                mtime=_iso_mtime(st),
+                text=None,
+            )
+        if len(blob) > PREVIEW_TEXT_MAX_BYTES:
+            raise PayloadTooLargeError(
+                "file too large to preview",
+                details={
+                    "field": "path",
+                    "max_bytes": PREVIEW_TEXT_MAX_BYTES,
+                    "size": max(st.st_size, len(blob)),
+                },
+            )
+        try:
+            text = blob.decode("utf-8-sig")  # BOM stripped, strict decode
+        except UnicodeDecodeError:
+            return WorkspacePreview(
+                path=rel,
+                kind="binary",
+                media_type=guess_media_type(name),
+                size=st.st_size,
+                mtime=_iso_mtime(st),
+                text=None,
+            )
+        media_type = guess_media_type(name)
+        if media_type == OCTET_STREAM:
+            # Proven text with a name that proves nothing: say so.
+            media_type = "text/plain"
+        return WorkspacePreview(
+            path=rel,
+            kind="text",
+            media_type=media_type,
+            size=st.st_size,
+            mtime=_iso_mtime(st),
+            text=text,
+        )
+
+    @router.get("/workspaces/current/file")
+    async def download_file(
+        principal: AuthedPrincipal,
+        path: str = Query(..., description="workspace-relative file"),
+    ) -> FileResponse:
+        """Raw bytes as a download. No ``response_model`` on purpose
+        (streaming route; the codegen completeness guard skips exactly
+        these).
+
+        ``Content-Disposition: attachment`` is **unconditional** — for
+        images and text too: the response rides the API origin with the
+        session cookie present, so an ``.html``/``.svg`` rendered inline
+        would be stored XSS on our own origin (§8.6's audience rule).
+        ``<img src>`` consumes attachment-disposition bytes fine (the
+        ``attachmentUrl()`` frontend precedent), which is what keeps this
+        safe for previews without an ``inline`` mode to guard.
+        """
+        ws = WorkspacePaths.for_user(data_dir, principal.user_id, ensure=False)
+        rel, resolved, _st = _file_target(ws, path)
+        name = posixpath.basename(rel) or "file"
+        try:
+            head = await asyncio.to_thread(_read_head, resolved)
+        except FileNotFoundError:
+            raise NotFoundError(
+                "workspace file not found", details={"field": "path"}
+            ) from None
+        media_type = sniff_image_media_type(head) or guess_media_type(name)
+        return FileResponse(
+            resolved,
+            media_type=media_type,
+            filename=name,
+            content_disposition_type="attachment",
+            # Same cache posture as the attachment route: mutable private
+            # bytes, per-user, never shared; ETag/Last-Modified from stat
+            # still allow revalidation.
+            headers={
+                "Cache-Control": "private, no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     return router

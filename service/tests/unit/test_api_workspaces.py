@@ -397,3 +397,213 @@ class TestListFiles:
                 assert body["error"]["code"] == "invalid_request"
                 assert body["error"]["details"]["field"] == "path"
             await user.client.aclose()
+
+
+async def get_preview(user: Session, **params: Any) -> httpx.Response:
+    return await user.client.get(f"{API}/workspaces/current/preview", params=params)
+
+
+async def get_file(user: Session, **params: Any) -> httpx.Response:
+    return await user.client.get(f"{API}/workspaces/current/file", params=params)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"i" * 100
+
+
+class TestPreview:
+    async def test_text_carries_whole_content(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t1@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"notes.md": b"# Hi\n"})
+            response = await get_preview(user, path="notes.md")
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["path"] == "notes.md"
+            assert body["kind"] == "text"
+            assert body["media_type"] == "text/markdown"
+            assert body["text"] == "# Hi\n"
+            assert body["size"] == 5
+            assert body["mtime"].endswith("+00:00")
+            await user.client.aclose()
+
+    async def test_bom_stripped_and_unlisted_name_says_text_plain(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t2@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"README": b"\xef\xbb\xbfhello"})
+            body = (await get_preview(user, path="README")).json()
+            # Bytes outrank the name once kind is settled: proven text
+            # with an unlisted extension says text/plain, not octet.
+            assert body["kind"] == "text"
+            assert body["text"] == "hello"
+            assert body["media_type"] == "text/plain"
+            await user.client.aclose()
+
+    async def test_image_by_magic_regardless_of_size_or_name(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t3@example.test")
+            user_id = await _user_id(user)
+            big = b"\x89PNG\r\n\x1a\n" + b"\x00" * (600 * 1024)
+            seed(env, user_id, files={"photo.bin": PNG, "big.png": big})
+            small = (await get_preview(user, path="photo.bin")).json()
+            assert small["kind"] == "image" and small["media_type"] == "image/png"
+            assert small["text"] is None
+            # Oversized image: exempt from the text cap — its bytes stream
+            # via /file with constant server memory.
+            big_body = (await get_preview(user, path="big.png")).json()
+            assert big_body["kind"] == "image"
+            assert big_body["size"] == len(big)
+            await user.client.aclose()
+
+    async def test_binary_via_nul_and_via_undecodable(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t4@example.test")
+            user_id = await _user_id(user)
+            seed(
+                env,
+                user_id,
+                files={
+                    "nul.bin": b"\x00\xff\xfe",
+                    "gbk.txt": "中文".encode("gbk"),  # no NUL, invalid UTF-8
+                },
+            )
+            for name in ("nul.bin", "gbk.txt"):
+                body = (await get_preview(user, path=name)).json()
+                assert body["kind"] == "binary", name
+                assert body["text"] is None
+            await user.client.aclose()
+
+    async def test_oversize_text_is_413_with_the_budget_named(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t5@example.test")
+            user_id = await _user_id(user)
+            big = "a" * (600 * 1024)
+            seed(env, user_id, files={"big.md": big.encode()})
+            response = await get_preview(user, path="big.md")
+            assert response.status_code == 413, response.text
+            error = response.json()["error"]
+            assert error["code"] == "payload_too_large"
+            assert error["details"]["max_bytes"] == 512 * 1024
+            assert error["details"]["size"] == len(big)
+            await user.client.aclose()
+
+    async def test_shape_and_escape_refusals_match_the_404_family(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t6@example.test")
+            user_id = await _user_id(user)
+            outside = env.data_dir.parent / "out.bin"
+            outside.write_bytes(b"x")
+            seed(
+                env,
+                user_id,
+                files={"a.txt": b"x"},
+                dirs=("notes",),
+                links={"out": str(outside)},
+            )
+            os.mkfifo(str(env.data_dir / "workspaces" / user_id / "pipe"))
+            for bad, expected in (
+                ("notes", 400),  # a directory
+                ("pipe", 400),  # a fifo: refused, never opened (hang = denial)
+                ("gone.txt", 404),
+                ("../out.bin", 404),
+                ("/etc/passwd", 404),
+                ("out", 404),  # symlink whose realpath leaves
+                (".", 404),  # the root is not a file
+                ("", 404),
+            ):
+                response = await get_preview(user, path=bad)
+                assert response.status_code == expected, (bad, response.text)
+                code = response.json()["error"]["code"]
+                assert code == ("invalid_request" if expected == 400 else "not_found")
+                assert str(outside) not in response.text
+            await user.client.aclose()
+
+    async def test_symlink_to_inside_reads_target_and_echoes_caller_path(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "t7@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"a.txt": b"x"}, links={"in": "a.txt"})
+            body = (await get_preview(user, path="in")).json()
+            # Read-through semantics identical to the fs tool's read_file
+            # (resolve flattens); the echo is the CALLER's canonical path,
+            # never the resolved target (§8.6).
+            assert body["text"] == "x"
+            assert body["path"] == "in"
+            assert str(env.data_dir) not in str(body)
+            await user.client.aclose()
+
+
+class TestDownloadFile:
+    async def test_html_is_an_attachment_with_the_security_headers(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "d1@example.test")
+            user_id = await _user_id(user)
+            payload = b"<script>alert(1)</script>"
+            seed(env, user_id, files={"page.html": payload})
+            response = await get_file(user, path="page.html")
+            assert response.status_code == 200, response.text
+            assert response.content == payload
+            cd = response.headers["content-disposition"]
+            assert cd.startswith("attachment")
+            assert "page.html" in cd
+            assert response.headers["x-content-type-options"] == "nosniff"
+            assert response.headers["cache-control"] == "private, no-cache"
+            assert response.headers["content-type"].startswith("text/html")
+            assert str(env.data_dir) not in response.text
+            await user.client.aclose()
+
+    async def test_magic_beats_the_extension(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "d2@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"photo.bin": PNG})
+            response = await get_file(user, path="photo.bin")
+            assert response.status_code == 200
+            assert response.content == PNG
+            assert response.headers["content-type"].startswith("image/png")
+            await user.client.aclose()
+
+    async def test_unicode_filename_rides_rfc5987(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "d3@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"诗.md": "诗".encode()})
+            response = await get_file(user, path="诗.md")
+            assert response.status_code == 200
+            assert response.content == "诗".encode()
+            cd = response.headers["content-disposition"]
+            assert "filename*=utf-8''%E8%AF%97.md" in cd
+            await user.client.aclose()
+
+    async def test_refusals_share_the_preview_doors(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "d4@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"a.txt": b"x"}, dirs=("notes",))
+            for bad, expected in (("notes", 400), ("gone", 404), ("../a", 404)):
+                response = await get_file(user, path=bad)
+                assert response.status_code == expected, (bad, response.text)
+            await user.client.aclose()
