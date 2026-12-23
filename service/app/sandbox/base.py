@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from app.config.schema import NetworkMode, SandboxConfig
 from app.core.env import DEFAULT_SANDBOX_IMAGE
@@ -117,6 +117,23 @@ class SandboxInfo:
     #: False on reuse (the restart-reconciliation path of ADR-005 makes
     #: reuse the common case, so tests need to observe it).
     created: bool = False
+
+
+@dataclass(frozen=True)
+class SandboxState:
+    """What :meth:`Sandbox.state` reports about one workspace's container.
+
+    Two facts only, on purpose: presence and the container handle come
+    from the substrate, while image/network/TTL are *deployment
+    configuration* — the status surface (T17.3) reads those from the live
+    config snapshot rather than the seam, so neither can drift into a
+    stale copy of the other.
+    """
+
+    state: Literal["absent", "running", "stopped"]
+    #: Short container id, display-only — same rule as
+    #: :attr:`SandboxInfo.container_ref`: logged/compared, never parsed.
+    container_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -232,6 +249,17 @@ class Sandbox(Protocol):
     * :meth:`release` detaches this *session* from the workspace; whether
       the container keeps living for the idle-TTL recycler (T6.4's
       ``reconcile``) is an implementation detail, not visible here.
+    * :meth:`state` answers what the substrate holds for this workspace
+      *right now* — across processes and restarts, because the docker
+      ledger is container labels, not this process's memory. It never
+      creates, starts, or reaps anything, and "no container" is a normal
+      answer (``absent``), never an error; substrate failures raise
+      :class:`SandboxDaemonError` like any other seam refusal.
+    * :meth:`stop` tears the container down (not just this session's
+      hold on it) plus whatever per-user bookkeeping the reconcile pass
+      would otherwise sweep; idempotent — an absent container is a
+      no-op. Where ``release`` is a session leaving, ``stop`` is the
+      container dying.
     """
 
     async def ensure(self, ws: WorkspacePaths) -> SandboxInfo: ...
@@ -247,6 +275,10 @@ class Sandbox(Protocol):
     ) -> ExecResult: ...
 
     async def release(self, ws: WorkspacePaths) -> None: ...
+
+    async def state(self, ws: WorkspacePaths) -> SandboxState: ...
+
+    async def stop(self, ws: WorkspacePaths) -> None: ...
 
 
 def sandbox_limits(snapshot: object) -> SandboxLimits:

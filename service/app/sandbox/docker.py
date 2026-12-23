@@ -57,6 +57,7 @@ from app.sandbox.base import (
     SandboxError,
     SandboxInfo,
     SandboxLimits,
+    SandboxState,
 )
 from app.workspace.paths import WorkspacePaths, user_id_segment
 
@@ -577,6 +578,52 @@ class DockerSandbox:
                 if tracked is not None:
                     tracked.live = False
                     tracked.last_use = self.clock.monotonic()
+
+    async def state(self, ws: WorkspacePaths) -> SandboxState:
+        """Read the label ledger (``_discover``) — creates nothing, reaps
+        nothing. The answer is substrate truth, not process memory: a
+        container adopted at boot or left by another service reads exactly
+        as live here as it does to ``ensure``.
+
+        A managed container that exists but is not running (exited, or
+        created-but-never-started by manual tampering) reports
+        ``stopped``; ``ensure`` will start it, the reconcile pass will
+        pop its books and the next sweep may remove it.
+        """
+        seg = user_id_segment(ws.user_id)
+        existing = await self._discover(seg)
+        if existing is None:
+            return SandboxState(state="absent")
+        container_id, status = existing
+        return SandboxState(
+            state="running" if status == "running" else "stopped",
+            container_ref=container_id[:12],
+        )
+
+    async def stop(self, ws: WorkspacePaths) -> None:
+        """Stop+remove this user's managed container (the reset verb,
+        T17.6) and settle the books the reconcile pass would otherwise
+        sweep — the mirror of that path's ``_stop_remove`` block, under
+        the lock so a concurrent ``ensure`` cannot adopt what is being
+        torn down. An absent container is a no-op.
+
+        The per-user network goes with its container (T6.4's create/
+        destroy pairing): under ``none`` there is no network object to
+        remove, so the sweep is skipped rather than paying two docker
+        calls to confirm emptiness.
+        """
+        seg = user_id_segment(ws.user_id)
+        async with self._lock:
+            existing = await self._discover(seg)
+            if existing is None:
+                self._live.pop(seg, None)
+                return
+            container_id, _ = existing
+            await self._stop_remove(container_id)
+            self._tracked.pop(container_id, None)
+            self._live.pop(seg, None)
+            if self.limits.network_mode is not NetworkMode.NONE:
+                await self._sweep_networks(boot=False)
 
     # -- reconciliation / housekeeping --------------------------------------------
 

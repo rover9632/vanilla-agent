@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**84 / 98 TODO 完成**（r3.106）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server；**r3.106 契约改判**：连接空闲期零协议流量，存活改为按需发现）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。**M16 沙箱镜像工具链扩容收官**（r3.101 插入：镜像 apt/pip 扩容 + yq Go 版钉版 + `BUILD_PROXY` 构建期代理 + 合同文档/守卫；**T16.1–T16.2 全部 ✅**；真机 `make sandbox-build` + `make test-docker` 全绿）。下一项由用户圈定：按原序 **M12 T12.1**（hooks 执行面），开 M12 时按维护规则 3 把本文件 M16 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14、M15）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**85 / 109 TODO 完成**（r3.109）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server；**r3.106 契约改判**：连接空闲期零协议流量，存活改为按需发现）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。**M16 沙箱镜像工具链扩容收官**（r3.101 插入：镜像 apt/pip 扩容 + yq Go 版钉版 + `BUILD_PROXY` 构建期代理 + 合同文档/守卫；**T16.1–T16.2 全部 ✅**；真机 `make sandbox-build` + `make test-docker` 全绿）。**M17 工作区浏览页开工**（r3.108 插入：只读浏览/预览/下载 + 沙箱状态/重置，**T17.1 ✅**）。下一项由用户圈定：**M17 T17.2** 续跑；按原序 **M12 T12.1**（hooks 执行面）仍排队，开 M12 时按维护规则 3 把 M17 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14–M16）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -1163,6 +1163,38 @@ SSE 细节：
 |---|---|---|---|
 | T16.1 | 镜像扩容 + 合同同步：`sandbox/image/Dockerfile` apt 段重写（curl/wget、xz/zip/unzip/file/tree/less/patch/procps/sqlite3、poppler-utils、pandoc、ffmpeg、fonts-noto-cjk、libglib2.0-0t64；保留 fd-find/ripgrep 契约锚点）+ yq Go 版钉 `v4.55.1` 双架构 SHA-256（对官方多哈希账本的 SHA-256 列做过实测核验）；新 `sandbox/image/requirements.txt`（30+ 包精确钉版，逐包核实存在 py3.13 可用 wheel，体量/AGPL 注记）；`app/sandbox/build.py` 注入语义改口（未传 → Dockerfile 烘焙默认；`APT_MIRROR`/`PIP_INDEX_URL` 显式空串 → 空 build-arg 强制上游；`BASE_IMAGE` 空串视同未传）+ 失败诊断建议同步 + 单测更新；`docs/sandbox.md` §2 重写为三张表（CLI/Python/刻意不装）+ §3/§4 口径、`config/settings.yaml` 注释、`scripts/sandbox_build.py` 帮助文本；新 `tests/unit/test_sandbox_image_contract.py`（§2 ↔ Dockerfile ↔ requirements 漂移守卫，hermetic）；`tests/docker/test_sandbox_image.py` 探针矩阵扩容（新 CLI 版本探针、pip 分组 import 冒烟、zip/Excel/parquet+duckdb/PDF 写读/matplotlib Agg+CJK 像素断言的功能回路、yq 方言指纹）与构建 fixture 超时上调 | hermetic：`make test` 全绿、`make lint` 全绿（ruff/pyright/config-check/gen-ts）；合同守卫对三处真相逐一咬合。**验证**：见 [progress.md](progress.md) §2 T16.1 | ✅ |
 | T16.2 | 真机验证：`make sandbox-build` 全量构建成功（apt+pip+yq 三层；验证中补 `BUILD_PROXY` 构建期 curl 代理 + 自动 `--network host`、yq 层 curl 重试/限速、`describe_build_failure` 补 yq 与 No-matching-distribution 指纹，并把个别钉版调到默认索引可解析的自洽集）；`make test-docker` 全绿（扩容后的工具链探针矩阵在 `--network none` 下逐一可跑，任何偷偷依赖网络的步骤算缺陷） | 构建实测成功（3.13GB）；`make test-docker` 全绿（用户实测；首轮 TestReconcile 2 例因先前会话残留的 label 容器占全局容量名额而红，清理后复跑绿——容量按 label 全局计数是 ADR-005 设计）。**验证**：见 [progress.md](progress.md) §2 T16.2 | ✅ |
+
+### M17 工作区浏览页（r3.108 插入里程碑）
+
+> 用户诉求（2026-12-23）：做一个用户可直接访问自己工作空间的页面。这正是 §7 表里
+> 只有规格、从未落地的 `/workspaces/current` 一族。与用户定案的口径：**只读**
+> 浏览 + 预览 + 下载 + 沙箱状态展示 + 重置，不做上传/编辑/重命名/删除，不做 SSE
+> 实时刷新（手动刷新）；页面为独立顶层 `/workspace`（文件管理器式），不共享 chat
+> Sidebar，与 `/chat` 互有 `<Link>` 跳转。定案要点：状态源 = 沙箱活缝（DB
+> `workspace` 表今天无人写，读它=读谎言）；reset = 停容器 + 清空 workspace 文件、
+> **保留顶层 `attachments/`**（ADR-016 把附件生命周期交给 housekeeper 独占，且消息
+> 历史每轮重读那些字节）；`/file` 恒 `Content-Disposition: attachment` + `nosniff`
+> （HTML/SVG 永不内联渲染，服务源存储型 XSS 三路全关）；预览上限 512 KiB 为代码
+> 常量、超限 413 拒绝而**非截断**（半份文件是谎言）；列表按目录懒展开 + keyset
+> 分页（每页 ≤200，`limit` 越界拒绝不钳制，threads 先例）；dotfiles 与
+> `attachments/` 照常列出（这是用户自己的目录）；读路径 `ensure=False` 永不建目录。
+> 端点全部 principal 派生路径、无 user_id 查询参；escape/缺失同一 404 形状、错误
+> 文本零宿主路径（§8.6）。依赖次序：T17.1→T17.2→T17.3→…→T17.11。每项单独审批，
+> 一次只做一项。
+
+| ID | TODO | 验证 | 状态 |
+|---|---|---|---|
+| T17.1 | 沙箱缝扩展：`Sandbox` 协议加 `SandboxState{state, container_ref}` + `state()`/`stop()`。`state` 只读不建物、`absent` 是正常答案非错误、基底故障上抛 `SandboxDaemonError`；`stop` = stop+remove + reconcile 同款清账（`_tracked`/`_live`、网络档非 `none` 时 sweep），幂等。docker 走 `_discover`/`_stop_remove`；fake 增"容器台账" `_containers` 镜像 **release=detach、stop=death** 的 ADR-005 语义（容量闸仍数 `_live`，成文不动） | `test_sandbox_fake.py` 新 `TestStateAndStop`；`test_sandbox_docker.py` 新脚本化 CLI 编排用例（argv、状态映射、清账、sweep 门控、故障上抛）；e2e `test_state_and_stop_round_trip`（真 daemon）；协议 isinstance 守卫绿；`make test`/`make lint` 全绿。**验证**：见 [progress.md](progress.md) §2 T17.1 | ✅ |
+| T17.2 | `app/workspace/media.py`：把 attachments 端点私有的图片 magic 表提为 `IMAGE_SIGNATURES`/`sniff_image_media_type`（png/jpeg/gif/webp，**无 SVG**）+ `guess_media_type`（保守扩展名表，未知→`application/octet-stream`）；`api/attachments.py` 改 import，行为逐字节不变 | attachments 既有 sniff 用例是回归网（不改断言即绿）；`make test` 全绿 | ⬜ |
+| T17.3 | `GET /workspaces/current` → `WorkspaceStateView{sandbox: disabled/absent/running/stopped/unknown, root_exists, …}`：新 `app/api/workspaces.py`（`build_workspaces_router(data_dir, get_sandbox)`，main.py attachments 块后挂载；`get_sandbox` 惰性注入按 `get_limits` 先例）；`sandbox=None`→`disabled`、`SandboxError`→`unknown`（200，不 500）；`root_exists` 不建目录；模型入 WIRE + `make gen-ts` | `tests/unit/test_api_workspaces.py`：off 模式 `disabled`、挂 FakeSandbox 后 absent→running 迁移、抛 `SandboxDaemonError` 的桩→`unknown`、访问不产生目录 | ⬜ |
+| T17.4 | `GET …/files?path=.&cursor=&limit=` → `WorkspaceFilePage{entries:[{name,path,kind,size,mtime}], next_cursor}`：包含性走 `resolve(include_root=True)`；一级 scandir、lstat 不跟随、**不含 readlink 目标**；排序 dir→symlink→file、大小写不敏感；keyset 游标（满页才给 cursor）；缺根且 `path="."`→200 空页；目录上 file/preview→400 | 单测：排序/游标全量走查恰一次/limit 422/坏 cursor 400/`../etc/passwd`·绝对路径·NUL·symlink 外指一律同一 404/跨用户不可见 | ⬜ |
+| T17.5 | `GET …/preview?path=` → `WorkspacePreview{kind: text/image/binary, media_type, text?, …}`（头 32 字节 sniff；NUL/非 UTF-8→binary；BOM 剥离；>512 KiB→**413** `payload_too_large` + `details.max_bytes`）+ `GET …/file?path=` 原始字节（`FileResponse` 恒 attachment + `nosniff` + `private, no-cache`，无 `response_model` 即跳过 codegen 守卫） | 单测：md/py 文本、png→image、二进制→binary、600 KiB→413、目录→400、缺→404；file 三件套头 + unicode filename + 字节与磁盘一致 | ⬜ |
+| T17.6 | `POST …/reset` → `WorkspaceResetView{removed_entries, container, kept:["attachments"]}`（200 恒返回、幂等）：先 `stop`（故障→`container=unknown` 且**文件清理不依赖 docker**）再纯 walker `wipe_dir_except(max_depth=64)` 清空根、保留顶层 `attachments/`；symlink 删链本身、外部目标无损；`FileNotFoundError` 忽略、`PermissionError` 计数继续；无 DB 写；`WRITE_ROUTES` 入册 | 单测：保留 attachments 字节与行（附件 GET 仍 200）、二次调用 `removed_entries=0`、外指链删后外部文件完好（决定性安全用例）、`get_sandbox()=None` 仍清文件报 `disabled`、缺根 no-op、无 CSRF 头→403；（可选）docker-gated 一轮真容器 | ⬜ |
+| T17.7 | 前端地基：`web/src/app/workspace/page.tsx`（顶层独立页、自有头部 chrome、`<Link href="/chat">` 回跳；`Sidebar` 头部行加 Workspace 链接）+ `lib/api.ts` 四包装与 `workspaceFileUrl()`（仿 `attachmentUrl`）+ 纯模块 `lib/wstree.ts` + `useWorkspaceState`（`useCapabilities` 形状）+ `WorkspaceStatusBar` | vitest：`wstree` 纯函数 + `workspaceFileUrl` 编码；`make web-check` 绿；gen-ts 类型被页面消费零 cast | ⬜ |
+| T17.8 | 文件树面板：懒展开（按目录 fetch+foldPages 合并）、load-more 游标行、loading/empty/failed 三联（Sidebar 家样式）、`?path=` 深链 + 祖先自动展开、每行下载入口、窄屏单栏切换 | vitest：`expandAncestors`/`foldPages` 合并语义；手测深链可落位 | ⬜ |
+| T17.9 | 预览面板：`classifyPreview` 分诊——`.md`→既有 `Markdown`（无 rehype-raw）、代码/文本→`CodeBlock`、图片→`<img src=workspaceFileUrl>`、`.html/.svg`/binary/413→下载卡片（HTML 最多以源码文本呈现） | vitest：`classifyPreview` 全矩阵（含 `.svg`→download、超限→download） | ⬜ |
+| T17.10 | Reset 对话框：确认模态（文案点名清什么、`attachments/` 保留）、单次发送、结果呈现（`removed_entries`/`container`）、成功后树+状态全量刷新 | vitest：reset 状态机转移表；手测走一遍真页面 | ⬜ |
+| T17.11 | 文档收口：architecture.md §7 表把 `/workspaces/current` 单行替换为五端点行（含状态源、413、disposition、reset 保留语义的口径）；plan §9 勾选与本行计数；progress 记录；隐私 grep | `make lint`（含 gen-ts-check）/`make test`/`make web-check` 全绿；（本机有 daemon 则）`make test-docker` 绿；doc 隐私 grep 零命中 | ⬜ |
 
 ### 延后（v1.1+，不在本计划审批范围）
 

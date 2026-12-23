@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from app.config.schema import NetworkMode
-from app.sandbox.base import ExecResult, SandboxError, SandboxInfo
+from app.sandbox.base import ExecResult, SandboxError, SandboxInfo, SandboxState
 from app.sandbox.fake import FakeSandbox, fake_limits
 from app.workspace.paths import WorkspacePaths
 
@@ -83,6 +83,88 @@ class TestLifecycle:
         await sandbox.release(ws("bob", tmp_path))
         cara = await sandbox.ensure(ws("cara", tmp_path))
         assert cara.created is True
+
+
+class TestStateAndStop:
+    """T17.1: the ``state``/``stop`` half of the seam contract.
+
+    The load-bearing distinction these cases pin is ``release`` vs
+    ``stop``: one is a session leaving (container lives on — ADR-005),
+    the other is the container dying. A status surface that conflates
+    them tells the user their sandbox vanished when it only detached.
+    """
+
+    async def test_state_absent_before_any_ensure(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        state = await sandbox.state(ws("ada", tmp_path))
+        assert isinstance(state, SandboxState)
+        assert state.state == "absent"
+        assert state.container_ref is None
+
+    async def test_state_running_after_ensure_carries_the_ref(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        info = await sandbox.ensure(workspace)
+        state = await sandbox.state(workspace)
+        assert state.state == "running"
+        assert state.container_ref == info.container_ref
+
+    async def test_release_is_detach_not_death(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        await sandbox.ensure(workspace)
+        await sandbox.release(workspace)
+        assert sandbox.live_users() == ()
+        assert (await sandbox.state(workspace)).state == "running"
+
+    async def test_state_is_read_only(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        await sandbox.state(workspace)
+        assert sandbox.ensure_count.get("ada") is None
+        assert (await sandbox.state(workspace)).state == "absent"
+
+    async def test_stop_removes_and_is_idempotent(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        await sandbox.ensure(workspace)
+        await sandbox.stop(workspace)
+        assert (await sandbox.state(workspace)).state == "absent"
+        assert sandbox.live_users() == ()
+        assert sandbox.stopped_users() == ("ada",)
+        # A second stop sees no container: no-op, not a second removal.
+        await sandbox.stop(workspace)
+        assert sandbox.stopped_users() == ("ada",)
+
+    async def test_stop_of_absent_user_records_nothing(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        await sandbox.stop(ws("ada", tmp_path))
+        assert sandbox.stopped_users() == ()
+
+    async def test_exec_after_stop_is_refused(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        await sandbox.ensure(workspace)
+        await sandbox.stop(workspace)
+        with pytest.raises(SandboxError, match="not ensured"):
+            await sandbox.exec(workspace, argv=["echo", "hi"])
+
+    async def test_stop_then_ensure_recreates(
+        self, sandbox: FakeSandbox, tmp_path: Path
+    ) -> None:
+        workspace = ws("ada", tmp_path)
+        await sandbox.ensure(workspace)
+        await sandbox.stop(workspace)
+        again = await sandbox.ensure(workspace)
+        assert again.created is True
+        assert (await sandbox.state(workspace)).state == "running"
 
 
 class TestExecRecording:

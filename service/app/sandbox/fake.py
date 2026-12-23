@@ -36,6 +36,7 @@ from app.sandbox.base import (
     SandboxError,
     SandboxInfo,
     SandboxLimits,
+    SandboxState,
     parse_size_spec,
 )
 from app.workspace.paths import WorkspacePaths
@@ -72,6 +73,18 @@ class FakeSandbox:
     )
     _live: dict[str, SandboxInfo] = field(default_factory=dict, init=False, repr=False)
     _released: list[str] = field(default_factory=list, init=False, repr=False)
+    #: Containers that exist, whether or not a session holds one: the
+    #: docker-side distinction (ADR-005's long-lived container) is
+    #: ``release`` = session leaves, ``stop`` = container dies. Only
+    #: ``stop`` empties this ledger, so ``state`` still says ``running``
+    #: after a release. (The capacity gate deliberately keeps counting
+    #: ``_live`` — tightening it to the docker-side fleet view is not
+    #: this seam's question to answer, and every existing eviction test
+    #: reads the session-shaped count.)
+    _containers: dict[str, SandboxInfo] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _stopped: list[str] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.limits, SandboxLimits):
@@ -93,6 +106,14 @@ class FakeSandbox:
     def released_users(self) -> tuple[str, ...]:
         """Users whose :meth:`release` ran, in order."""
         return tuple(self._released)
+
+    def stopped_users(self) -> tuple[str, ...]:
+        """Users whose :meth:`stop` actually removed a container, in order.
+
+        A stop against an absent workspace is a no-op and is *not*
+        recorded — tests asserting idempotency count this list, not calls.
+        """
+        return tuple(self._stopped)
 
     # -- the Sandbox seam -----------------------------------------------------
 
@@ -126,6 +147,7 @@ class FakeSandbox:
             created=True,
         )
         self._live[user] = info
+        self._containers[user] = info
         return info
 
     async def exec(
@@ -187,6 +209,22 @@ class FakeSandbox:
         user = ws.user_id
         self._live.pop(user, None)
         self._released.append(user)
+
+    async def state(self, ws: WorkspacePaths) -> SandboxState:
+        # The fake models a live-or-absent substrate: docker's
+        # ``stopped`` (an exited managed container waiting on reconcile)
+        # has no in-memory analogue, and nothing in the suite needs one
+        # — the docker-marked cases check the running→absent round trip.
+        info = self._containers.get(ws.user_id)
+        if info is None:
+            return SandboxState(state="absent")
+        return SandboxState(state="running", container_ref=info.container_ref)
+
+    async def stop(self, ws: WorkspacePaths) -> None:
+        user = ws.user_id
+        self._live.pop(user, None)
+        if self._containers.pop(user, None) is not None:
+            self._stopped.append(user)
 
 
 def _builtin_response(call: FakeExecCall) -> ExecResult | None:

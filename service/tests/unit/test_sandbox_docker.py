@@ -9,12 +9,19 @@ here, hermetically).
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
 from app.config.schema import NetworkMode, SandboxConfig
-from app.sandbox.base import Sandbox, SandboxError, SandboxLimits
+from app.sandbox.base import (
+    Sandbox,
+    SandboxDaemonError,
+    SandboxError,
+    SandboxLimits,
+    SandboxState,
+)
 from app.sandbox.docker import (
     _DOCKER_TRANSPORT_RE,
     CONTAINER_TMPFS,
@@ -22,16 +29,19 @@ from app.sandbox.docker import (
     ENV_ALLOWLIST,
     LABEL_MANAGED,
     LABEL_USER,
+    DockerSandbox,
     _first_line,
     _parse_docker_json,
     _redact,
     _row_labels,
+    _Tracked,
     compose_exec_argv,
     compose_run_argv,
     container_user,
     resolve_container_cwd,
     user_network_name,
 )
+from app.workspace.paths import WorkspacePaths
 
 
 def limits(mode: NetworkMode = NetworkMode.NONE, **kw: object) -> SandboxLimits:
@@ -287,3 +297,116 @@ class TestProtocolConformance:
         assert lim.network_mode is NetworkMode.NONE
         # Shipped default memory reaches --memory as bytes unchanged.
         assert lim.memory_bytes == 2 * 1024**3
+
+
+@dataclass
+class _StubDocker(DockerSandbox):
+    """``DockerSandbox`` with the CLI boundary scripted (T17.1).
+
+    Only ``_docker`` and ``_sweep_networks`` are overridden: the facts
+    under test are *which docker calls the choreography makes* and how
+    the in-process ledgers are settled — neither needs a daemon.
+    """
+
+    ps_answer: str = ""
+    fail: bool = False
+    asked: list[tuple[str, ...]] = field(default_factory=list)
+    swept: list[bool] = field(default_factory=list)
+
+    async def _docker(self, *args: str, allow_fail: bool = False) -> str:
+        self.asked.append(args)
+        if self.fail:
+            raise SandboxDaemonError("stub: daemon unreachable")
+        if args[0] == "ps":
+            return self.ps_answer
+        return ""
+
+    async def _sweep_networks(self, *, boot: bool) -> list[str]:
+        self.swept.append(boot)
+        return []
+
+
+class TestStateAndStop:
+    """T17.1: ``state``/``stop`` — label-ledger reads, teardown choreography."""
+
+    CID = "b" * 64
+    UID = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+
+    def ws(self, tmp_path: Path) -> WorkspacePaths:
+        return WorkspacePaths(user_id=self.UID, root=tmp_path)
+
+    async def test_state_absent_is_one_read_and_no_error(self, tmp_path: Path) -> None:
+        sb = _StubDocker(limits=limits())
+        state = await sb.state(self.ws(tmp_path))
+        assert isinstance(state, SandboxState)
+        assert state.state == "absent"
+        assert state.container_ref is None
+        # A read is a read: exactly the one discovery ps, nothing else.
+        assert len(sb.asked) == 1
+        assert sb.asked[0][0] == "ps"
+
+    async def test_state_maps_docker_statuses(self, tmp_path: Path) -> None:
+        running = _StubDocker(limits=limits(), ps_answer=f"{self.CID} running\n")
+        state = await running.state(self.ws(tmp_path))
+        assert state.state == "running"
+        assert state.container_ref == self.CID[:12]
+
+        exited = _StubDocker(limits=limits(), ps_answer=f"{self.CID} exited\n")
+        state = await exited.state(self.ws(tmp_path))
+        assert state.state == "stopped"
+        assert state.container_ref == self.CID[:12]
+
+        created = _StubDocker(limits=limits(), ps_answer=f"{self.CID} created\n")
+        assert (await created.state(self.ws(tmp_path))).state == "stopped"
+
+    async def test_state_daemon_failure_raises_through(self, tmp_path: Path) -> None:
+        # The seam refuses with SandboxDaemonError; translating it into a
+        # degraded *view* is the API layer's job (T17.3), not the seam's.
+        sb = _StubDocker(limits=limits(), fail=True)
+        with pytest.raises(SandboxDaemonError):
+            await sb.state(self.ws(tmp_path))
+
+    async def test_stop_absent_is_a_no_op(self, tmp_path: Path) -> None:
+        sb = _StubDocker(limits=limits())
+        await sb.stop(self.ws(tmp_path))
+        assert [a[0] for a in sb.asked] == ["ps"]
+        assert sb.swept == []
+
+    async def test_stop_removes_and_settles_the_ledgers(self, tmp_path: Path) -> None:
+        sb = _StubDocker(limits=limits(), ps_answer=f"{self.CID} running\n")
+        seg = self.UID
+        sb._live[seg] = self.CID
+        sb._tracked[self.CID] = _Tracked(
+            container_id=self.CID, user_seg=seg, last_use=0.0
+        )
+        await sb.stop(self.ws(tmp_path))
+        verbs = [a[0] for a in sb.asked]
+        assert verbs == ["ps", "stop", "rm"]
+        assert sb.asked[1][:3] == ("stop", "--time", "5")
+        assert sb.asked[2] == ("rm", self.CID)
+        assert sb._live == {}
+        assert sb._tracked == {}
+        # network_mode=none: no network objects exist, so no sweep is paid for.
+        assert sb.swept == []
+
+    async def test_stop_sweeps_networks_when_the_mode_has_them(
+        self, tmp_path: Path
+    ) -> None:
+        sb = _StubDocker(
+            limits=limits(NetworkMode.INTERNAL),
+            ps_answer=f"{self.CID} running\n",
+        )
+        await sb.stop(self.ws(tmp_path))
+        assert sb.swept == [False]
+
+    async def test_stop_of_tracked_but_unlisted_container_pops_books(
+        self, tmp_path: Path
+    ) -> None:
+        # Docker says "no container" (killed out of band): the ledgers must
+        # still shed their entry, or a stale _live id would make the next
+        # ensure reuse a corpse.
+        sb = _StubDocker(limits=limits(), ps_answer="")
+        seg = self.UID
+        sb._live[seg] = self.CID
+        await sb.stop(self.ws(tmp_path))
+        assert sb._live == {}

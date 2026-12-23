@@ -150,6 +150,27 @@ class TestLifecycle:
         with pytest.raises(SandboxError, match="not ensured"):
             await sb.exec(ws, argv=["echo", "x"])
 
+    async def test_state_and_stop_round_trip(self, hx: Harness) -> None:
+        """T17.1's observable half against the real daemon: the label
+        ledger answers before ensure, during it, and after a stop — and
+        ``release`` is detach, not death."""
+        ws = hx.user()
+        sb = hx.sandbox
+
+        assert (await sb.state(ws)).state == "absent"
+
+        info = await sb.ensure(ws)
+        state = await sb.state(ws)
+        assert state.state == "running"
+        assert state.container_ref == info.container_ref
+
+        await sb.release(ws)
+        assert (await sb.state(ws)).state == "running"
+
+        await sb.stop(ws)
+        assert (await sb.state(ws)).state == "absent"
+        await sb.stop(ws)  # idempotent: absent stays a no-op
+
     async def test_env_allowlist_reaches_container(self, hx: Harness) -> None:
         ws = hx.user()
         sb = hx.sandbox
