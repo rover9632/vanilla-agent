@@ -257,7 +257,11 @@ class Event(BaseModel):
 | GET | `/capabilities` | 用户视角：可调用的 tools/skills/agents（名称+描述+是否需审批）；**不含**来源 hash、MCP 命令行、hook matcher、插件路径 |
 | GET | `/mcp/status` | 已脱敏：server 名称、连接状态、工具数、last_error |
 | GET | `/usage/summary` | 当前用户用量与预算余量（无 `?user_id=` 变体 —— 没有能看别人数据的角色） |
-| GET/POST | `/workspaces/current(/reset|/file?path=)` | 沙箱状态 + host 侧读文件（渲染 diff）；reset 只清容器与临时状态 |
+| GET | `/workspaces/current` | 沙箱状态：`sandbox` 五值 `disabled/absent/running/stopped/unknown`——存在性读**沙箱活缝**（`Sandbox.state()`，docker 标签账本；DB `workspace` 表今天无写者，不读不写），image/network/TTL/容量读**活配置快照**（SIGHUP 后下一请求可见）。`root_exists` 纯读，永不建目录 |
+| GET | `/workspaces/current/files?path=.&cursor=&limit=` | 浏览面·按目录懒展开：keyset 游标（NUL 分隔 base64url；满页恒给 cursor、短页不给），`limit≤200` 越界拒绝不钳制；一级 scandir、lstat 不跟随、**symlink 目标不回传**（宿主路径零出现，§8.6）；escape/畸形/缺失同一 404，指文件 400，缺根 `path="."` 空页 200 |
+| GET | `/workspaces/current/preview?path=` | 分诊 JSON：`kind` 由字节证据定——magic→`image`（豁免尺寸帽，其字节走 `/file` 常数内存流）、head NUL/UTF-8 解码失败→`binary`（只给元数据）、否则→`text` **整份**（`utf-8-sig` 剥 BOM）；超 512 KiB（代码常量）→**413** `payload_too_large`，绝不截断充数 |
+| GET | `/workspaces/current/file?path=` | 原始字节流（无 response_model，codegen 守卫跳过）：**恒 `Content-Disposition: attachment`**（图片/文本不例外，`<img src>` 照常渲染）+ `nosniff` + `private, no-cache`——HTML/SVG 在服务源**无任何内联渲染路径**（存储型 XSS 关门，§8.6） |
+| POST | `/workspaces/current/reset` | 先 `stop` 容器（失败→`container=unknown`，**文件清扫不依赖 docker**）再清 workspace 根下文件：顶层 **`attachments/` 保留**（ADR-016 附件生命周期归 housekeeper 独占；消息历史每轮重读那些字节，从这页清掉会让下载与回放悄悄烂掉而 DB 行仍声称有效）；symlink 删链本身、目标（含根外）无损；幂等 200、零 DB 写；已知边界：并发 run 的 host 侧工具可在清扫后重建文件（取消是 run 面的职责） |
 
 错误响应统一信封（`app/core/errors.py`，T0.3 已落地）：`{"error": {"code", "message", "request_id", "details?"}}`；`code` snake_case 稳定，一个 code 只映射一个 HTTP status（框架校验失败为 `validation_failed`/422，与端点抛出的 `invalid_request`/400 分离）；5xx 只回泛化消息，traceback 仅进日志。
 

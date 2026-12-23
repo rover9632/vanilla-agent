@@ -19,6 +19,8 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.121**：**T17.11 ✅ —— M17 收官**。architecture §7 与 plan §7 的 `/workspaces/current` 行按落地口径改写为五行（状态源=活缝、files keyset、preview 证据定 kind + 413 不截断、file 恒 attachment+nosniff、reset 保留 `attachments/` 与零 DB 写）；全门禁绿（lint/hermetic/web-check/docker 81 例）；doc 隐私 grep 零命中。
+- **2026-12-23 r3.120**：**计划外条目 —— 浏览页/侧栏 UI 微调（用户直接指令，两笔提交）**。① workspace 左栏 `18rem→30rem`、截断名加 `title` 悬停（长文件名可读性）；② chat 侧栏导航重排：`New chat`（✎）与 `Open workspace`（▤，原页脚 "Workspace files" 挪位改名）成整宽平贴双按钮块置于线程列表上方，平贴侧栏底色 hover 加深、内容左对齐、字号 `text-sm`（比 13px 会话标题略大），品牌名调至 `text-base`，头部只留品牌+waiting 徽章、页脚回归 email+sign out。（状态条 ready 态 refresh 摘除随 T17.10 提交，见其记录。）落点：`app/workspace/page.tsx`、`Sidebar.tsx`、`WorkspaceFileTree.tsx`；`make web-check` 每笔全绿。
 - **2026-12-23 r3.119**：**计划外条目 —— `_discover` 的 `--quiet`×`--format` 互斥 bug（用户手测抓到）**。用户报告"容器在跑但页面显示 stopped"：实测 `docker ps --quiet --format …` 时 docker **忽略 format 只回 ID**（stderr 一行 WARNING），`_discover` 于是把每个容器的 state 解析成空串 → 一律映射 `stopped`。该 bug 自 T6.4 潜伏：`ensure` 的复用分支对非 running 做 `docker start`（对运行中容器是幂等 no-op），行为无差；`reconcile` 走 json 格式的 `_managed_ps` 不受累；T17.1 的 hermetic 桩测钉的是"回 `id state` 格式"的**假设**而非 argv 契约，真 daemon e2e 又尚未跑过。修复=`_discover` 摘掉 `--quiet`（format 本就限定了输出）；回归钉两层：hermetic argv 契约用例（断言 discovery argv 含 `--format` 且**不含** `--quiet`/`-q`——桩测永远抓不到这类"两个都对、合起来错"的配对 bug，只能钉配对本身）+ 真 daemon `test_state_and_stop_round_trip` 实测绿。见 §2 同名记录。
 - **2026-12-23 r3.118**：**T17.10 ✅**。Reset 对话框 + 结果流：`ResetWorkspaceDialog`（presentational，五相位渲染；确认卡点名"清什么/停什么/留什么"、sending 全控件禁用+scrim 不可关、done 卡引用服务端 `removed_entries`/`container`/`kept` 原文、failed 卡可直返 confirming 重试）；页面持有 `nextResetPhase` 相位与**唯一一次 POST**（confirm 按钮触发、非 effect），成功后 status+tree 双刷；头部加 `reset…` 按钮。状态机补一条转移：`failed --ask--> confirming`（确认已给过一次，再走一遍是戏）。见 §2 T17.10 行。
 - **2026-12-23 r3.117**：**T17.9 ✅**。预览面板：`useWorkspacePreview`（**按 path 键控**的结果/失败存储——换选时旧路径的迟到响应永不涂新面板）、`WorkspacePreviewPane`（`classifyPreview` 六类各达唯一渲染器：markdown→`<Markdown>`、code→`CodeBlock`、text→`<pre>`、image→`<img src=workspaceFileUrl>`、html·svg→web-asset 下载卡、binary→下载卡、413→超限卡；失败=红条+retry；空文件是空视图不是失败）。见 §2 T17.9 行。
@@ -30,6 +32,13 @@
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.11：文档收口 + 全门禁 —— M17 收官
+
+- **任务要求**：§9 T17.11 行——architecture/plan §7 端点行按落地口径改写、勾选计数、progress 记录、隐私 grep、全门禁。
+- **文档改写**：两处 `GET/POST /workspaces/current(...)` 单行 → 五行，口径要点全部成文——状态源=沙箱活缝（DB `workspace` 表无写者，不读不写）、files 的 keyset 游标与 404 家族、preview 的"证据定 kind + 413 不截断"、file 的"恒 attachment + nosniff = 服务源无内联渲染路径"、reset 的"stop 先行 + `attachments/` 保留（ADR-016）+ 幂等零 DB 写 + 并发重建的已知边界"。§7 表自此与实际路由逐字对齐（r3.108 之前那行是设计占位，语义已在实现中演进——旧句"reset 只清容器与临时状态"随本次改写退役）。
+- **门禁结果（收口时点全绿）**：`make lint`（ruff/pyright 0 error、config-check 0 error + 既有 2 warning、gen-ts 无漂移 589 行）；`make test` hermetic exit 0；`make web-check`（vitest 399 例 19 文件、eslint、`next build`）；**`make test-docker` 81 例全绿**（真 daemon；此前 `TestReconcile` 两例的环境性失败随在线受管容器被 idle TTL 回收而消失——容量按 label 全局计数是 ADR-005 设计，跑 docker 套前确保无残留受管容器这条纪律在册）。doc 隐私 grep 零命中（无宿主路径/用户 id/容器 id/镜像仓库地址）。
+- **M17 里程碑状态**：T17.1–T17.11 全部 ✅（95/109）；计划外两条在册（r3.119 `_discover` 修复、r3.120 UI 微调）。开 M12 时按维护规则 3 把本里程碑各节移入 `progress-history.md`。
 
 ### r3.119 计划外：`_discover` 摘 `--quiet` —— 运行中的沙箱不再被报成 stopped
 

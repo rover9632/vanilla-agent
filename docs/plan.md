@@ -5,7 +5,7 @@
 >
 > 状态标记：`⬜ 待办` `🔵 进行中` `✅ 完成（含验证）` `⚠️ 受阻` `➖ 决定不做（附 §13 依据，不计入分母）`
 > 已完成 TODO 的实现/验证细节与进度日志见 **[docs/progress.md](progress.md)**（当前活动里程碑）与 **[docs/progress-history.md](progress-history.md)**（已收官里程碑的冻结存档）；本文件只保留任务要求、验收标准与勾选状态。
-> 当前进度：**94 / 109 TODO 完成**（r3.118）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server；**r3.106 契约改判**：连接空闲期零协议流量，存活改为按需发现）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。**M16 沙箱镜像工具链扩容收官**（r3.101 插入：镜像 apt/pip 扩容 + yq Go 版钉版 + `BUILD_PROXY` 构建期代理 + 合同文档/守卫；**T16.1–T16.2 全部 ✅**；真机 `make sandbox-build` + `make test-docker` 全绿）。**M17 工作区浏览页开工**（r3.108 插入：只读浏览/预览/下载 + 沙箱状态/重置，**T17.1–T17.10 ✅**）。下一项由用户圈定：**M17 T17.11** 续跑（文档收口+冒烟清单）；按原序 **M12 T12.1**（hooks 执行面）仍排队，开 M12 时按维护规则 3 把 M17 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14–M16）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
+> 当前进度：**95 / 109 TODO 完成**（r3.121）。**M0–M8 收官**（T0.1–T8.6，T7.5 ➖ 取消见 §13-D6）。**M9 Skills 收官**（T9.1–T9.5 ✅）。**M10 Subagents 进行中**（T10.1–T10.3 ✅、**T10.4a ✅** —— 原 T10.4 拆分：前端"TracePanel 侧边栏"改口径为**消息流内折叠子代理**，`todo_write` 为 T10.4b 且经用户明示暂缓，可直接跳 M11）。**M14 附件与图片模态收官**（r3.79 插入，**T14.1–T14.9 ✅**，见 ADR-016）。**M11 MCP 收官**（**T11.1–T11.5 ✅**；手动验收留用户——按 `docs/mcp.md` 接一个真实 server；**r3.106 契约改判**：连接空闲期零协议流量，存活改为按需发现）。**M15 出网策略改造收官**（r3.96 插入，ADR-017：`http_fetch` 改"默认询问 + 名单免卡"；**T15.1–T15.4 全部 ✅**；**手动验收项留用户**：真实 provider 环境跑一次 fetch 全链——在册站免卡、未列站弹卡+session 记住、denied 站批不了）。**M16 沙箱镜像工具链扩容收官**（r3.101 插入：镜像 apt/pip 扩容 + yq Go 版钉版 + `BUILD_PROXY` 构建期代理 + 合同文档/守卫；**T16.1–T16.2 全部 ✅**；真机 `make sandbox-build` + `make test-docker` 全绿）。**M17 工作区浏览页收官**（r3.108 插入：只读浏览/预览/下载 + 沙箱状态/重置；**T17.1–T17.11 全部 ✅**；另两条计划外在册——r3.119 `_discover` quiet×format 互斥修复、r3.120 浏览页/侧栏 UI 微调。下一项：按原序 **M12 T12.1**（hooks 执行面），开 M12 时按维护规则 3 把 M17 各节移入 `progress-history.md`；T10.4b 仍暂缓。本行自此只报**计数 + 里程碑 + 下一项**：逐条 TODO 的验收叙述一律住在进度文件，当前里程碑见 **[docs/progress.md](progress.md)** §1/§2，已收官里程碑（现 M0–M11、M14–M16）见 **[docs/progress-history.md](progress-history.md)**（同一句话有两个作者时，落后的是第二个）。
 >
 > **r2 变更（2026-11-20）**：skills / tools / subagents / MCP / plugins / permissions / hooks 全部改为**随项目版本管理的配置文件**，不入数据库、不提供服务端修改端点、用户不可改（ADR-015）。里程碑由 13 个增至 14 个（新增 M1 配置层），DB 表由 25 张减至 14 张（删除 11 张配置表）。
 >
@@ -919,7 +919,11 @@ config/                              # 随项目提交，服务只读
 | GET | `/mcp/status` | **只读、已脱敏**：server 名称、连接状态、工具数、last_error（命令行与环境变量名不外泄） |
 | GET | `/usage/summary` | 当前用户用量与预算余量（**无 `?user_id=` 变体**，因为没有能看别人数据的角色） |
 | — | *（非 HTTP）* `python -m app.config dump\|report`、`kill -HUP <pid>`、`scripts/list_users.py` | 运维面：完整 snapshot、reload、用户与配额管理。由 shell 权限而非应用角色控制 |
-| GET | `/workspaces/current` `POST /workspaces/current/reset` `GET /workspaces/current/file?path=` | 沙箱状态 + host 侧读文件（供前端渲染 diff）；reset 只清容器与临时状态，不动配置 |
+| GET | `/workspaces/current` | M17 落地口径：`sandbox` 五值 `disabled/absent/running/stopped/unknown`——存在性读沙箱活缝（`Sandbox.state()`；DB `workspace` 表无写者，不读不写），image/network/TTL/容量读活配置快照；`root_exists` 纯读永不建目录；基底故障 200 `unknown` 不 500 |
+| GET | `/workspaces/current/files?path=.&cursor=&limit=` | 按目录懒展开 + keyset 游标（NUL 分隔 base64url，文件名可含 `|` 故不用竖线；满页恒给 cursor、短页不给）；`limit≤200` 越界 422；lstat 不跟随、symlink 目标不回传；escape/畸形/缺失同一 404（§8.2），指文件 400，缺根 `path="."` 空页 |
+| GET | `/workspaces/current/preview?path=` | `kind` 由字节证据定（magic→image 且豁免尺寸帽；head NUL/解码失败→binary 只给元数据；否则 text **整份**、`utf-8-sig` 剥 BOM）；>512 KiB→**413** `payload_too_large` + `details.max_bytes`——截断展示是对用户的谎言 |
+| GET | `/workspaces/current/file?path=` | 原始字节，**恒 `Content-Disposition: attachment`** + `nosniff` + `private, no-cache`；media_type 由 magic 优先（图片）否则保守扩展名表；HTML/SVG 无内联渲染路径（服务源存储型 XSS 关门，§8.6）；无 response_model（流式） |
+| POST | `/workspaces/current/reset` | 先停容器（故障→`container=unknown`，文件清扫不依赖 docker）再清根下文件，顶层 **`attachments/` 保留**（ADR-016：附件行与字节归 housekeeper 独占；消息历史每轮重读这些字节）；symlink 删链不删目标；幂等 200、零 DB 写；入 `WRITE_ROUTES` 名册（运行时事实写，无授权面） |
 
 SSE 细节：
 
@@ -1194,7 +1198,7 @@ SSE 细节：
 | T17.8 | 文件树面板：懒展开（按目录 fetch+foldPages 合并）、load-more 游标行、loading/empty/failed 三联（Sidebar 家样式）、`?path=` 深链 + 祖先自动展开、每行下载入口、窄屏单栏切换 | vitest：`expandAncestors`/`foldPages`/`mergeExpanded` 合并语义 + `WorkspaceFileTree` 静态标记 6 例；手测深链可落位（留用户）。**验证**：见 [progress.md](progress.md) §2 T17.8 | ✅ |
 | T17.9 | 预览面板：`classifyPreview` 分诊——`.md`→既有 `Markdown`（无 rehype-raw）、代码/文本→`CodeBlock`、图片→`<img src=workspaceFileUrl>`、`.html/.svg`/binary/413→下载卡片（HTML 最多以源码文本呈现） | vitest：`classifyPreview` 全矩阵（含 `.svg`→download、超限→download）+ 面板标记分发 9 例。**验证**：见 [progress.md](progress.md) §2 T17.9 | ✅ |
 | T17.10 | Reset 对话框：确认模态（文案点名清什么、`attachments/` 保留）、单次发送、结果呈现（`removed_entries`/`container`）、成功后树+状态全量刷新 | vitest：reset 状态机转移表 + 对话框标记 6 例；手测走一遍真页面（留用户）。**验证**：见 [progress.md](progress.md) §2 T17.10 | ✅ |
-| T17.11 | 文档收口：architecture.md §7 表把 `/workspaces/current` 单行替换为五端点行（含状态源、413、disposition、reset 保留语义的口径）；plan §9 勾选与本行计数；progress 记录；隐私 grep | `make lint`（含 gen-ts-check）/`make test`/`make web-check` 全绿；（本机有 daemon 则）`make test-docker` 绿；doc 隐私 grep 零命中 | ⬜ |
+| T17.11 | 文档收口：architecture.md §7 表把 `/workspaces/current` 单行替换为五端点行（含状态源、413、disposition、reset 保留语义的口径）；plan §9 勾选与本行计数；progress 记录；隐私 grep | `make lint`（含 gen-ts-check）/`make test`/`make web-check` 全绿；（本机有 daemon 则）`make test-docker` 绿；doc 隐私 grep 零命中。**验证**：见 [progress.md](progress.md) §2 T17.11 | ✅ |
 
 ### 延后（v1.1+，不在本计划审批范围）
 
