@@ -85,7 +85,7 @@ export function Sidebar() {
         }`}
       >
         <div className="flex items-center justify-between gap-2 px-3 py-3">
-          <span className="flex items-center gap-2 text-sm font-semibold">
+          <span className="flex items-center gap-2 text-base font-semibold">
             vanilla-agent
             {waiting.count > 0 ? (
               // "N waiting" is the whole point of the chip: a run is parked and will sit
@@ -97,12 +97,28 @@ export function Sidebar() {
               </span>
             ) : null}
           </span>
+        </div>
+
+        {/* The two navigation verbs, full-width and stacked: they are the
+            only ways OUT of the thread list, so they read as a block of
+            their own above it rather than as header chrome. Flat on the
+            rail's own background (hover one shade deeper), content
+            left-aligned like the thread rows below — monochrome glyphs,
+            not emoji, per the house stone palette. */}
+        <div className="space-y-1.5 px-3 pb-2">
           <Link
             href="/chat/new"
             onClick={close}
-            className="rounded-md bg-stone-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-stone-700"
+            className="flex w-full items-center gap-1.5 rounded-md bg-stone-100 px-2.5 py-1.5 text-sm font-medium text-stone-700 hover:bg-stone-200"
           >
-            + New chat
+            <span aria-hidden>✎</span> New chat
+          </Link>
+          <Link
+            href="/workspace"
+            onClick={close}
+            className="flex w-full items-center gap-1.5 rounded-md bg-stone-100 px-2.5 py-1.5 text-sm font-medium text-stone-700 hover:bg-stone-200"
+          >
+            <span aria-hidden>▤</span> Open workspace
           </Link>
         </div>
 
@@ -216,13 +232,6 @@ export function Sidebar() {
         </div>
 
         <footer className="border-t border-stone-200 px-3 py-2.5 text-xs">
-          <Link
-            href="/workspace"
-            onClick={close}
-            className="mb-2 flex items-center gap-1.5 rounded-md border border-stone-200 bg-stone-50 px-2 py-1.5 font-medium text-stone-700 hover:bg-stone-200"
-          >
-            <span aria-hidden>▸</span> Workspace files
-          </Link>
           <p
             className="truncate text-stone-700"
             title={user?.email ?? undefined}
