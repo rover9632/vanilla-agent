@@ -345,6 +345,21 @@ class TestStateAndStop:
         assert len(sb.asked) == 1
         assert sb.asked[0][0] == "ps"
 
+    async def test_discovery_argv_never_pairs_quiet_with_format(
+        self, tmp_path: Path
+    ) -> None:
+        # The M17 regression, pinned at the argv contract: docker *ignores*
+        # --format when --quiet is also passed (stderr warning only), which
+        # made every discovered container parse as state "" → "stopped" on
+        # the status page while the container ran. A stub that returns the
+        # pretty format can never catch this — the pairing itself is the bug,
+        # so the pairing itself is what this asserts.
+        sb = _StubDocker(limits=limits(), ps_answer=f"{self.CID} running\n")
+        await sb.state(self.ws(tmp_path))
+        argv = sb.asked[0]
+        assert "--format" in argv
+        assert "--quiet" not in argv and "-q" not in argv
+
     async def test_state_maps_docker_statuses(self, tmp_path: Path) -> None:
         running = _StubDocker(limits=limits(), ps_answer=f"{self.CID} running\n")
         state = await running.state(self.ws(tmp_path))

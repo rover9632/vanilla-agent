@@ -770,11 +770,19 @@ class DockerSandbox:
         )
 
     async def _discover(self, seg: str) -> tuple[str, str] | None:
-        """The managed container for one user, if any (any state)."""
+        """The managed container for one user, if any (any state).
+
+        No ``--quiet`` here: docker **ignores ``--format`` when ``-q`` is
+        also set** (with a stderr warning nobody reads), which would parse
+        every container's state as "" and report running sandboxes as
+        stopped — latent while only ``ensure`` consumed this (its
+        ``docker start`` on a running container is a no-op), user-visible
+        the moment ``state()`` put the word on a page (M17). The argv
+        contract is pinned in test_sandbox_docker.py.
+        """
         out = await self._docker(
             "ps",
             "--all",
-            "--quiet",
             "--no-trunc",
             "--filter",
             f"label={LABEL_MANAGED}={LABEL_VALUE}",

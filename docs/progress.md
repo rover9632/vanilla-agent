@@ -19,6 +19,7 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.119**：**计划外条目 —— `_discover` 的 `--quiet`×`--format` 互斥 bug（用户手测抓到）**。用户报告"容器在跑但页面显示 stopped"：实测 `docker ps --quiet --format …` 时 docker **忽略 format 只回 ID**（stderr 一行 WARNING），`_discover` 于是把每个容器的 state 解析成空串 → 一律映射 `stopped`。该 bug 自 T6.4 潜伏：`ensure` 的复用分支对非 running 做 `docker start`（对运行中容器是幂等 no-op），行为无差；`reconcile` 走 json 格式的 `_managed_ps` 不受累；T17.1 的 hermetic 桩测钉的是"回 `id state` 格式"的**假设**而非 argv 契约，真 daemon e2e 又尚未跑过。修复=`_discover` 摘掉 `--quiet`（format 本就限定了输出）；回归钉两层：hermetic argv 契约用例（断言 discovery argv 含 `--format` 且**不含** `--quiet`/`-q`——桩测永远抓不到这类"两个都对、合起来错"的配对 bug，只能钉配对本身）+ 真 daemon `test_state_and_stop_round_trip` 实测绿。见 §2 同名记录。
 - **2026-12-23 r3.118**：**T17.10 ✅**。Reset 对话框 + 结果流：`ResetWorkspaceDialog`（presentational，五相位渲染；确认卡点名"清什么/停什么/留什么"、sending 全控件禁用+scrim 不可关、done 卡引用服务端 `removed_entries`/`container`/`kept` 原文、failed 卡可直返 confirming 重试）；页面持有 `nextResetPhase` 相位与**唯一一次 POST**（confirm 按钮触发、非 effect），成功后 status+tree 双刷；头部加 `reset…` 按钮。状态机补一条转移：`failed --ask--> confirming`（确认已给过一次，再走一遍是戏）。见 §2 T17.10 行。
 - **2026-12-23 r3.117**：**T17.9 ✅**。预览面板：`useWorkspacePreview`（**按 path 键控**的结果/失败存储——换选时旧路径的迟到响应永不涂新面板）、`WorkspacePreviewPane`（`classifyPreview` 六类各达唯一渲染器：markdown→`<Markdown>`、code→`CodeBlock`、text→`<pre>`、image→`<img src=workspaceFileUrl>`、html·svg→web-asset 下载卡、binary→下载卡、413→超限卡；失败=红条+retry；空文件是空视图不是失败）。见 §2 T17.9 行。
 - **2026-12-23 r3.116**：**T17.8 ✅**。文件树面板：`useWorkspaceTree`（每目录 attempt 戳、展开态**派生**自 URL∪用户 toggle 而非 effect 同步——两条 react-hooks 规则逼出的正确形状，成文在模块头）、`WorkspaceFileTree`（递归 presentational：dir=toggle 按钮、file=`<Link href="?path=">`+⬇、symlink/other=inert）、页面接 `useSearchParams`（Suspense 包裹）、头部 Refresh=status+树双刷、窄屏单栏按 `?path=` 切换、`← files` 清串。见 §2 T17.8 行。
@@ -29,6 +30,14 @@
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### r3.119 计划外：`_discover` 摘 `--quiet` —— 运行中的沙箱不再被报成 stopped
+
+- **病因**（用户手测报告：容器在跑、页面 stopped）：docker CLI 的 `--quiet` 与 `--format` **互斥且 quiet 赢**（仅 stderr 警告），`_discover` 的输出解析 `partition(" ")` 拿到空 state，`state()` 的 `"running" if status == "running" else "stopped"` 于是恒走 stopped 分支。
+- **为什么潜伏到 M17**：三个消费者里两个免疫——`ensure` 对"非 running"的动作是 `docker start`（运行中容器上幂等 no-op，结果无差）；`reconcile` 走 `_managed_ps`（json、无 quiet）。只有 `state()` 把这个词**放到页面上**，谎言才可见。测试侧：hermetic 桩返回的是"我们以为 docker 会给的格式"，e2e 的 round-trip 用例（能抓住）在 T17.1 时留给 `make test-docker`，未跑。
+- **修复**：`_discover` 的 argv 摘掉 `--quiet`（`--format "{{.ID}} {{.State}}"` 本就限定输出列）；docstring 成文互斥事实与潜伏史。`_gate_capacity` 的 `--quiet`（无 format、只数行）**不动**——那里 quiet 是正确用法。
+- **回归两层**：① hermetic argv 契约（`test_discovery_argv_never_pairs_quiet_with_format`）：桩测抓不到"各自都对、配对才错"的 bug，钉的就是配对本身；② 真 daemon `test_state_and_stop_round_trip` 实测绿（absent→ensure→**running**→release 仍 running→stop→absent）。全量 e2e 中 `TestReconcile` 两例失败经 stash 对照验证为**环境性**（在线服务的受管容器占全局容量槽，ADR-005 按 label 全局计数；与 M16 T16.2 首轮同型），非本改动引入。
+- **教训入册**：对"外部 CLI 的 flag 语义"的桩测钉的是假设不是事实——凡 argv 配对有互斥/覆盖关系的，契约要钉在 argv 本身；真 daemon 用例是这类 bug 的唯一终审，M17 收尾（T17.11）必须跑 `make test-docker`。
 
 ### M17 T17.10：Reset 对话框 —— 同意是对事实清单，不是对"重置"一词
 
