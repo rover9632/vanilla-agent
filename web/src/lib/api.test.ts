@@ -27,6 +27,11 @@ import {
   newClientMsgId,
   uploadAttachment,
   withQuery,
+  getWorkspaceState,
+  listWorkspaceFiles,
+  getWorkspacePreview,
+  resetWorkspace,
+  workspaceFileUrl,
 } from "@/lib/api";
 import { fakeFetch, fakeHtmlResponse, fakeJsonResponse } from "@/lib/testing";
 
@@ -568,5 +573,81 @@ describe("attachment transport (T14.3/T14.8)", () => {
       code: "network_error",
       status: 0,
     });
+  });
+});
+
+describe("workspace transport (M17 §7, T17.7)", () => {
+  it("workspaceFileUrl is same-origin and percent-encodes the path", () => {
+    expect(workspaceFileUrl("notes/a b.md")).toBe(
+      "/api/v1/workspaces/current/file?path=notes%2Fa%20b.md",
+    );
+    // A `..` spelling still reaches the server encoded; the door there is the
+    // server's containment, this layer only guarantees a well-formed query.
+    expect(workspaceFileUrl("../x")).toContain("path=..%2Fx");
+  });
+
+  it("getWorkspaceState hits the current-workspace route", async () => {
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({
+        sandbox: "disabled",
+        image: "img",
+        network_mode: "none",
+        container_ref: null,
+        idle_ttl_s: 900,
+        max_live_containers: 8,
+        root_exists: false,
+      }),
+    ]);
+    const view = await getWorkspaceState({ fetchImpl });
+    expect(urls[0]).toBe(`${API_PREFIX}/workspaces/current`);
+    expect(view.sandbox).toBe("disabled");
+  });
+
+  it("listWorkspaceFiles passes path/cursor/limit as query", async () => {
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({ path: ".", entries: [], next_cursor: null }),
+    ]);
+    await listWorkspaceFiles(
+      { path: "notes", cursor: "c1", limit: 200 },
+      { fetchImpl },
+    );
+    expect(urls[0]).toContain("/workspaces/current/files?");
+    expect(urls[0]).toContain("path=notes");
+    expect(urls[0]).toContain("cursor=c1");
+    expect(urls[0]).toContain("limit=200");
+  });
+
+  it("getWorkspacePreview sends the path as a query value", async () => {
+    const { fetchImpl, urls } = fakeFetch([
+      fakeJsonResponse({
+        path: "a.txt",
+        kind: "text",
+        media_type: "text/plain",
+        size: 2,
+        mtime: null,
+        text: "hi",
+      }),
+    ]);
+    const out = await getWorkspacePreview("a.txt", { fetchImpl });
+    expect(urls[0]).toContain("/workspaces/current/preview?path=a.txt");
+    expect(out.text).toBe("hi");
+  });
+
+  it("resetWorkspace POSTs with the CSRF header (unsafe method)", async () => {
+    vi.stubGlobal("document", { cookie: "vanilla_csrf=wstok" });
+    const { fetchImpl, urls, inits } = fakeFetch([
+      fakeJsonResponse({
+        removed_entries: 3,
+        container: "stopped",
+        kept: ["attachments"],
+      }),
+    ]);
+    const out = await resetWorkspace({ fetchImpl });
+    expect(urls[0]).toBe(`${API_PREFIX}/workspaces/current/reset`);
+    expect(inits[0]?.method).toBe("POST");
+    expect(
+      (inits[0]?.headers as Record<string, string>)[CSRF_HEADER_NAME],
+    ).toBe("wstok");
+    expect(out.kept).toEqual(["attachments"]);
   });
 });

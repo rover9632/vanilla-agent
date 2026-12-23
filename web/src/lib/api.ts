@@ -49,6 +49,10 @@ import type {
   ThreadDetail,
   ThreadListResponse,
   ThreadView,
+  WorkspaceFilePage,
+  WorkspacePreview,
+  WorkspaceResetView,
+  WorkspaceStateView,
 } from "@/types/generated/api";
 
 /** §7's version prefix. The proxy rule in `next.config.ts` is keyed to this. */
@@ -711,4 +715,58 @@ export function getMcpStatus(
   options?: RequestOptions,
 ): Promise<MCPServerStatus[]> {
   return requestJson<MCPServerStatus[]>("/mcp/status", options);
+}
+
+/* --- workspace browse (M17 §7, T17.3–T17.6 endpoints) --------------------- */
+
+/** Sandbox posture + workspace-root existence for the /workspace page header.
+ *  Every field is the server's; the page renders named fields only (§7). */
+export function getWorkspaceState(
+  options?: RequestOptions,
+): Promise<WorkspaceStateView> {
+  return requestJson<WorkspaceStateView>("/workspaces/current", options);
+}
+
+/** One directory page (lazy tree). `query` carries `path`/`cursor`/`limit`;
+ *  the caller passes the workspace-relative spelling, this layer only encodes. */
+export function listWorkspaceFiles(
+  query: Query,
+  options?: RequestOptions,
+): Promise<WorkspaceFilePage> {
+  return requestJson<WorkspaceFilePage>("/workspaces/current/files", {
+    ...options,
+    query,
+  });
+}
+
+/** Text/image/binary triage of one file. A 413 (over the text cap) arrives as an
+ *  `ApiFailure` the pane renders as a download card — never a truncated lie. */
+export function getWorkspacePreview(
+  path: string,
+  options?: RequestOptions,
+): Promise<WorkspacePreview> {
+  return requestJson<WorkspacePreview>("/workspaces/current/preview", {
+    ...options,
+    query: { path },
+  });
+}
+
+/** The address of one file's bytes (T17.5's `/file`). Same-origin and
+ *  cookie-authenticated like `attachmentUrl`, usable as an `<img src>` — the
+ *  server always sends `Content-Disposition: attachment`, which an `<img>`
+ *  obeys without refusing, while a direct navigation downloads rather than
+ *  rendering (the stored-XSS guard, §8.6). */
+export function workspaceFileUrl(path: string): string {
+  return `${API_PREFIX}/workspaces/current/file?path=${encodeURIComponent(path)}`;
+}
+
+/** Reset: stop the container, sweep the files (attachments survive). A
+ *  non-safe method, so it rides the double-submit CSRF header (§8.3). */
+export function resetWorkspace(
+  options?: RequestOptions,
+): Promise<WorkspaceResetView> {
+  return requestJson<WorkspaceResetView>("/workspaces/current/reset", {
+    ...options,
+    method: "POST",
+  });
 }

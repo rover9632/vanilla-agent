@@ -216,6 +216,13 @@ export function Sidebar() {
         </div>
 
         <footer className="border-t border-stone-200 px-3 py-2.5 text-xs">
+          <Link
+            href="/workspace"
+            onClick={close}
+            className="mb-2 flex items-center gap-1.5 rounded-md border border-stone-200 bg-stone-50 px-2 py-1.5 font-medium text-stone-700 hover:bg-stone-200"
+          >
+            <span aria-hidden>▸</span> Workspace files
+          </Link>
           <p
             className="truncate text-stone-700"
             title={user?.email ?? undefined}
