@@ -27,9 +27,10 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect } from "react";
 
 import { WorkspaceFileTree } from "@/components/WorkspaceFileTree";
+import { WorkspacePreviewPane } from "@/components/WorkspacePreviewPane";
 import { WorkspaceStatusBar } from "@/components/WorkspaceStatusBar";
-import { workspaceFileUrl } from "@/lib/api";
 import { useSession } from "@/lib/useSession";
+import { useWorkspacePreview } from "@/lib/useWorkspacePreview";
 import { useWorkspaceState } from "@/lib/useWorkspaceState";
 import { useWorkspaceTree } from "@/lib/useWorkspaceTree";
 
@@ -55,6 +56,7 @@ function WorkspaceInner() {
   const searchParams = useSearchParams();
   const selected = authed ? searchParams.get("path") : null;
   const tree = useWorkspaceTree(authed, selected);
+  const preview = useWorkspacePreview(selected);
 
   // A redirect (not a thread navigation): same shape as the root signpost and
   // the sidebar sign-out, which also use `router.replace`. The `router.push`
@@ -174,16 +176,7 @@ function WorkspaceInner() {
               >
                 ← files
               </Link>
-              {/* Preview triage renders in T17.9; the download works already. */}
-              <div className="flex items-center gap-3 text-xs text-stone-500">
-                <span className="font-mono">{selected}</span>
-                <a
-                  href={workspaceFileUrl(selected)}
-                  className="text-sky-700 hover:underline"
-                >
-                  download
-                </a>
-              </div>
+              <WorkspacePreviewPane path={selected} view={preview} />
             </>
           ) : (
             <p className="text-xs text-stone-400">select a file to preview</p>

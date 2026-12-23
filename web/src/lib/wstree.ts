@@ -226,6 +226,12 @@ const DOWNLOAD_ONLY_EXTENSIONS: ReadonlySet<string> = new Set([
   "svg",
 ]);
 
+/** The web-asset half of the download-only set (pane copy reads this rather
+ *  than re-listing extensions — one author for the classification). */
+export function isWebAsset(path: string): boolean {
+  return DOWNLOAD_ONLY_EXTENSIONS.has(fileExtension(path));
+}
+
 export function classifyPreview({
   preview,
   failureStatus,

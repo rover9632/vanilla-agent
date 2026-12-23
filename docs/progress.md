@@ -19,6 +19,7 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.117**：**T17.9 ✅**。预览面板：`useWorkspacePreview`（**按 path 键控**的结果/失败存储——换选时旧路径的迟到响应永不涂新面板）、`WorkspacePreviewPane`（`classifyPreview` 六类各达唯一渲染器：markdown→`<Markdown>`、code→`CodeBlock`、text→`<pre>`、image→`<img src=workspaceFileUrl>`、html·svg→web-asset 下载卡、binary→下载卡、413→超限卡；失败=红条+retry；空文件是空视图不是失败）。见 §2 T17.9 行。
 - **2026-12-23 r3.116**：**T17.8 ✅**。文件树面板：`useWorkspaceTree`（每目录 attempt 戳、展开态**派生**自 URL∪用户 toggle 而非 effect 同步——两条 react-hooks 规则逼出的正确形状，成文在模块头）、`WorkspaceFileTree`（递归 presentational：dir=toggle 按钮、file=`<Link href="?path=">`+⬇、symlink/other=inert）、页面接 `useSearchParams`（Suspense 包裹）、头部 Refresh=status+树双刷、窄屏单栏按 `?path=` 切换、`← files` 清串。见 §2 T17.8 行。
 - **2026-12-23 r3.115**：**T17.7 ✅**。前端地基：顶层 `/workspace` 页（自有 chrome，session 门 + unreachable 屏同 root 指路页；`← Chat` 与 Sidebar 页脚 `Workspace files` 双向 `<Link>`）、`lib/api.ts` 五包装（`getWorkspaceState`/`listWorkspaceFiles`/`getWorkspacePreview`/`resetWorkspace` + 纯串 `workspaceFileUrl`）、纯模块 `lib/wstree.ts`（折叠分页/深链祖先/classifyPreview 分诊/formatSize/reset 状态机/sandboxTone）、`useWorkspaceState`（克隆 useCapabilities 的 stamped-race 形状）、`WorkspaceStatusBar`。两栏占位待 T17.8/T17.9 填。见 §2 T17.7 行。
 - **2026-12-23 r3.114**：**T17.6 ✅**。`POST /workspaces/current/reset` 落地（`WorkspaceResetView` 入 WIRE，`api.ts` +6 行）：stop 先行（活容器可在清扫中途重建文件），基底故障不挡扫（`container=unknown` 而文件照清）；`_wipe_dir_except` 纯 walker——symlink 删链本身（`os.unlink` 永不跟随末段）、目录自底向上 rmdir、深度帽 64 处**整枝停手**（未知形状上部分拆除比诚实拒绝更糟）；顶层保留 `attachments/`（行与字节都归 housekeeper，ADR-016），零 DB 写；`WRITE_ROUTES` 入册（运行时事实写、名不含禁词，守卫原样通过）。见 §2 T17.6 行。
@@ -27,6 +28,15 @@
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.9：预览面板 —— 六类分诊各达唯一渲染器
+
+- **任务要求**：§9 T17.9 行——markdown/code/image 分诊渲染，html·svg·binary·超限走下载卡片。
+- **实现**（`web/`）：
+  - **`useWorkspacePreview`**：与 `useWorkspaceState` 的 stamped 形状不同处在于**键控对象**——result/failure 各携带自己那次 fetch 的 path，只有 `path === 当前选中` 才算 live：换选是本页的常态事件，旧路径的迟到响应必须永不涂新面板（effect teardown 的 `live` 旗标管反方向：卸载即哑）。失败存 `ApiFailure.status`——413 不是要道歉的失败，是"这文件超预算"的事实，分类器要靠它落超限卡。
+  - **`WorkspacePreviewPane`**：头部只显具名类型字段（basename/size/mtime/download——workspace 相对路径留在 URL 里，画布上不出现，与树同一拼写纪律）；主体按 `classifyPreview` 分派六路，**没有一路把文件内容注入 markup**：markdown 走 `<Markdown>`（react-markdown 无 `rehype-raw`，文件里的 `<img onerror>`/`<script>` 以文本呈现——测试用对抗性正文钉住）；code 走既有 `CodeBlock`（扩展名作语言签）；纯文本 `<pre>`；image `<img src={workspaceFileUrl}>`（cookie-authed、attachment 字节在 `<img>` 里正常渲染，MessageRow 先例；`<Image>` 不适用成文注释——原字节预览不要优化器回合）；html/svg 走 **web-asset 下载卡（连源码视图都不给）**、binary 走普通下载卡、413 走超限卡；其余=红条+retry。空文件=空视图（text-class 判定看 `view.data !== null` 而非 text 真值——`""` 是合法内容不是失败）。
+  - **页面**：右栏占位替换为 `<WorkspacePreviewPane path={selected} view={preview}/>`，窄屏"← files"保留。
+- **验证**：`workspace-preview-pane.test.tsx` 静态标记 9 例（头部三件+下载 URL、markdown 解析且对抗正文零注入、code 语label、**空文件不混入失败条**、image 指 `/file`、413→超限卡、binary vs html·svg 两种下载卡文案分家、失败红条+retry、loading `aria-busy`）。`make web-check` 全绿（vitest 392 例 18 文件、eslint 0、`next build` 通过）。
 
 ### M17 T17.8：文件树面板 —— 展开态派生自 URL，fetch 编排带戳
 
