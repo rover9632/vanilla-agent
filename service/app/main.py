@@ -50,7 +50,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from fastapi import APIRouter, FastAPI
 from starlette.types import Receive, Scope, Send
@@ -72,6 +72,7 @@ from app.api.messages import build_router as build_messages_router
 from app.api.runs import build_router as build_runs_router
 from app.api.stream import build_router as build_stream_router
 from app.api.threads import build_router as build_threads_router
+from app.api.workspaces import build_router as build_workspaces_router
 from app.auth.csrf import CsrfMiddleware
 from app.auth.deps import SessionAuthMiddleware
 from app.auth.registration import RegistrationService
@@ -104,7 +105,7 @@ from app.mcp.clients import MCPClients
 from app.mcp.elicitation import Elicitations
 from app.permissions.grants import SessionGrantStore
 from app.permissions.thread_modes import ThreadModeStore
-from app.sandbox.base import sandbox_limits
+from app.sandbox.base import Sandbox, sandbox_limits
 from app.sandbox.docker import DockerSandbox, ProbeReport
 from app.workspace.attachments import AttachmentHousekeeper, SweepReport
 
@@ -238,6 +239,7 @@ async def build_runtime(
     env: EnvSettings | None = None,
     environ: dict[str, str] | None = None,
     client_factory: ClientFactory | None = None,
+    sandbox: object | None = None,
 ) -> Runtime:
     """Order-sensitive boot (see the module docstring's pipeline).
 
@@ -255,6 +257,15 @@ async def build_runtime(
     money or touch a network to drive a run. Nothing is built at boot either way —
     :class:`app.agent.assembly.ProviderClients` is lazy, so a deployment with no key
     still boots and fails on the first run instead of at startup.
+
+    ``sandbox`` replaces the *posture decision* of :func:`_build_sandbox` with a
+    caller-built seam (the M17 workspace routes' status/reset surface is tested
+    against :class:`app.sandbox.fake.FakeSandbox` without a docker daemon — the
+    same reasoning as ``client_factory``: the hermetic gate must not reach for a
+    container runtime). Production passes nothing; when one is injected,
+    ``sandbox_probe`` stays ``None`` and the docker-only lifecycle parts (the
+    reload hook here, reconcile/housekeeping in the lifespan) narrow it away by
+    type — an injected double opts out of substrate bookkeeping.
     """
     configure_logging()
     env = env if env is not None else load_env()
@@ -436,13 +447,21 @@ async def build_runtime(
     #    T11.3: registries ask the bridge for each generation's connected MCP
     #    tools; the bridge holds no state of its own beyond the manager.
     registries = ToolRegistries(mcp=McpToolBridge(mcp))
-    sandbox, sandbox_probe = await _build_sandbox(env, store)
+    if sandbox is None:
+        sandbox, sandbox_probe = await _build_sandbox(env, store)
+    else:
+        # Injected seam (test double): the posture decision is the caller's.
+        sandbox_probe = None
 
     # 5c. The reload hook that keeps the sandbox honest (docs/sandbox.md §5): limits
     # are read per generation elsewhere, so a ``SIGHUP`` that changes
     # ``max_live_containers``/``idle_ttl_s``/``network_mode`` has to reach this object
     # or the capacity gate and the reaper keep serving the boot-time numbers forever.
-    _wire_sandbox_reload(reloader, store, sandbox)
+    # Narrowed by type exactly like the lifespan's reconcile: the hook speaks to the
+    # docker substrate, not to an injected seam double.
+    _wire_sandbox_reload(
+        reloader, store, sandbox if isinstance(sandbox, DockerSandbox) else None
+    )
 
     assembler = RunAssembler(
         store,
@@ -613,10 +632,16 @@ async def create_app(
     env: EnvSettings | None = None,
     environ: dict[str, str] | None = None,
     client_factory: ClientFactory | None = None,
+    sandbox: object | None = None,
 ) -> FastAPI:
     """Build the fully-assembled FastAPI app. Awaiting this boots everything."""
     return _build_asgi(
-        await build_runtime(env=env, environ=environ, client_factory=client_factory)
+        await build_runtime(
+            env=env,
+            environ=environ,
+            client_factory=client_factory,
+            sandbox=sandbox,
+        )
     )
 
 
@@ -681,6 +706,20 @@ def _build_asgi(runtime: Runtime) -> FastAPI:
             AttachmentRepo(runtime.db),
             data_dir=runtime.env.data_dir,
             get_limits=lambda: runtime.store.current.settings.attachments,
+        )
+    )
+    # M17's workspace pair: the §7 browse surface over the user's own
+    # workspace directory (host-side bytes of ADR-006) plus the reset
+    # verb. Both facts are live-read — posture from the snapshot
+    # generation, substrate from the seam, which is ``None`` under
+    # SANDBOX_MODE=off and a non-docker double under the M17 tests; the
+    # routes degrade to an honest ``disabled``/``unknown`` view rather
+    # than 500ing, because the file list needs no container at all.
+    api.include_router(
+        build_workspaces_router(
+            data_dir=runtime.env.data_dir,
+            get_sandbox=lambda: cast(Sandbox | None, runtime.sandbox),
+            get_limits=lambda: runtime.store.current.settings.sandbox,
         )
     )
     api.include_router(

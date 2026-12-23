@@ -99,6 +99,7 @@ from app.api import (
     messages,
     runs,
     threads,
+    workspaces,
 )
 from app.core.errors import VALIDATION_FAILED_CODE, AppError
 from app.hitl.interrupts import Interrupt
@@ -230,6 +231,11 @@ WIRE: tuple[Wire, ...] = (
     # (not a generated type); this is the response the composer keeps and the
     # message body later references by `attachment_id`.
     Wire(attachments.AttachmentView, "response"),
+    # Workspace browse (M17/T17.3): the status view the page header renders.
+    # The raw-bytes route has no response model on purpose (streams a file),
+    # and the later shapes (file page / preview / reset view) join this block
+    # as their endpoints land.
+    Wire(workspaces.WorkspaceStateView, "response"),
     # Interrupts (T8.2): the badge page and the resolve pair.
     Wire(interrupts.InterruptPage, "response"),
     Wire(interrupts.ResolveBody, "request"),

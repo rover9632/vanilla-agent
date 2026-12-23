@@ -548,3 +548,13 @@ export interface ToolCallStartedPayload {
   call_id: string | null;
   name: string | null;
 }
+
+export interface WorkspaceStateView {
+  sandbox: "disabled" | "absent" | "running" | "stopped" | "unknown";
+  image: string;
+  network_mode: string;
+  container_ref: string | null;
+  idle_ttl_s: number;
+  max_live_containers: number;
+  root_exists: boolean;
+}

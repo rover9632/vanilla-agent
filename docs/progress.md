@@ -19,8 +19,19 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.3：`GET /workspaces/current` —— 状态读活缝，配置读快照
+
+- **任务要求**：§9 T17.3 行——路由骨架 + 状态端点 + WIRE/gen-ts + 单测；`None`→`disabled`、`SandboxError`→`unknown` 均 200，读零副作用。
+- **实现**：
+  - 新 `app/api/workspaces.py`：`WorkspaceStateView{sandbox: 5 态 Literal, image, network_mode, container_ref?, idle_ttl_s, max_live_containers, root_exists}`。两分权威——**presence 来自缝**（`Sandbox.state()`，`Runtime.sandbox` 是 `object | None` 的鸭型字段，消费端在 main.py 一处 `cast(Sandbox | None, …)` 收窄），**image/network/TTL/容量来自活配置快照**（`get_limits=lambda: runtime.store.current.settings.sandbox`，attachments 先例；SIGHUP 后下一请求即见新数——文档口径 docs/sandbox.md §5"新容器才吃新 image/network"写进字段注）。`resolve_sandbox_image(cfg.image_tag)` 与运行侧同源。
+  - 降级两态都是 200：`get_sandbox()` 为 `None`→`disabled`（declared-off 与探针失败降级共享同一答案，与 `_build_sandbox` 的日志分级不同——视图不装失败）；`state()` 抛 `SandboxError`→`unknown`，**docker 原话不进 body**（断言"secret"不出现在响应文本）。
+  - `root_exists` 纯读 `paths.root.is_dir()`；全程 `ensure=False`。main.py 挂载在 attachments 块后；`build_runtime`/`create_app` 加 `sandbox: object | None = None` 注入参并成文（生产不传；注入时 `sandbox_probe=None`、reload 钩子按 `isinstance(DockerSandbox)` 收窄——与 lifespan 的 reconcile 守卫同型）。
+  - WIRE：`WorkspaceStateView` 注册（codegen 完整性守卫按 booted 路由枚举自动咬合）；`make gen-ts` 出 `api.ts` +10 行（closed union、可空 ref 形状）。本片无新 POST，`WRITE_ROUTES` 不动。
+- **验证**：新 `tests/unit/test_api_workspaces.py` 5 例（off→`disabled` 且 `data_dir/workspaces` 不存在=零写副作用、匿名 401、注入 FakeSandbox 的 absent→ensure→`running`+`fake-<uid>` ref、release 后视图仍 `running`（release≠death 走到 HTTP 面）、`_Broken.state()` 抛 `SandboxDaemonError`→`unknown` 且错误文本不入 body；配置字段只钉类型与区间不钉运维值，§10 规则）；全仓 hermetic 套 exit 0；`make lint` 全绿（ruff、pyright `app/` 0 error、config-check 0 error、gen-ts 无漂移 560 行）。
 
 ### M17 T17.2：`app/workspace/media.py` —— 图片判定单一作者
 
