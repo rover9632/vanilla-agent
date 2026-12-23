@@ -572,6 +572,12 @@ export interface WorkspacePreview {
   text: string | null;
 }
 
+export interface WorkspaceResetView {
+  removed_entries: number;
+  container: "disabled" | "stopped" | "absent" | "unknown";
+  kept: string[];
+}
+
 export interface WorkspaceStateView {
   sandbox: "disabled" | "absent" | "running" | "stopped" | "unknown";
   image: string;

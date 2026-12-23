@@ -54,6 +54,7 @@ from app.auth.deps import AuthedPrincipal
 from app.config.schema import NetworkMode, SandboxConfig
 from app.core.errors import InvalidRequestError, NotFoundError, PayloadTooLargeError
 from app.sandbox.base import Sandbox, SandboxError, resolve_sandbox_image
+from app.workspace.attachments import ATTACHMENTS_DIR_NAME
 from app.workspace.media import (
     OCTET_STREAM,
     SNIFF_HEAD_BYTES,
@@ -136,6 +137,107 @@ LIST_MAX_PAGE: Final = 200
 #: of it"); images are exempt because their bytes stream via ``/file``
 #: with constant server memory.
 PREVIEW_TEXT_MAX_BYTES: Final = 512 * 1024
+
+#: Reset's keep-list: the top-level ``attachments/`` directory survives
+#: (ADR-016 gives the AttachmentHousekeeper sole authorship of attachment
+#: lifecycle, and message history re-reads those bytes every turn —
+#: wiping them here would rot downloads and replays while the rows go on
+#: claiming they exist). Depth cap bounds one adversarial symlink-loop
+#: shape no real workspace tree needs.
+RESET_KEEP: Final = frozenset({ATTACHMENTS_DIR_NAME})
+RESET_MAX_DEPTH: Final = 64
+
+
+class WorkspaceResetView(BaseModel):
+    """The reset report: what the sweep removed, what became of the
+    container, what is deliberately kept.
+
+    ``removed_entries`` counts successful removals only — an entry the
+    agent deleted concurrently is not a failure, and one we could not
+    unlink (permission weirdness on our own tree) is logged, not
+    lied about. ``container`` mirrors the §7 status vocabulary minus
+    ``running``/``stopped`` (post-stop those read ``absent``); a docker
+    outage yields ``unknown`` **while the file sweep still ran** — the
+    wipe must not depend on the substrate answering.
+    """
+
+    removed_entries: int
+    container: Literal["disabled", "stopped", "absent", "unknown"]
+    kept: list[str]
+
+
+def _wipe_tree(path: Path, depth: int) -> int:
+    """Remove everything under *path* (never the directory itself),
+    recursing at most ``RESET_MAX_DEPTH``. No component traversed is a
+    symlink — links are unlinked at the entry, never followed — so the
+    lexical path equals the real path at every step: containment is by
+    construction, the same doctrine as ``resolve_entry_within``.
+    """
+    removed = 0
+    try:
+        entries = list(os.scandir(path))
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        log.warning(
+            "workspace wipe could not scan (errno %s)", getattr(exc, "errno", None)
+        )
+        return 0
+    for entry in entries:
+        removed += _remove_entry(entry, depth)
+    return removed
+
+
+def _remove_entry(entry: os.DirEntry[str], depth: int) -> int:
+    try:
+        if entry.is_symlink():
+            # The LINK is the entry the user owns; its target — inside or
+            # out — is not theirs to delete by naming the link. os.unlink
+            # never follows the final component.
+            os.unlink(entry.path)
+            return 1
+        if entry.is_dir(follow_symlinks=False):
+            if depth >= RESET_MAX_DEPTH:
+                # Bounded: leave the subtree (counted 0) rather than risk
+                # a stack runaway on a pathological tree.
+                log.warning("workspace wipe hit the depth cap")
+                return 0
+            inner = _wipe_tree(Path(entry.path), depth + 1)
+            # rmdir only succeeds once the inner sweep emptied it; a
+            # surviving protected/failed entry keeps the dir alive and
+            # the OSError below records the miss.
+            os.rmdir(entry.path)
+            return inner + 1
+        os.unlink(entry.path)
+        return 1
+    except FileNotFoundError:
+        return 0  # raced with the agent's own delete: not a failure
+    except OSError as exc:
+        log.warning(
+            "workspace wipe left an entry (errno %s)", getattr(exc, "errno", None)
+        )
+        return 0
+
+
+def _wipe_dir_except(root: Path, keep: frozenset[str]) -> int:
+    """Top level: skip ``keep`` names, remove the rest (recursively).
+    A missing root (never provisioned) is a no-op success."""
+    if not root.is_dir():
+        return 0
+    removed = 0
+    try:
+        entries = list(os.scandir(root))
+    except OSError as exc:
+        log.warning(
+            "workspace wipe could not scan the root (errno %s)",
+            getattr(exc, "errno", None),
+        )
+        return 0
+    for entry in entries:
+        if entry.name in keep:
+            continue
+        removed += _remove_entry(entry, 1)
+    return removed
 
 
 class WorkspacePreview(BaseModel):
@@ -561,6 +663,48 @@ def build_router(
                 "Cache-Control": "private, no-cache",
                 "X-Content-Type-Options": "nosniff",
             },
+        )
+
+    @router.post("/workspaces/current/reset", response_model=WorkspaceResetView)
+    async def reset_workspace(principal: AuthedPrincipal) -> WorkspaceResetView:
+        """§7's reset: stop the container, then wipe the workspace files
+        — keeping the top-level ``attachments/`` (rows and bytes alike,
+        the housekeeper's exclusive territory per ADR-016) and writing no
+        DB rows. 200 always, idempotent: a second reset over an emptied
+        root reports ``removed_entries=0``.
+
+        Ordering is a decision: stop FIRST (a live container's shell
+        could otherwise re-create files mid-wipe — and a run this needs
+        no coordination point for: the container is gone and the idle TTL
+        was never the guard), and a substrate failure never blocks the
+        file sweep — ``container=unknown`` reports that honestly while
+        the bytes are still swept. A concurrently-running host-side fs
+        tool CAN re-create entries after the wipe; that is the documented
+        limit of what this page resets (the run surface is cancel's job),
+        not a race to paper over here.
+
+        The POST rides the CSRF middleware like every unsafe method
+        (§8.3); it joins the pinned write surface in
+        ``test_permissions_grants.WRITE_ROUTES`` — a runtime-facts write
+        with no word of grant/permission/rule in it, same reading as the
+        staged-upload entry.
+        """
+        ws = WorkspacePaths.for_user(data_dir, principal.user_id, ensure=False)
+        container: Literal["disabled", "stopped", "absent", "unknown"] = "disabled"
+        sandbox = get_sandbox()
+        if sandbox is not None:
+            try:
+                existing = await sandbox.state(ws)
+                await sandbox.stop(ws)
+                container = "absent" if existing.state == "absent" else "stopped"
+            except SandboxError:
+                # Substrate down: nothing to stop, but the sweep below
+                # does not depend on docker (and the next boot's
+                # reconcile adopts-or-reaps whatever comes back).
+                container = "unknown"
+        removed = await asyncio.to_thread(_wipe_dir_except, ws.root, RESET_KEEP)
+        return WorkspaceResetView(
+            removed_entries=removed, container=container, kept=sorted(RESET_KEEP)
         )
 
     return router

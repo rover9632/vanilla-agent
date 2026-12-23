@@ -37,10 +37,12 @@ from http_app import (
     Session,
     close_live_streams,
     hermetic_environ,
+    new_thread,
     open_client,
     sign_in,
 )
 
+from app.api.workspaces import RESET_MAX_DEPTH
 from app.main import create_app
 from app.sandbox.base import SandboxDaemonError
 from app.sandbox.fake import FakeSandbox, fake_limits
@@ -50,6 +52,12 @@ from app.workspace.paths import WorkspacePaths
 async def _user_id(user: Session) -> str:
     me = await user.get("/auth/me")
     assert me.status_code == 200, me.text
+    # `/auth/me` is a CSRF issuance point (§8.3): it rotates the cookie,
+    # so re-read the jar or every later write fails double-submit for the
+    # wrong reason (the attachments suite's `who()` does the same).
+    rotated = user.client.cookies.get("vanilla_csrf")
+    if rotated:
+        user.token = rotated
     user_id: str = me.json()["user"]["user_id"]
     return user_id
 
@@ -606,4 +614,140 @@ class TestDownloadFile:
             for bad, expected in (("notes", 400), ("gone", 404), ("../a", 404)):
                 response = await get_file(user, path=bad)
                 assert response.status_code == expected, (bad, response.text)
+            await user.client.aclose()
+
+
+class TestReset:
+    async def test_wipes_keeps_attachments_survives_rows_and_is_idempotent(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "rst@example.test")
+            user_id = await _user_id(user)
+            thread_id = await new_thread(user)
+            png = b"\x89PNG\r\n\x1a\n" + b"pic" * 10
+            up = await user.client.post(
+                f"{API}/threads/{thread_id}/attachments",
+                files={"file": ("pic.png", png, "image/png")},
+                headers={"X-CSRF-Token": user.token},
+            )
+            assert up.status_code == 201, up.text
+            aid = up.json()["attachment_id"]
+            seed(env, user_id, files={"pwgen.py": b"print(1)", ".dot": b"d"})
+            (WorkspacePaths.for_user(env.data_dir, user_id).root / "deep/nest").mkdir(
+                parents=True, exist_ok=True
+            )
+
+            response = await user.post("/workspaces/current/reset")
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["kept"] == ["attachments"]
+            assert body["container"] == "disabled"  # no seam in the off env
+            assert body["removed_entries"] >= 4  # 2 files + .dot + 2 dirs
+
+            listing = (await get_files(user, path=".")).json()
+            assert _names(listing) == ["attachments"]  # only the keep survives
+            # ADR-016: the housekeeper's bytes and rows both outlive reset.
+            fetched = await user.get(f"/threads/{thread_id}/attachments/{aid}")
+            assert fetched.status_code == 200
+            assert fetched.content == png
+
+            again = (await user.post("/workspaces/current/reset")).json()
+            assert again["removed_entries"] == 0  # idempotent over empty root
+            await user.client.aclose()
+
+    async def test_symlink_out_target_is_untouched(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "sym@example.test")
+            user_id = await _user_id(user)
+            victim = env.data_dir.parent / "innocent.bin"
+            victim.write_bytes(b"do-not-touch")
+            seed(env, user_id, files={"a.txt": b"x"}, links={"out": str(victim)})
+            body = (await user.post("/workspaces/current/reset")).json()
+            assert body["removed_entries"] == 2  # a.txt AND the link entry
+            assert victim.read_bytes() == b"do-not-touch"
+            assert not (
+                WorkspacePaths.for_user(env.data_dir, user_id).root / "out"
+            ).exists()
+            await user.client.aclose()
+
+    async def test_depth_cap_refuses_to_run_away(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "deep@example.test")
+            user_id = await _user_id(user)
+            ws = seed(env, user_id, files={})
+            deep = ws.root
+            for _ in range(RESET_MAX_DEPTH + 3):
+                deep = deep / "d"
+            deep.mkdir(parents=True)
+            (deep / "bottom.txt").write_bytes(b"b")
+            body = (await user.post("/workspaces/current/reset")).json()
+            # Over the cap the sweep STOPS (removes nothing above the wall
+            # either — partial demolition of an unknown shape is worse than
+            # an honest refusal). The tree survives intact.
+            assert body["removed_entries"] == 0
+            assert (deep / "bottom.txt").read_bytes() == b"b"
+            await user.client.aclose()
+
+    async def test_container_reports_stop_truth(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        fake = FakeSandbox(limits=fake_limits())
+        async with booted_with(env, provider, sandbox=fake) as app:
+            user = await sign_in(open_client(app), "ctr@example.test")
+            user_id = await _user_id(user)
+            # Absent container -> "absent", no phantom "stopped" claim.
+            first = (await user.post("/workspaces/current/reset")).json()
+            assert first["container"] == "absent"
+            assert fake.stopped_users() == ()
+
+            seed(env, user_id, files={"keep-me-out.txt": b"x"})
+            await fake.ensure(WorkspacePaths.for_user(env.data_dir, user_id))
+            second = (await user.post("/workspaces/current/reset")).json()
+            assert second["container"] == "stopped"
+            assert second["removed_entries"] == 1
+            assert fake.stopped_users() == (user_id,)
+            assert (await user.get("/workspaces/current")).json()["sandbox"] == (
+                "absent"
+            )
+            await user.client.aclose()
+
+    async def test_substrate_failure_still_wipes(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        class _Down:
+            stopped = False
+
+            async def state(self, ws: WorkspacePaths) -> Any:
+                raise SandboxDaemonError("down")
+
+            async def stop(self, ws: WorkspacePaths) -> None:
+                _Down.stopped = True  # must never be reached after state() fails
+
+        async with booted_with(env, provider, sandbox=_Down()) as app:
+            user = await sign_in(open_client(app), "sub@example.test")
+            user_id = await _user_id(user)
+            seed(env, user_id, files={"x.txt": b"x"})
+            body = (await user.post("/workspaces/current/reset")).json()
+            assert body["container"] == "unknown"
+            assert body["removed_entries"] == 1  # docker's outage is no excuse
+            assert _Down.stopped is False
+            await user.client.aclose()
+
+    async def test_requires_csrf_and_never_provisions(
+        self, env: Any, provider: ProviderFactory
+    ) -> None:
+        async with booted_with(env, provider) as app:
+            user = await sign_in(open_client(app), "sec@example.test")
+            refused = await user.post("/workspaces/current/reset", csrf=False)
+            assert refused.status_code == 403, refused.text
+            ok = await user.post("/workspaces/current/reset")
+            assert ok.status_code == 200
+            assert ok.json()["removed_entries"] == 0
+            # A reset over an unprovisioned root creates nothing either.
+            assert not (env.data_dir / "workspaces").exists()
             await user.client.aclose()

@@ -19,11 +19,22 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.114**：**T17.6 ✅**。`POST /workspaces/current/reset` 落地（`WorkspaceResetView` 入 WIRE，`api.ts` +6 行）：stop 先行（活容器可在清扫中途重建文件），基底故障不挡扫（`container=unknown` 而文件照清）；`_wipe_dir_except` 纯 walker——symlink 删链本身（`os.unlink` 永不跟随末段）、目录自底向上 rmdir、深度帽 64 处**整枝停手**（未知形状上部分拆除比诚实拒绝更糟）；顶层保留 `attachments/`（行与字节都归 housekeeper，ADR-016），零 DB 写；`WRITE_ROUTES` 入册（运行时事实写、名不含禁词，守卫原样通过）。见 §2 T17.6 行。
 - **2026-12-23 r3.113**：**T17.5 ✅**。`GET …/preview` + `GET …/file` 落地（`WorkspacePreview` 入 WIRE，`api.ts` +9 行）：kind 判定证据优先——magic 定 image（尺寸/名不限，字节走 `/file` 常数内存）、head NUL/UTF-8 解码失败定 binary、其余 text（`utf-8-sig` 剥 BOM，整份或 413 绝不截断）；`/file` 恒 `attachment` + `nosniff` + `private, no-cache`（HTML/SVG 无内联路径）；S_ISREG 门在 open 之前（fifo=挂死即拒绝，400 挡下）；读盘经 `asyncio.to_thread`（fs.py/artifacts.py 同形，ASYNC230）。见 §2 T17.5 行。
 - **2026-12-23 r3.112**：**T17.4 ✅**。`GET /workspaces/current/files` 落地（`WorkspaceFileEntry`/`WorkspaceFilePage` 入 WIRE，`api.ts` +14 行）：门=fs 工具 `list_dir` 同一扇门（`resolve(include_root=True)`）；caller 拼写先 `posixpath.normpath` 规范化，echo 与子路径同一规范形（UI map key 不分叉）；坏 cursor 解码**先于一切早退**（空目录也不能吞掉"截断 URL"信号，测试钉住）；缺失→404 家族、既有文件→400（自己的字节没有 oracle 要藏）。见 §2 T17.4 行。
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.6：`POST /workspaces/current/reset` —— stop 先行，链不伤的诚实清扫
+
+- **任务要求**：§9 T17.6 行——stop 容器 + 清文件（保留 `attachments/`）、幂等 200、WRITE_ROUTES 入册。
+- **实现**（`app/api/workspaces.py`）：
+  - **次序即设计**：`state()`→`stop()` 走在清扫之前（活容器的 shell 能在清扫中途重建文件；先停则重建窗口只剩 host 侧 fs 工具，而那需要活跃 run——取消是 run 面的职责，本页不做协调点，成文为已知边界）。`SandboxError` 只降级报告（`container=unknown`），**文件清扫不依赖 docker 回答**；未接线→`disabled`；state 说 absent→`absent`（不谎报"停了个容器"）。
+  - **纯 walker**：`_wipe_dir_except(root, RESET_KEEP)` 顶层跳过 `attachments/`，其余 `_remove_entry`——symlink `os.unlink` 链本身（目标内外皆不碰：末段永不跟随，与 `resolve_entry_within` 同一教义）；真目录先递归再 rmdir（子项失败→ENOTEMPTY→目录留下、计数诚实）；`FileNotFoundError` 静默（与 agent 并发删除不是故障）、其余 OSError 计数不谎报；深度 ≥64 **整枝停手**（返回 0，不部分拆除）。扫过的路径组件永不含符号链接 ⇒ 词法路径=真实路径，包含性由构造成立。`removed_entries` 只数成功删除。
+  - `kept=["attachments"]` 随响应回显（对话框文案有出处）；零 DB 写（attachment 行、workspace 表都不动——housekeeper 独占附件生命周期，ADR-016）；缺根 no-op 且不建目录；`to_thread` 包住清扫（ASYNC230 同前）。
+  - 守卫：`WRITE_ROUTES += "POST /workspaces/current/reset"`（注释同 staged-upload 读法：运行时事实写，禁词零命中）；`WorkspaceResetView` 入 WIRE。
+- **验证**：`test_api_workspaces.py` 新增 6 例（真上传流附件 reset 后 GET 仍 200 且字节同、根只剩 `attachments`、二次 reset `removed_entries=0`；**外指链删除而目标完好**=决定性安全用例；深度帽下整树无损且计数 0；FakeSandbox absent→不谎报 / ensure 后→`stopped`+`stopped_users` 记账+状态端点转 absent；`_Down.state()` 抛异常→`unknown` 而文件照清且 `stop()` 未被追呼；缺 CSRF→403、无根 reset 不建目录）。全仓 hermetic exit 0；`make lint` 全绿（gen-ts 无漂移 589 行）。测试期一处真修：`_user_id` 读 `/auth/me` 会轮换 CSRF cookie，helper 随之刷新 token（attachments 的 `who()` 同款注释）。
 
 ### M17 T17.5：`GET …/preview` + `GET …/file` —— 证据定 kind，attachment 无例外
 

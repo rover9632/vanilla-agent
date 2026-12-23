@@ -887,6 +887,12 @@ WRITE_ROUTES: set[str] = {
     "POST /threads/{thread_id}/attachments",
     "POST /runs/{run_id}/cancel",
     "POST /interrupts/{interrupt_id}/resolve",
+    # M17/T17.6: workspace reset. Writes runtime facts only — stops the
+    # user's own container, sweeps the user's own bytes, touches no DB
+    # row (attachments/ survives for the housekeeper's exclusive
+    # lifecycle, ADR-016). No grant/mode/rule in reach, so the name check
+    # below still passes.
+    "POST /workspaces/current/reset",
 }
 
 #: The one route allowed to reach the grant store, and the shape of the difference
