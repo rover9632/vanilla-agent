@@ -192,7 +192,9 @@ function WorkspaceInner() {
           column and the URL decides which shows: no selection → the tree,
           a selection → the preview with a ← files link that clears `path`.
           The preview pane fills in T17.9. */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[18rem_1fr]">
+      {/* 30rem: long agent-generated file names must be readable without
+          hover; below md the column is full-width anyway. */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[30rem_1fr]">
         <section
           aria-label="files"
           className={`min-h-0 overflow-y-auto border-r border-stone-200 p-2 ${

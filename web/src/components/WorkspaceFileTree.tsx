@@ -127,7 +127,9 @@ function EntryRow(
           <span aria-hidden className="w-3 text-center text-stone-400">
             {open ? "▾" : "▸"}
           </span>
-          <span className="truncate">{entry.name}</span>
+          <span className="truncate" title={entry.name}>
+            {entry.name}
+          </span>
           {meta}
         </button>
         {open ? (
@@ -149,7 +151,9 @@ function EntryRow(
         <span aria-hidden className="w-3 text-center">
           {entry.kind === "symlink" ? "↗" : "·"}
         </span>
-        <span className="truncate italic">{entry.name}</span>
+        <span className="truncate italic" title={entry.name}>
+          {entry.name}
+        </span>
         {meta}
       </li>
     );
@@ -164,7 +168,9 @@ function EntryRow(
         }`}
       >
         <span aria-hidden className="w-3" />
-        <span className="truncate">{entry.name}</span>
+        <span className="truncate" title={entry.name}>
+          {entry.name}
+        </span>
         {meta}
       </Link>
       <a
