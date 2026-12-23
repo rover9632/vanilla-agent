@@ -61,6 +61,7 @@ from app.core.ids import new_id
 from app.db.attachments import AttachmentRecord, AttachmentRepo
 from app.db.threads import ThreadRepo
 from app.workspace.attachments import ATTACHMENTS_DIR_NAME
+from app.workspace.media import SNIFF_HEAD_BYTES, sniff_image_media_type
 from app.workspace.paths import WorkspacePathError, WorkspacePaths, user_id_segment
 
 #: Stream chunk for the copy loop. 64 KiB is boring on purpose: it bounds
@@ -69,21 +70,10 @@ from app.workspace.paths import WorkspacePathError, WorkspacePaths, user_id_segm
 #: the refusal fires).
 UPLOAD_CHUNK_BYTES: Final = 64 * 1024
 
-#: Magic-bytes prefixes recognized as *images* — exactly the formats the
-#: Chat Completions image modality is asked to carry (T14.6's data URLs) and
-#: the only bytes allowed the ``image/*`` label. SVG is deliberately absent:
-#: it is text with script capacity, gets no modality, and lands as its claim
-#: or octet-stream like any non-sniffed type.
-_IMAGE_SNIFFS: Final = (
-    (b"\x89PNG\r\n\x1a\n", "image/png"),
-    (b"\xff\xd8\xff", "image/jpeg"),
-    (b"GIF87a", "image/gif"),
-    (b"GIF89a", "image/gif"),
-)
-
-#: Bytes read up front for sniffing (12 covers the longest signature above
-#: and RIFF+WEBP; more costs nothing and lets the text check see NULs).
-_SNIFF_HEAD_BYTES: Final = 32
+#: The image sniff table and head size now live in
+#: :mod:`app.workspace.media` (T17.2) — one author for the image verdict,
+#: shared with the workspace browse endpoints. What stays here is the
+#: upload's own policy.
 
 #: A client self-report is trusted only inside this shape — bare ``text/*``
 #: (proved NUL-free) and three structured document types, nothing else.
@@ -126,17 +116,8 @@ def _view(rec: AttachmentRecord) -> AttachmentView:
     )
 
 
-def _sniff(head: bytes) -> str | None:
-    for signature, media in _IMAGE_SNIFFS:
-        if head.startswith(signature):
-            return media
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return "image/webp"
-    return None
-
-
 def _media_type(head: bytes, claimed: str | None) -> str:
-    sniffed = _sniff(head)
+    sniffed = sniff_image_media_type(head)
     if sniffed is not None:
         return sniffed
     if claimed:
@@ -237,8 +218,8 @@ def build_router(
                             "given_bytes": total,
                         },
                     )
-                if len(head) < _SNIFF_HEAD_BYTES:
-                    head = (head + chunk)[:_SNIFF_HEAD_BYTES]
+                if len(head) < SNIFF_HEAD_BYTES:
+                    head = (head + chunk)[:SNIFF_HEAD_BYTES]
                 digest.update(chunk)
                 os.write(fd, chunk)
         except BaseException:

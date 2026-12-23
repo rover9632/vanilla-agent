@@ -18,7 +18,17 @@
 - **2026-12-23 r3.108**：**M17（工作区浏览页）插入计划**并即刻实施 T17.1（用户诉求：一个用户可直接访问自己工作空间的页面——即 §7 表里只有规格、从未落地的 `/workspaces/current` 一族）。定案进 `plan.md` §9 M17 节：范围=**只读**浏览/预览/下载 + 沙箱状态/重置（不做上传/编辑/重命名/删除，不做 SSE 实时刷新，手动刷新）；页面为独立顶层 `/workspace`（文件管理器式），不共享 chat Sidebar、与 `/chat` 互有 `<Link>`；状态源=沙箱活缝（DB `workspace` 表今天无写者，不读不写）；reset=停容器+清空 workspace 文件、**保留顶层 `attachments/`**（ADR-016 把附件生命周期交给 housekeeper 独占，消息历史每轮重读那些字节）；`/file` 恒 `Content-Disposition: attachment` + `nosniff`（HTML/SVG 永不内联渲染）；预览上限 512 KiB 代码常量、超限 413 不截断；列表按目录懒展开 + keyset 分页（≤200/页）；读路径 `ensure=False` 永不建目录；escape/缺失同一 404、错误零宿主路径（§8.6）。
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
+- **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.2：`app/workspace/media.py` —— 图片判定单一作者
+
+- **任务要求**：§9 T17.2 行——attachments 私有的图片 sniff 表提为共享模块，`guess_media_type` 供 T17.5 下载命名/预览展示用；attachments 改 import 且行为逐字节不变。
+- **实现**：
+  - 新 `app/workspace/media.py`：`IMAGE_SIGNATURES`（png/jpeg/gif87a/gif89a）+ `sniff_image_media_type`（webp 的 RIFF@0/WEBP@8 容器检查照旧随行）+ `SNIFF_HEAD_BYTES=32` + `OCTET_STREAM` + `guess_media_type`（大小写不敏感后缀表，md/txt/csv/json/jsonl/yaml/toml/py/sh/js/css/html/xml/svg/sql 等；未列/无后缀→octet-stream）。**SVG 无 magic、永不入 sniff 表**（text with script capacity）；扩展名表只是命名（Content-Disposition/预览展示），不授权任何渲染——图片标签的唯一权威是 magic bytes。`.ts`→`text/plain`（agent workspace 里几乎总是 TypeScript；MPEG 读法经 attachment disposition 无害，注释成文）。
+  - `api/attachments.py`：删私有表与 `_sniff`，`_media_type` 与上传循环改调共享名；`_TRUSTED_CLAIMS`/`_FALLBACK_MEDIA_TYPE` 留在上传侧（claim 信任策略是上传自己的口径，workspace 场景无 client claim）。
+- **验证**：新 `tests/unit/test_workspace_media.py` 11 例（四栅格+webp、SVG 永不嗅出、签名仅认 offset 0、短头安全、代表名/大小写/未列→octet、头长覆盖全签名表）；`test_api_attachments.py` 既有 10 例零改动绿（回归网）；全仓 hermetic 套 exit 0；ruff/pyright 干净（全仓 grep 确认旧符号零残留）。
 
 ### M17 T17.1：沙箱缝 `state()`/`stop()` —— release 与 stop 自此是两件事
 
