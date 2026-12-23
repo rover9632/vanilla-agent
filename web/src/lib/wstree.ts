@@ -82,6 +82,22 @@ export function expandAncestors(path: string | null): string[] {
   return [ROOT_PATH, ...dirs];
 }
 
+/** Which directories are open: the deep link's ancestors by default, each
+ *  one overridden by an explicit user toggle (open OR close — closing a
+ *  link-seeded ancestor must stick until the user says otherwise). The root
+ *  is always open: its rows ARE the tree. Derived, never synced: the URL is
+ *  an input here, not state to mirror. */
+export function mergeExpanded(
+  ancestorPaths: string[],
+  toggled: Record<string, boolean>,
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const dir of ancestorPaths) out[dir] = true;
+  for (const [dir, open] of Object.entries(toggled)) out[dir] = open;
+  out[ROOT_PATH] = true;
+  return out;
+}
+
 /** Fold one fetched page into the directory map. `append` (Load more) keeps
  *  the entries already shown and takes the new cursor; a plain (re)load
  *  replaces them. Only `entries` concatenate — a directory is keyed by path,

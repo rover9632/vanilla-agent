@@ -9,6 +9,7 @@ import {
   formatSize,
   markFailed,
   markLoading,
+  mergeExpanded,
   nextResetPhase,
   ROOT_PATH,
   sandboxTone,
@@ -75,6 +76,23 @@ describe("expandAncestors", () => {
       "notes",
       "notes/a",
     ]);
+  });
+});
+
+describe("mergeExpanded", () => {
+  it("link ancestors open, user toggles override in both directions", () => {
+    const anc = expandAncestors("notes/a/plan.md");
+    expect(mergeExpanded(anc, {})).toEqual({
+      [ROOT_PATH]: true,
+      notes: true,
+      "notes/a": true,
+    });
+    // closing a link-seeded ancestor sticks until the user opens it again
+    expect(mergeExpanded(anc, { notes: false }).notes).toBe(false);
+    // opening a dir the link never touched
+    expect(mergeExpanded(anc, { other: true }).other).toBe(true);
+    // the root cannot be collapsed — its rows ARE the tree
+    expect(mergeExpanded(anc, { ".": false })[ROOT_PATH]).toBe(true);
   });
 });
 

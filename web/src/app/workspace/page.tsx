@@ -1,6 +1,6 @@
 "use client";
 
-/** The workspace browse page (M17 §7, T17.7 foundation).
+/** The workspace browse page (M17 §7, T17.7 foundation + T17.8 tree).
 
 A **top-level route sibling of `/chat`**, not a chat sub-panel: the workspace
 is one per-user directory shared across every thread (the identity key is the
@@ -9,12 +9,12 @@ gets its own minimal chrome (no shared sidebar — the user chose a file-manager
 feel), with `<Link>`s both directions (Chat here, Workspace in the chat
 sidebar).
 
-This slice (T17.7) is the **frame**: session gate, header, status bar, and the
-two-column grid the tree (T17.8) and preview (T17.9) panes fill. The reset
-button opens the confirmation dialog in T17.10. Nothing here reconstructs a
-server fact — every rendered field is from the typed `WorkspaceStateView`, and
-the tree/preview hold only what `listWorkspaceFiles`/`getWorkspacePreview`
-returned.
+`useSearchParams` lives in the inner component under a `Suspense` boundary —
+Next's static shell cannot be generated while the search-param read is
+unbounded, and the fallback here is the same one-frame loading state the
+session gate already paints. The selected file is the whole URL state
+(`?path=`): shareable, back-button-correct, and every row is a `<Link>`
+(the navigation doctrine `Sidebar` records — no imperative push anywhere).
 
 The gate mirrors `/chat`: an anonymous visitor is redirected to `/login` (a
 file browser with no session is a lie), and `unreachable` gets the same honest
@@ -23,18 +23,38 @@ service-down screen the root signpost shows — no empty tree dressed up as
 */
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect } from "react";
 
+import { WorkspaceFileTree } from "@/components/WorkspaceFileTree";
 import { WorkspaceStatusBar } from "@/components/WorkspaceStatusBar";
+import { workspaceFileUrl } from "@/lib/api";
 import { useSession } from "@/lib/useSession";
 import { useWorkspaceState } from "@/lib/useWorkspaceState";
+import { useWorkspaceTree } from "@/lib/useWorkspaceTree";
 
 export default function WorkspacePage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-screen items-center justify-center">
+          <p className="text-sm text-stone-500">loading…</p>
+        </main>
+      }
+    >
+      <WorkspaceInner />
+    </Suspense>
+  );
+}
+
+function WorkspaceInner() {
   const { state, user, signOut } = useSession();
   const router = useRouter();
   const authed = state === "authenticated";
   const status = useWorkspaceState(authed);
+  const searchParams = useSearchParams();
+  const selected = authed ? searchParams.get("path") : null;
+  const tree = useWorkspaceTree(authed, selected);
 
   // A redirect (not a thread navigation): same shape as the root signpost and
   // the sidebar sign-out, which also use `router.replace`. The `router.push`
@@ -66,6 +86,11 @@ export default function WorkspacePage() {
     );
   }
 
+  const refresh = () => {
+    status.retry();
+    tree.refresh();
+  };
+
   return (
     <div className="flex h-screen w-full flex-col">
       <header className="flex items-center justify-between gap-3 border-b border-stone-200 bg-stone-100 px-4 py-2.5">
@@ -77,6 +102,15 @@ export default function WorkspacePage() {
           Workspace
         </span>
         <div className="flex items-center gap-3 text-xs">
+          <button
+            type="button"
+            onClick={refresh}
+            className="rounded border border-stone-300 px-2 py-0.5 text-stone-600 hover:bg-stone-200"
+          >
+            refresh
+          </button>
+          {/* The reset verb joins in T17.10 with its confirmation dialog —
+              a button without its guard is not shipping half a decision. */}
           <span className="truncate text-stone-500" title={user?.email ?? ""}>
             {user?.email ?? ""}
           </span>
@@ -106,21 +140,54 @@ export default function WorkspacePage() {
         />
       </div>
 
-      {/* Two-column body: the file tree (T17.8) fills the left, the preview
-          pane (T17.9) the right. Below `md` they stack and the selection
-          switches which is shown (T17.8). Left empty here until those land. */}
+      {/* Two-column body (md+): tree | preview. Below `md` the two share one
+          column and the URL decides which shows: no selection → the tree,
+          a selection → the preview with a ← files link that clears `path`.
+          The preview pane fills in T17.9. */}
       <div className="grid min-h-0 flex-1 grid-cols-1 md:grid-cols-[18rem_1fr]">
         <section
           aria-label="files"
-          className="min-h-0 overflow-y-auto border-r border-stone-200 p-2 text-xs text-stone-400"
+          className={`min-h-0 overflow-y-auto border-r border-stone-200 p-2 ${
+            selected ? "hidden md:block" : "block"
+          }`}
         >
-          file list loads here (T17.8)
+          <WorkspaceFileTree
+            dirs={tree.dirs}
+            expanded={tree.expanded}
+            selectedPath={selected}
+            onToggle={tree.toggle}
+            onLoadMore={tree.loadMore}
+            onRetry={tree.retry}
+          />
         </section>
         <section
           aria-label="preview"
-          className="min-h-0 overflow-y-auto p-4 text-xs text-stone-400"
+          className={`min-h-0 overflow-y-auto p-4 ${
+            selected ? "block" : "hidden md:block"
+          }`}
         >
-          select a file to preview (T17.9)
+          {selected ? (
+            <>
+              <Link
+                href="/workspace"
+                className="mb-3 inline-block text-xs text-sky-700 hover:underline md:hidden"
+              >
+                ← files
+              </Link>
+              {/* Preview triage renders in T17.9; the download works already. */}
+              <div className="flex items-center gap-3 text-xs text-stone-500">
+                <span className="font-mono">{selected}</span>
+                <a
+                  href={workspaceFileUrl(selected)}
+                  className="text-sky-700 hover:underline"
+                >
+                  download
+                </a>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-stone-400">select a file to preview</p>
+          )}
         </section>
       </div>
     </div>

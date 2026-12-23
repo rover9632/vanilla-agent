@@ -19,6 +19,7 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.116**：**T17.8 ✅**。文件树面板：`useWorkspaceTree`（每目录 attempt 戳、展开态**派生**自 URL∪用户 toggle 而非 effect 同步——两条 react-hooks 规则逼出的正确形状，成文在模块头）、`WorkspaceFileTree`（递归 presentational：dir=toggle 按钮、file=`<Link href="?path=">`+⬇、symlink/other=inert）、页面接 `useSearchParams`（Suspense 包裹）、头部 Refresh=status+树双刷、窄屏单栏按 `?path=` 切换、`← files` 清串。见 §2 T17.8 行。
 - **2026-12-23 r3.115**：**T17.7 ✅**。前端地基：顶层 `/workspace` 页（自有 chrome，session 门 + unreachable 屏同 root 指路页；`← Chat` 与 Sidebar 页脚 `Workspace files` 双向 `<Link>`）、`lib/api.ts` 五包装（`getWorkspaceState`/`listWorkspaceFiles`/`getWorkspacePreview`/`resetWorkspace` + 纯串 `workspaceFileUrl`）、纯模块 `lib/wstree.ts`（折叠分页/深链祖先/classifyPreview 分诊/formatSize/reset 状态机/sandboxTone）、`useWorkspaceState`（克隆 useCapabilities 的 stamped-race 形状）、`WorkspaceStatusBar`。两栏占位待 T17.8/T17.9 填。见 §2 T17.7 行。
 - **2026-12-23 r3.114**：**T17.6 ✅**。`POST /workspaces/current/reset` 落地（`WorkspaceResetView` 入 WIRE，`api.ts` +6 行）：stop 先行（活容器可在清扫中途重建文件），基底故障不挡扫（`container=unknown` 而文件照清）；`_wipe_dir_except` 纯 walker——symlink 删链本身（`os.unlink` 永不跟随末段）、目录自底向上 rmdir、深度帽 64 处**整枝停手**（未知形状上部分拆除比诚实拒绝更糟）；顶层保留 `attachments/`（行与字节都归 housekeeper，ADR-016），零 DB 写；`WRITE_ROUTES` 入册（运行时事实写、名不含禁词，守卫原样通过）。见 §2 T17.6 行。
 - **2026-12-23 r3.113**：**T17.5 ✅**。`GET …/preview` + `GET …/file` 落地（`WorkspacePreview` 入 WIRE，`api.ts` +9 行）：kind 判定证据优先——magic 定 image（尺寸/名不限，字节走 `/file` 常数内存）、head NUL/UTF-8 解码失败定 binary、其余 text（`utf-8-sig` 剥 BOM，整份或 413 绝不截断）；`/file` 恒 `attachment` + `nosniff` + `private, no-cache`（HTML/SVG 无内联路径）；S_ISREG 门在 open 之前（fifo=挂死即拒绝，400 挡下）；读盘经 `asyncio.to_thread`（fs.py/artifacts.py 同形，ASYNC230）。见 §2 T17.5 行。
@@ -26,6 +27,15 @@
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.8：文件树面板 —— 展开态派生自 URL，fetch 编排带戳
+
+- **任务要求**：§9 T17.8 行——懒展开、load-more、三联、深链预展开、下载入口、窄屏切换。
+- **实现**（`web/`）：
+  - **`useWorkspaceTree`**：每目录一个 attempt 戳（`attempts.current[dir]`），晚到的 fold/mark 只在自己仍是最新尝试时才落账（useChat/useCapabilities 的同款守卫，按目录并行所以要一份/dir）。三个形状决定都由 react-hooks 编译期规则逼出并成文在模块头：**展开态是派生**（`mergeExpanded(expandAncestors(selected), toggled)`——URL 是输入不是要镜像的状态，effect 不再写 expanded）；**所有 setState 走微任务/回调**（连 markLoading 都挪进 `Promise.resolve().then`，同步 setState in effect 是被禁的形态）；种子 effect 只 `load` 未问过的目录（`undefined`=never asked），随 `dirs` 重跑但收敛。`refresh` 重刷 root+全部展开目录，`retry` 单目录重取、不动展开。
+  - **`WorkspaceFileTree`**（presentational 递归）：dir 行 = toggle `<button aria-expanded>`（展开是本地态，不进 URL）；file 行 = `<Link href="/workspace?path=…">`（导航=Link 教义，prefetch/中键免费）+ `download` 属性锚点走 `workspaceFileUrl`；**symlink/other 行 inert**（目标串服务端从不发、链接字节不由树行发起）。三联按 Sidebar 家样式：loading 保留旧行加 `aria-busy`、failed=旧行+红条 retry、空=root 说"nothing here yet — files the agent works on land here"子目录说"empty"。`next_cursor` 行 = load-more 按钮（loading 中不重复出现）。选中行高亮 `bg-stone-200`。
+  - **页面接线**：`useSearchParams` 读 `?path=`（Suspense 包裹——静态壳不能在无界 searchParams 读取下生成，fallback 就是门本来的一帧 loading）；头部 refresh = status.retry + tree.refresh 双刷；Reset 按钮刻意**缺席**到 T17.10（没有确认对话框的破坏性按钮=半个决定都不该上屏）；窄屏按 `selected` 切树/预览单栏，预览列暂显"文件名 + download"（分诊在 T17.9 填）。
+- **验证**：`workspace-file-tree.test.tsx` 静态标记 6 例（三种 kind 的 affordance、展开嵌套、failed 保旧行+红条、empty≠failed≠loading 三不相混、load-more 出现、选中高亮 + **无宿主路径可从渲染出现**）；`mergeExpanded` 并入 `wstree.test.ts`（链接祖先默认开、用户 toggle 双向覆盖、根不可折叠）。`make web-check` 全绿（vitest 383 例 17 文件、eslint/tsc/prettier、`next build` 通过）。深链落位手测留用户。
 
 ### M17 T17.7：前端地基 —— `/workspace` 页、api 包装、纯逻辑模块
 
