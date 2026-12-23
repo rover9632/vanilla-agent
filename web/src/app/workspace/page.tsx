@@ -24,15 +24,21 @@ service-down screen the root signpost shows — no empty tree dressed up as
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useEffect } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 
+import { ResetWorkspaceDialog } from "@/components/ResetWorkspaceDialog";
 import { WorkspaceFileTree } from "@/components/WorkspaceFileTree";
 import { WorkspacePreviewPane } from "@/components/WorkspacePreviewPane";
 import { WorkspaceStatusBar } from "@/components/WorkspaceStatusBar";
+import { resetWorkspace } from "@/lib/api";
+import { describe } from "@/lib/describe";
 import { useSession } from "@/lib/useSession";
 import { useWorkspacePreview } from "@/lib/useWorkspacePreview";
 import { useWorkspaceState } from "@/lib/useWorkspaceState";
 import { useWorkspaceTree } from "@/lib/useWorkspaceTree";
+import { nextResetPhase } from "@/lib/wstree";
+import type { ResetEvent, ResetPhase } from "@/lib/wstree";
+import type { WorkspaceResetView } from "@/types/generated/api";
 
 export default function WorkspacePage() {
   return (
@@ -57,6 +63,37 @@ function WorkspaceInner() {
   const selected = authed ? searchParams.get("path") : null;
   const tree = useWorkspaceTree(authed, selected);
   const preview = useWorkspacePreview(selected);
+
+  // Reset flow (T17.10): the phase machine is pure in wstree (tested);
+  // this component only dispatches events and owns the one POST — fired
+  // from the confirm button, never from an effect, so the double-send
+  // guard is the machine's job and the DOM's, not a flag's.
+  const [resetPhase, setResetPhase] = useState<ResetPhase>("idle");
+  const [resetResult, setResetResult] = useState<WorkspaceResetView | null>(
+    null,
+  );
+  const [resetError, setResetError] = useState<string | null>(null);
+  const resetEvent = useCallback((event: ResetEvent) => {
+    setResetPhase((phase) => nextResetPhase(phase, event));
+  }, []);
+  const confirmReset = useCallback(() => {
+    resetEvent("confirm"); // confirming → sending
+    resetWorkspace().then(
+      (view) => {
+        setResetResult(view);
+        setResetError(null);
+        resetEvent("ok");
+        // Full refresh behind the result card: the tree and the sandbox chip
+        // both went stale under the wipe/stop.
+        status.retry();
+        tree.refresh();
+      },
+      (cause) => {
+        setResetError(describe(cause));
+        resetEvent("fail");
+      },
+    );
+  }, [resetEvent, status, tree]);
 
   // A redirect (not a thread navigation): same shape as the root signpost and
   // the sidebar sign-out, which also use `router.replace`. The `router.push`
@@ -111,8 +148,17 @@ function WorkspaceInner() {
           >
             refresh
           </button>
-          {/* The reset verb joins in T17.10 with its confirmation dialog —
-              a button without its guard is not shipping half a decision. */}
+          <button
+            type="button"
+            onClick={() => {
+              setResetError(null);
+              setResetResult(null);
+              resetEvent("ask");
+            }}
+            className="rounded border border-red-200 px-2 py-0.5 text-red-600 hover:bg-red-50"
+          >
+            reset…
+          </button>
           <span className="truncate text-stone-500" title={user?.email ?? ""}>
             {user?.email ?? ""}
           </span>
@@ -183,6 +229,16 @@ function WorkspaceInner() {
           )}
         </section>
       </div>
+
+      <ResetWorkspaceDialog
+        phase={resetPhase}
+        result={resetResult}
+        error={resetError}
+        onAsk={() => resetEvent("ask")}
+        onCancel={() => resetEvent("cancel")}
+        onConfirm={confirmReset}
+        onClose={() => resetEvent("close")}
+      />
     </div>
   );
 }

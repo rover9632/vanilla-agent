@@ -291,6 +291,11 @@ describe("reset state machine", () => {
     expect(nextResetPhase("done", "close")).toBe("idle");
     expect(nextResetPhase("failed", "close")).toBe("idle");
   });
+  it("failed can re-arm directly (the confirmation was already given)", () => {
+    expect(nextResetPhase("failed", "ask")).toBe("confirming");
+    // done does NOT re-arm: a completed reset needs a fresh dialog session
+    expect(nextResetPhase("done", "ask")).toBe("done");
+  });
   it("ask is ignored once the flow has started", () => {
     expect(nextResetPhase("confirming", "ask")).toBe("confirming");
     expect(nextResetPhase("sending", "ask")).toBe("sending");

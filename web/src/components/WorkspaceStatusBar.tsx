@@ -94,13 +94,10 @@ export function WorkspaceStatusBar({
             : "sandbox status unavailable — files below are unaffected"}
         </span>
       ) : null}
-      <button
-        type="button"
-        onClick={onRetry}
-        className="ml-auto rounded border border-stone-300 px-1.5 py-0.5 text-stone-600 hover:bg-stone-100"
-      >
-        refresh
-      </button>
+      {/* No standalone refresh here in the ready state: the header's
+          `refresh` is its superset (status + tree), and a second button
+          doing less is noise. `onRetry` shows exactly where the house
+          style puts it — on the failed strip above. */}
     </div>
   );
 }

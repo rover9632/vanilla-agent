@@ -292,8 +292,12 @@ export function nextResetPhase(
       if (event === "fail") return "failed";
       return phase; // cancel/close ignored: the POST is in flight
     case "done":
-    case "failed":
       return event === "close" ? "idle" : phase;
+    case "failed":
+      if (event === "close") return "idle";
+      // "try again" straight from the failure card: the confirmation was
+      // already given once, re-asking would be theater.
+      return event === "ask" ? "confirming" : phase;
   }
 }
 

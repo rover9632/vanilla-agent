@@ -19,6 +19,7 @@
 - **2026-12-23 r3.109**：**T17.1 ✅**。`Sandbox` 协议加 `state()`/`stop()` + `SandboxState{state, container_ref}`（只带 substrate 事实：image/network/TTL 属部署配置，API 层从活快照读，缝里存副本=制造第二个作者）。fake 侧新增"容器台账" `_containers`：`release`=detach 与 `stop`=death 自此可分（此前 fake 只有会话账本，答不出"释放后容器仍活着"）；容量闸刻意维持数 `_live`（收紧成 docker 舰队视角不是本片的题）。docker 侧 `state`=`_discover` 标签账本读、`stop`=`_stop_remove`+reconcile 同款清账（网络档非 `none` 才 sweep）。见 §2 T17.1 行。
 
 - **2026-12-23 r3.110**：**T17.2 ✅**。图片 magic 表与嗅探头从 `api/attachments.py` 提为 `app/workspace/media.py`（`IMAGE_SIGNATURES`/`sniff_image_media_type`/`SNIFF_HEAD_BYTES` 逐字节照搬 + 新 `guess_media_type` 保守扩展名表）；attachments 改 import，行为不变（既有 sniff 用例零改动全绿）；client claim 白名单刻意留在上传侧（workspace 无 claim 可权衡）。见 §2 T17.2 行。
+- **2026-12-23 r3.118**：**T17.10 ✅**。Reset 对话框 + 结果流：`ResetWorkspaceDialog`（presentational，五相位渲染；确认卡点名"清什么/停什么/留什么"、sending 全控件禁用+scrim 不可关、done 卡引用服务端 `removed_entries`/`container`/`kept` 原文、failed 卡可直返 confirming 重试）；页面持有 `nextResetPhase` 相位与**唯一一次 POST**（confirm 按钮触发、非 effect），成功后 status+tree 双刷；头部加 `reset…` 按钮。状态机补一条转移：`failed --ask--> confirming`（确认已给过一次，再走一遍是戏）。见 §2 T17.10 行。
 - **2026-12-23 r3.117**：**T17.9 ✅**。预览面板：`useWorkspacePreview`（**按 path 键控**的结果/失败存储——换选时旧路径的迟到响应永不涂新面板）、`WorkspacePreviewPane`（`classifyPreview` 六类各达唯一渲染器：markdown→`<Markdown>`、code→`CodeBlock`、text→`<pre>`、image→`<img src=workspaceFileUrl>`、html·svg→web-asset 下载卡、binary→下载卡、413→超限卡；失败=红条+retry；空文件是空视图不是失败）。见 §2 T17.9 行。
 - **2026-12-23 r3.116**：**T17.8 ✅**。文件树面板：`useWorkspaceTree`（每目录 attempt 戳、展开态**派生**自 URL∪用户 toggle 而非 effect 同步——两条 react-hooks 规则逼出的正确形状，成文在模块头）、`WorkspaceFileTree`（递归 presentational：dir=toggle 按钮、file=`<Link href="?path=">`+⬇、symlink/other=inert）、页面接 `useSearchParams`（Suspense 包裹）、头部 Refresh=status+树双刷、窄屏单栏按 `?path=` 切换、`← files` 清串。见 §2 T17.8 行。
 - **2026-12-23 r3.115**：**T17.7 ✅**。前端地基：顶层 `/workspace` 页（自有 chrome，session 门 + unreachable 屏同 root 指路页；`← Chat` 与 Sidebar 页脚 `Workspace files` 双向 `<Link>`）、`lib/api.ts` 五包装（`getWorkspaceState`/`listWorkspaceFiles`/`getWorkspacePreview`/`resetWorkspace` + 纯串 `workspaceFileUrl`）、纯模块 `lib/wstree.ts`（折叠分页/深链祖先/classifyPreview 分诊/formatSize/reset 状态机/sandboxTone）、`useWorkspaceState`（克隆 useCapabilities 的 stamped-race 形状）、`WorkspaceStatusBar`。两栏占位待 T17.8/T17.9 填。见 §2 T17.7 行。
@@ -28,6 +29,14 @@
 - **2026-12-23 r3.111**：**T17.3 ✅**。新 `app/api/workspaces.py`（工厂 `build_router(data_dir, get_sandbox, get_limits)`，§7 状态端点 `WorkspaceStateView` 落地并挂 main.py）；状态读**活缝**、配置事实读活快照（与 reload 姿态同源）；`build_runtime`/`create_app` 增测试专用 `sandbox` 注入参（`client_factory` 同理成文；注入的 double 经 isinstance 收窄自动退出 docker-only 的 reload/reconcile/housekeeping）。见 §2 T17.3 行。
 
 ## 2. 已完成 TODO 的实现与验证记录（M17）
+
+### M17 T17.10：Reset 对话框 —— 同意是对事实清单，不是对"重置"一词
+
+- **任务要求**：§9 T17.10 行——确认模态（文案点名清什么、`attachments/` 保留）、单次发送、结果呈现、成功后全量刷新。
+- **实现**（`web/`）：
+  - **`ResetWorkspaceDialog`**（presentational；相位机在 `wstree.ts`、API 调用与刷新在页面）：`idle` 渲染 null；`confirming` 卡片三条事实——删根下全部文件（不可恢复）、停沙箱容器（在飞工作终止；运行中会话可能事后重建文件=已知边界原文）、**留 `attachments/`**（上传附件与消息历史指向的文件不伤）；`sending` 两个按钮 disabled + scrim onClick 摘除（DOM 与状态机双保险的单次发送）；`done` 引用服务端数字原文（`removed_entries`/`container`/`kept.join(", ")`——kept 用服务端的词不用本地副本）；`failed` 具名错误 + `try again`（**failed --ask--> confirming** 直返：确认给过一次，再弹一遍是戏；done 不允许 ask 重入，需重新开对话框）。
+  - **页面接线**：`resetPhase/resetResult/resetError` 三个 state；`confirmReset` 从 confirm 按钮触发（永不在 effect 里发 POST——双发防线是状态机+DOM，不是标志位）；成功回调里 `status.retry()` + `tree.refresh()` 双刷（结果卡背后树与沙箱徽章同时翻新）；头部 `reset…` 按钮 ask 前清空上次 result/error。
+- **验证**：`reset-dialog.test.tsx` 静态标记 6 例（idle 零渲染、confirming 三事实齐、sending 恰两处 disabled、done 引用 42/stopped/attachments、failed 具名与兜底文案）；`wstree.test.ts` 状态机补 failed→confirming 与 done 拒绝 ask 两条。`make web-check` 全绿（vitest 399 例 19 文件、eslint 0、`next build` 通过）。手测真页面（真删一轮 + 附件存活）留用户，与 M17 收尾冒烟清单合并（T17.11）。
 
 ### M17 T17.9：预览面板 —— 六类分诊各达唯一渲染器
 
